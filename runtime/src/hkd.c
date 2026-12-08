@@ -1,0 +1,930 @@
+/* hkd — HaruKaze dedicated-port P2P package transport daemon (TCP 10088, HKTP/1).
+ *
+ * Designed specifically for the AE5i / SP8368-U vehicle cluster platform:
+ *   1. Avoids SSH port 22 completely (no dropbear dependency, no root shell surface, no SSH key exposure),
+ *      and avoids occupied vehicle ports 5555 (adbd), 10086 (cfmoto_P2p_server), 10920-10922 (EasyConnect),
+ *      and 10950 (OTAModule). Uses dedicated P2P tool port 10088 (0x2768).
+ *   2. Combines cfmoto_P2p_server (10086)'s ~25 KB pure-libc standalone daemon footprint with the AE5i/AE7
+ *      platform-native 10-byte binary frame protocol (apis::socket_l / docs/108):
+ *        [0]    = 0x48 ('H' magic; distinct from 0x01 OTA frames so HKP and U-Boot OTA never cross-talk)
+ *        [1]    = chan (0x00 = DATA, 0x01 = CTRL phone->car, 0x02 = RSP car->phone)
+ *        [2..5] = cmd (u32 big-endian)
+ *        [6..9] = len (u32 big-endian, exact payload length 0..65536)
+ *        [10..] = payload (64 KiB DATA chunks or UTF-8 JSON control/ACK frames)
+ *      This eliminates 10086's unframed recv() sticky-packet filename corruption & 5s artificial delays
+ *      while adding step-by-step code="1" gated ACKs and end-to-end SHA-256 verification.
+ *   3. Strictly restricts peer IPs to local Wi-Fi Direct P2P / private LAN / loopback subnets,
+ *      writes only to userdata/harukaze/inbox/<pkg>.hkp via YAFFS2-safe short staging names (tmp/up.part),
+ *      and invokes hk-install directly via fork() + execve() (zero /bin/sh execution).
+ */
+#define _POSIX_C_SOURCE 200809L
+#include "tweetnacl_ed25519.h"
+
+#include <time.h>
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define HKD_DEFAULT_PORT      10088
+#define HKTP_MAGIC            0x48U
+#define HKTP_CHAN_DATA        0x00U
+#define HKTP_CHAN_CTRL        0x01U
+#define HKTP_CHAN_RSP         0x02U
+#define HKTP_MAX_FRAME_LEN    65536U
+
+#define CMD_START             0x10000001U
+#define CMD_PREPARE           0x10000002U
+#define CMD_END               0x10000003U
+#define CMD_DATA              0x10000005U
+#define CMD_PROGRESS          0x10000006U
+#define CMD_RESET             0x10000007U
+#define CMD_UNINSTALL         0x10000008U
+#define CMD_STATUS            0x10000011U
+#define CMD_LOG               0x10000012U
+#define CMD_LOGCLEAR          0x10000013U
+#define CMD_LAUNCH            0x10000014U
+#define CMD_STOP              0x10000015U
+#define CMD_HELLO             0x10000020U
+#define CMD_AUTH              0x10000021U
+#define HKD_LOG_ROTATE_BYTES  (256 * 1024)
+#define CMD_HEARTBEAT         0x100000FFU
+#define RSP_MASK              0x80000000U
+
+#define HKD_MAX_PKG_SIZE      (8U * 1024U * 1024U)
+#define HKD_MIN_FREE_HEADROOM (8ULL * 1024ULL * 1024ULL)
+
+static char g_root[256] = "/media/flash/userdata/harukaze";
+static char g_installer_override[256] = "";
+static char g_pubkey_file[256] = "/media/flash/nvm/harukaze/authorized_ed25519.pub";
+/* Vehicle owner Ed25519 public key (same key as v24.x dropbear authorized_keys / JeeTerm). */
+static const uint8_t kOwnerPubKey[32] = {
+    0x00, 0x3b, 0x70, 0x31, 0x58, 0xb6, 0x12, 0x9c, 0xea, 0xca, 0x1c, 0xa4, 0x2d, 0xde, 0x61, 0x6e,
+    0xb9, 0xb5, 0xee, 0xf7, 0x3b, 0x2e, 0xcf, 0x6a, 0xf6, 0x67, 0xac, 0x5b, 0x02, 0xd7, 0x75, 0x8d
+};
+static int g_port = HKD_DEFAULT_PORT;
+static uint8_t g_rx_payload[HKTP_MAX_FRAME_LEN + 1];
+
+typedef struct {
+    int active;
+    int prepared;
+    int auto_install;
+    int out_fd;
+    char filename[128];
+    char part_path[352];
+    uint64_t expected_size;
+    uint64_t received_size;
+    uint8_t expected_sha[32];
+    hk_sha256_ctx sha_ctx;
+} UploadSession;
+
+static void hkd_log(const char *fmt, ...) {
+    char line[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+
+    fprintf(stderr, "[HKD] %s\n", line);
+    fflush(stderr);
+
+    int cfd = open("/dev/console", O_WRONLY | O_NOCTTY);
+    if (cfd >= 0) {
+        char cbuf[540];
+        int n = snprintf(cbuf, sizeof(cbuf), "[HKD] %s\n", line);
+        if (n > 0) {
+            ssize_t wr = write(cfd, cbuf, (size_t)n);
+            (void)wr;
+        }
+        close(cfd);
+    }
+
+    char log_path[320];
+    snprintf(log_path, sizeof(log_path), "%s/launch.log", g_root);
+    struct stat lst;
+    if (stat(log_path, &lst) == 0 && lst.st_size > HKD_LOG_ROTATE_BYTES) {
+        char old_path[336];
+        snprintf(old_path, sizeof(old_path), "%s/launch.log.1", g_root);
+        rename(log_path, old_path);
+    }
+    int lfd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (lfd >= 0) {
+        char lbuf[540];
+        int n = snprintf(lbuf, sizeof(lbuf), "[HKD] %s\n", line);
+        if (n > 0) {
+            ssize_t wr = write(lfd, lbuf, (size_t)n);
+            (void)wr;
+        }
+        close(lfd);
+    }
+}
+
+static void reset_upload(UploadSession *s) {
+    if (s->out_fd >= 0) {
+        close(s->out_fd);
+        s->out_fd = -1;
+    }
+    if (s->part_path[0] != '\0') {
+        unlink(s->part_path);
+        s->part_path[0] = '\0';
+    }
+    s->active = 0;
+    s->prepared = 0;
+    s->auto_install = 1;
+    s->filename[0] = '\0';
+    s->expected_size = 0;
+    s->received_size = 0;
+}
+
+static int is_allowed_p2p_peer(uint32_t host_order_ip) {
+    /* Allow loopback 127.0.0.0/8, Wi-Fi Direct / LAN 192.168.0.0/16, 172.16.0.0/12, 10.0.0.0/8, link-local 169.254/16 */
+    if ((host_order_ip & 0xFF000000U) == 0x7F000000U) return 1;
+    if ((host_order_ip & 0xFFFF0000U) == 0xC0A80000U) return 1;
+    if ((host_order_ip & 0xFFF00000U) == 0xAC100000U) return 1;
+    if ((host_order_ip & 0xFF000000U) == 0x0A000000U) return 1;
+    if ((host_order_ip & 0xFFFF0000U) == 0xA9FE0000U) return 1;
+    return 0;
+}
+
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int decode_hex(const char *hex, size_t hex_len, uint8_t *out, size_t out_len) {
+    if (hex_len != out_len * 2) return -1;
+    for (size_t i = 0; i < out_len; ++i) {
+        int hi = hex_val(hex[i * 2]);
+        int lo = hex_val(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return -1;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 0;
+}
+
+static int recv_exact(int fd, uint8_t *buf, size_t len) {
+    size_t got = 0;
+    while (got < len) {
+        ssize_t r = recv(fd, buf + got, len - got, 0);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static int send_exact(int fd, const uint8_t *buf, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t w = send(fd, buf + sent, len - sent, 0);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            return -1;
+        }
+        sent += (size_t)w;
+    }
+    return 0;
+}
+
+static int send_rsp_json(int fd, uint32_t req_cmd, const char *fmt, ...) {
+    char json[8192];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(json, sizeof(json), fmt, ap);
+    va_end(ap);
+    if (n < 0) return -1;
+    if ((size_t)n >= sizeof(json)) n = (int)(sizeof(json) - 1);
+
+    uint32_t rsp_cmd = req_cmd | RSP_MASK;
+    uint32_t plen = (uint32_t)n;
+    uint8_t hdr[10];
+    hdr[0] = HKTP_MAGIC;
+    hdr[1] = HKTP_CHAN_RSP;
+    hdr[2] = (uint8_t)(rsp_cmd >> 24);
+    hdr[3] = (uint8_t)(rsp_cmd >> 16);
+    hdr[4] = (uint8_t)(rsp_cmd >> 8);
+    hdr[5] = (uint8_t)(rsp_cmd);
+    hdr[6] = (uint8_t)(plen >> 24);
+    hdr[7] = (uint8_t)(plen >> 16);
+    hdr[8] = (uint8_t)(plen >> 8);
+    hdr[9] = (uint8_t)(plen);
+
+    if (send_exact(fd, hdr, sizeof(hdr)) != 0) return -1;
+    if (plen > 0 && send_exact(fd, (const uint8_t *)json, plen) != 0) return -1;
+    return 0;
+}
+
+static const char *find_json_value(const char *json, const char *key) {
+    char pat[80];
+    int plen = snprintf(pat, sizeof(pat), "\"%s\"", key);
+    if (plen <= 0 || (size_t)plen >= sizeof(pat)) return NULL;
+    const char *p = strstr(json, pat);
+    if (!p) return NULL;
+    p += plen;
+    while (*p && isspace((unsigned char)*p)) ++p;
+    if (*p != ':') return NULL;
+    ++p;
+    while (*p && isspace((unsigned char)*p)) ++p;
+    return p;
+}
+
+static int json_get_str(const char *json, const char *key, char *out, size_t cap) {
+    const char *p = find_json_value(json, key);
+    if (!p || *p != '"') return -1;
+    ++p;
+    size_t j = 0;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1] != '\0') ++p;
+        if (j + 1 >= cap) return -1;
+        out[j++] = *p++;
+    }
+    if (*p != '"') return -1;
+    out[j] = '\0';
+    return 0;
+}
+
+static int json_get_u64(const char *json, const char *key, uint64_t *out) {
+    const char *p = find_json_value(json, key);
+    if (!p) return -1;
+    if (strncmp(p, "true", 4) == 0) { *out = 1; return 0; }
+    if (strncmp(p, "false", 5) == 0) { *out = 0; return 0; }
+    if (!isdigit((unsigned char)*p)) return -1;
+    char *end = NULL;
+    unsigned long long v = strtoull(p, &end, 10);
+    if (end == p) return -1;
+    *out = (uint64_t)v;
+    return 0;
+}
+
+static void json_escape(const char *in, char *out, size_t cap) {
+    size_t j = 0;
+    for (size_t i = 0; in[i] != '\0' && j + 2 < cap; ++i) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == '"' || c == '\\') {
+            if (j + 3 >= cap) break;
+            out[j++] = '\\';
+            out[j++] = (char)c;
+        } else if (c == '\n' || c == '\r' || c == '\t') {
+            out[j++] = ' ';
+        } else if (c >= 0x20) {
+            out[j++] = (char)c;
+        }
+    }
+    out[j] = '\0';
+}
+
+static void get_disk_stats(uint64_t *total, uint64_t *used, uint64_t *avail) {
+    *total = 0;
+    *used = 0;
+    *avail = 0;
+    struct statvfs st;
+    if (statvfs(g_root, &st) != 0) return;
+    uint64_t bsize = st.f_frsize ? (uint64_t)st.f_frsize : (uint64_t)st.f_bsize;
+    *total = (uint64_t)st.f_blocks * bsize;
+    *avail = (uint64_t)st.f_bavail * bsize;
+    uint64_t free_all = (uint64_t)st.f_bfree * bsize;
+    *used = (*total >= free_all) ? (*total - free_all) : 0;
+}
+
+static int valid_hkp_filename(const char *s) {
+    size_t len = strlen(s);
+    if (len < 5 || len > 64) return 0;
+    if (strcmp(s + len - 4, ".hkp") != 0) return 0;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= '0' && s[0] <= '9'))) return 0;
+    if (strstr(s, "..") != NULL) return 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = s[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static int valid_app_id(const char *s) {
+    size_t len = strlen(s);
+    if (len < 2 || len > 32) return 0;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= '0' && s[0] <= '9'))) return 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = s[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static void resolve_installer(char *out, size_t cap) {
+    if (g_installer_override[0] != '\0') {
+        snprintf(out, cap, "%s", g_installer_override);
+        return;
+    }
+    snprintf(out, cap, "%s/bin/hk-install", g_root);
+    if (access(out, X_OK) == 0) return;
+    snprintf(out, cap, "/application/harukaze/bin/hk-install");
+}
+
+static int run_installer(const char *arg1, const char *arg2, char *out_msg, size_t out_cap) {
+    char bin[320];
+    resolve_installer(bin, sizeof(bin));
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        snprintf(out_msg, out_cap, "E_IO: pipe failed");
+        return -1;
+    }
+
+    char env_ld[] = "LD_LIBRARY_PATH=/tmp/sp/usr/local/qt/lib:/tmp/sp/usr/local/lib:/usr/local/qt/lib:/usr/local/lib";
+    char env_root[320];
+    snprintf(env_root, sizeof(env_root), "HARUKAZE_ROOT=%s", g_root);
+    char *envp[3] = { env_ld, env_root, NULL };
+
+    char a0[320], a1[320], a2[384];
+    snprintf(a0, sizeof(a0), "%s", bin);
+    snprintf(a1, sizeof(a1), "%s", arg1);
+    if (arg2) snprintf(a2, sizeof(a2), "%s", arg2);
+    char *argv[4] = { a0, a1, arg2 ? a2 : NULL, NULL };
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pipefd[0]);
+        dup2(pipefd[1], STDOUT_FILENO);
+        dup2(pipefd[1], STDERR_FILENO);
+        close(pipefd[1]);
+        execve(bin, argv, envp);
+        _exit(127);
+    }
+    close(pipefd[1]);
+    if (pid < 0) {
+        close(pipefd[0]);
+        snprintf(out_msg, out_cap, "E_IO: fork failed");
+        return -1;
+    }
+
+    size_t got = 0;
+    while (got + 1 < out_cap) {
+        ssize_t r = read(pipefd[0], out_msg + got, out_cap - 1 - got);
+        if (r <= 0) {
+            if (r < 0 && errno == EINTR) continue;
+            break;
+        }
+        got += (size_t)r;
+    }
+    out_msg[got] = '\0';
+    close(pipefd[0]);
+
+    while (got > 0 && (out_msg[got - 1] == '\n' || out_msg[got - 1] == '\r' || out_msg[got - 1] == ' ')) {
+        out_msg[--got] = '\0';
+    }
+
+    int st = 0;
+    waitpid(pid, &st, 0);
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+static int handle_status(int fd) {
+    uint64_t total = 0, used = 0, avail = 0;
+    get_disk_stats(&total, &used, &avail);
+
+    char inbox_json[2048];
+    size_t ipos = 0;
+    inbox_json[ipos++] = '[';
+    char inbox_dir[320];
+    snprintf(inbox_dir, sizeof(inbox_dir), "%s/inbox", g_root);
+    DIR *d = opendir(inbox_dir);
+    int first = 1;
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (!valid_hkp_filename(de->d_name)) continue;
+            char esc[128];
+            json_escape(de->d_name, esc, sizeof(esc));
+            int need = snprintf(NULL, 0, "%s\"%s\"", first ? "" : ",", esc);
+            if (need > 0 && ipos + (size_t)need + 2 < sizeof(inbox_json)) {
+                ipos += (size_t)snprintf(inbox_json + ipos, sizeof(inbox_json) - ipos,
+                                         "%s\"%s\"", first ? "" : ",", esc);
+                first = 0;
+            }
+        }
+        closedir(d);
+    }
+    inbox_json[ipos++] = ']';
+    inbox_json[ipos] = '\0';
+
+    char reg_json[4096];
+    strcpy(reg_json, "{\"schema\":1,\"apps\":[]}");
+    char apps_path[320];
+    snprintf(apps_path, sizeof(apps_path), "%s/apps.json", g_root);
+    FILE *af = fopen(apps_path, "rb");
+    if (af) {
+        size_t n = fread(reg_json, 1, sizeof(reg_json) - 1, af);
+        fclose(af);
+        if (n > 0) {
+            reg_json[n] = '\0';
+            for (size_t i = 0; i < n; ++i) {
+                if (reg_json[i] == '\n' || reg_json[i] == '\r') reg_json[i] = ' ';
+            }
+        } else {
+            strcpy(reg_json, "{\"schema\":1,\"apps\":[]}");
+        }
+    }
+
+    return send_rsp_json(
+        fd, CMD_STATUS,
+        "{\"code\":\"1\",\"protocol\":\"HKTP/1\",\"version\":\"1.1\",\"port\":%d,"
+        "\"total_bytes\":%llu,\"used_bytes\":%llu,\"avail_bytes\":%llu,"
+        "\"inbox\":%s,\"registry\":%s}",
+        g_port,
+        (unsigned long long)total,
+        (unsigned long long)used,
+        (unsigned long long)avail,
+        inbox_json,
+        reg_json);
+}
+
+static int handle_start(int fd, UploadSession *s, const char *json) {
+    reset_upload(s);
+
+    char fn[128] = {0};
+    char sha_hex[128] = {0};
+    uint64_t fsize = 0;
+    uint64_t inst = 1;
+
+    if (json_get_str(json, "fileName", fn, sizeof(fn)) != 0 || !valid_hkp_filename(fn)) {
+        return send_rsp_json(fd, CMD_START,
+                             "{\"code\":\"2\",\"msg\":\"invalid .hkp fileName\"}");
+    }
+    if (json_get_u64(json, "fileSize", &fsize) != 0 || fsize == 0 || fsize > HKD_MAX_PKG_SIZE) {
+        return send_rsp_json(fd, CMD_START,
+                             "{\"code\":\"3\",\"msg\":\"fileSize must be 1..8388608\"}");
+    }
+    if (json_get_str(json, "sha256", sha_hex, sizeof(sha_hex)) != 0 ||
+        strlen(sha_hex) != 64 || decode_hex(sha_hex, 64, s->expected_sha, 32) != 0) {
+        return send_rsp_json(fd, CMD_START,
+                             "{\"code\":\"2\",\"msg\":\"invalid sha256\"}");
+    }
+    if (json_get_u64(json, "install", &inst) == 0) {
+        s->auto_install = (inst != 0) ? 1 : 0;
+    }
+
+    uint64_t total = 0, used = 0, avail = 0;
+    get_disk_stats(&total, &used, &avail);
+    if (avail > 0 && avail < fsize + HKD_MIN_FREE_HEADROOM) {
+        return send_rsp_json(fd, CMD_START,
+                             "{\"code\":\"4\",\"msg\":\"insufficient userdata free space\",\"avail_bytes\":%llu}",
+                             (unsigned long long)avail);
+    }
+
+    char tmp_dir[320], inbox_dir[320];
+    snprintf(tmp_dir, sizeof(tmp_dir), "%s/tmp", g_root);
+    snprintf(inbox_dir, sizeof(inbox_dir), "%s/inbox", g_root);
+    mkdir(g_root, 0755);
+    mkdir(tmp_dir, 0755);
+    mkdir(inbox_dir, 0755);
+
+    /* Short basename ("up.part" = 7 chars) respects AE5i YAFFS2 <16-char rename limit. */
+    snprintf(s->part_path, sizeof(s->part_path), "%s/up.part", tmp_dir);
+    unlink(s->part_path);
+    s->out_fd = open(s->part_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (s->out_fd < 0) {
+        s->part_path[0] = '\0';
+        return send_rsp_json(fd, CMD_START, "{\"code\":\"5\",\"msg\":\"cannot open staging file\"}");
+    }
+
+    snprintf(s->filename, sizeof(s->filename), "%s", fn);
+    s->expected_size = fsize;
+    s->received_size = 0;
+    s->active = 1;
+    s->prepared = 0;
+    hkd_log("start file=%s size=%llu install=%d", s->filename,
+            (unsigned long long)s->expected_size, s->auto_install);
+    return send_rsp_json(fd, CMD_START, "{\"code\":\"1\",\"chunk\":%u}", HKTP_MAX_FRAME_LEN);
+}
+
+static int handle_prepare(int fd, UploadSession *s) {
+    if (!s->active || s->out_fd < 0) {
+        return send_rsp_json(fd, CMD_PREPARE, "{\"code\":\"2\",\"msg\":\"START required first\"}");
+    }
+    if (lseek(s->out_fd, 0, SEEK_SET) < 0 || ftruncate(s->out_fd, 0) != 0) {
+        reset_upload(s);
+        return send_rsp_json(fd, CMD_PREPARE, "{\"code\":\"5\",\"msg\":\"staging reset failed\"}");
+    }
+    hk_sha256_init(&s->sha_ctx);
+    s->received_size = 0;
+    s->prepared = 1;
+    return send_rsp_json(fd, CMD_PREPARE, "{\"code\":\"1\"}");
+}
+
+static int handle_data_chunk(UploadSession *s, const uint8_t *data, uint32_t len) {
+    if (!s->active || !s->prepared || s->out_fd < 0) return -1;
+    if (len == 0 || s->received_size + len > s->expected_size) {
+        reset_upload(s);
+        return -1;
+    }
+    hk_sha256_update(&s->sha_ctx, data, len);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(s->out_fd, data + off, len - off);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            reset_upload(s);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    s->received_size += len;
+    return 0;
+}
+
+static int handle_end(int fd, UploadSession *s) {
+    if (!s->active || !s->prepared || s->out_fd < 0) {
+        reset_upload(s);
+        return send_rsp_json(fd, CMD_END, "{\"code\":\"2\",\"msg\":\"no prepared upload\"}");
+    }
+    if (s->received_size != s->expected_size) {
+        uint64_t got = s->received_size, want = s->expected_size;
+        reset_upload(s);
+        return send_rsp_json(fd, CMD_END,
+                             "{\"code\":\"6\",\"msg\":\"size mismatch\",\"received\":%llu,\"expected\":%llu}",
+                             (unsigned long long)got, (unsigned long long)want);
+    }
+
+    uint8_t actual_sha[32];
+    hk_sha256_final(&s->sha_ctx, actual_sha);
+    fsync(s->out_fd);
+    close(s->out_fd);
+    s->out_fd = -1;
+
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; ++i) diff |= actual_sha[i] ^ s->expected_sha[i];
+    if (diff != 0) {
+        hkd_log("sha256 mismatch file=%s", s->filename);
+        reset_upload(s);
+        return send_rsp_json(fd, CMD_END, "{\"code\":\"7\",\"msg\":\"sha256 mismatch\"}");
+    }
+
+    char dst_path[400];
+    snprintf(dst_path, sizeof(dst_path), "%s/inbox/%s", g_root, s->filename);
+    if (rename(s->part_path, dst_path) != 0) {
+        reset_upload(s);
+        return send_rsp_json(fd, CMD_END, "{\"code\":\"5\",\"msg\":\"rename to inbox failed\"}");
+    }
+    s->part_path[0] = '\0';
+
+    char fn_copy[128];
+    snprintf(fn_copy, sizeof(fn_copy), "%s", s->filename);
+    uint64_t fsize = s->expected_size;
+    int do_inst = s->auto_install;
+    reset_upload(s);
+
+    uint64_t total = 0, used = 0, avail = 0;
+    if (!do_inst) {
+        get_disk_stats(&total, &used, &avail);
+        hkd_log("staged %s (%llu B)", fn_copy, (unsigned long long)fsize);
+        return send_rsp_json(fd, CMD_END,
+                             "{\"code\":\"1\",\"staged\":true,\"installed\":false,"
+                             "\"file\":\"%s\",\"size\":%llu,\"avail_bytes\":%llu}",
+                             fn_copy, (unsigned long long)fsize, (unsigned long long)avail);
+    }
+
+    char msg[512] = {0};
+    int rc = run_installer("--force", dst_path, msg, sizeof(msg));
+    char esc[640];
+    json_escape(msg, esc, sizeof(esc));
+    get_disk_stats(&total, &used, &avail);
+    hkd_log("install %s (%llu B) rc=%d out=%s", fn_copy, (unsigned long long)fsize, rc, esc);
+    if (rc == 0) {
+        return send_rsp_json(fd, CMD_END,
+                             "{\"code\":\"1\",\"installed\":true,\"file\":\"%s\",\"size\":%llu,"
+                             "\"detail\":\"%s\",\"avail_bytes\":%llu}",
+                             fn_copy, (unsigned long long)fsize, esc, (unsigned long long)avail);
+    }
+    return send_rsp_json(fd, CMD_END,
+                         "{\"code\":\"8\",\"installed\":false,\"file\":\"%s\",\"msg\":\"%s\"}",
+                         fn_copy, esc[0] ? esc : "hk-install failed");
+}
+
+static int handle_uninstall(int fd, const char *json) {
+    char app_id[64] = {0};
+    if (json_get_str(json, "appId", app_id, sizeof(app_id)) != 0 || !valid_app_id(app_id)) {
+        return send_rsp_json(fd, CMD_UNINSTALL, "{\"code\":\"2\",\"msg\":\"invalid appId\"}");
+    }
+    char msg[512] = {0};
+    int rc = run_installer("--uninstall", app_id, msg, sizeof(msg));
+    char esc[640];
+    json_escape(msg, esc, sizeof(esc));
+    uint64_t total = 0, used = 0, avail = 0;
+    get_disk_stats(&total, &used, &avail);
+    hkd_log("uninstall %s rc=%d out=%s", app_id, rc, esc);
+    if (rc == 0) {
+        return send_rsp_json(fd, CMD_UNINSTALL,
+                             "{\"code\":\"1\",\"uninstalled\":\"%s\",\"detail\":\"%s\",\"avail_bytes\":%llu}",
+                             app_id, esc, (unsigned long long)avail);
+    }
+    return send_rsp_json(fd, CMD_UNINSTALL,
+                         "{\"code\":\"8\",\"msg\":\"%s\"}", esc[0] ? esc : "uninstall failed");
+}
+
+static void write_state(const char *peer, const char *phase, int pct, const char *last) {
+    char dir[320], tmp[352], dst[352];
+    snprintf(dir, sizeof(dir), "%s/run", g_root);
+    mkdir(dir, 0755);
+    snprintf(tmp, sizeof(tmp), "%s/st.tmp", dir);
+    snprintf(dst, sizeof(dst), "%s/hkd.state", dir);
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return;
+    fprintf(fp, "peer=%s\nphase=%s\npct=%d\nlast=%s\n", peer, phase, pct, last ? last : "");
+    fclose(fp);
+    rename(tmp, dst);
+}
+
+static void load_pubkey(uint8_t pk[32]) {
+    memcpy(pk, kOwnerPubKey, 32);
+    FILE *fp = fopen(g_pubkey_file, "rb");
+    if (!fp) return;
+    char buf[160] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    size_t s = 0;
+    while (s < n && isspace((unsigned char)buf[s])) ++s;
+    uint8_t cand[32];
+    if (n - s >= 64 && decode_hex(buf + s, 64, cand, 32) == 0) memcpy(pk, cand, 32);
+}
+
+static int handle_log(int fd, const char *json) {
+    char path[336];
+    snprintf(path, sizeof(path), "%s/launch.log", g_root);
+    uint64_t want = 65536, off = 0, has_off = 0;
+    json_get_u64(json, "max", &want);
+    if (json_get_u64(json, "offset", &off) == 0) has_off = 1;
+    if (want == 0 || want > HKTP_MAX_FRAME_LEN) want = HKTP_MAX_FRAME_LEN;
+    struct stat st;
+    uint64_t size = (stat(path, &st) == 0) ? (uint64_t)st.st_size : 0;
+    if (!has_off) off = size > want ? size - want : 0;
+    if (off > size) off = size;
+    uint64_t len = size - off < want ? size - off : want;
+    static uint8_t buf[HKTP_MAX_FRAME_LEN];
+    size_t got = 0;
+    int lf = open(path, O_RDONLY);
+    if (lf >= 0) {
+        if (lseek(lf, (off_t)off, SEEK_SET) >= 0) {
+            while (got < len) {
+                ssize_t r = read(lf, buf + got, (size_t)(len - got));
+                if (r <= 0) break;
+                got += (size_t)r;
+            }
+        }
+        close(lf);
+    }
+    if (send_rsp_json(fd, CMD_LOG, "{\"code\":\"1\",\"size\":%llu,\"offset\":%llu,\"len\":%zu}",
+                      (unsigned long long)size, (unsigned long long)off, got) != 0) return -1;
+    uint32_t rc = CMD_LOG | RSP_MASK;
+    uint8_t hdr[10] = { HKTP_MAGIC, HKTP_CHAN_DATA, (uint8_t)(rc >> 24), (uint8_t)(rc >> 16),
+                        (uint8_t)(rc >> 8), (uint8_t)rc, (uint8_t)(got >> 24), (uint8_t)(got >> 16),
+                        (uint8_t)(got >> 8), (uint8_t)got };
+    if (send_exact(fd, hdr, 10) != 0) return -1;
+    return got ? send_exact(fd, buf, got) : 0;
+}
+
+static int handle_ctl(int fd, uint32_t cmd, const char *json) {
+    char app_id[64] = {0};
+    if (json_get_str(json, "appId", app_id, sizeof(app_id)) != 0 || !valid_app_id(app_id)) {
+        return send_rsp_json(fd, cmd, "{\"code\":\"2\",\"msg\":\"invalid appId\"}");
+    }
+    char dir[320], tmp[352], dst[352];
+    snprintf(dir, sizeof(dir), "%s/run", g_root);
+    mkdir(dir, 0755);
+    snprintf(tmp, sizeof(tmp), "%s/ctl.tmp", dir);
+    snprintf(dst, sizeof(dst), "%s/ctl", dir);
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return send_rsp_json(fd, cmd, "{\"code\":\"5\",\"msg\":\"ctl write failed\"}");
+    fprintf(fp, "%s %s\n", cmd == CMD_LAUNCH ? "launch" : "stop", app_id);
+    fclose(fp);
+    rename(tmp, dst);
+    hkd_log("ctl %s %s queued", cmd == CMD_LAUNCH ? "launch" : "stop", app_id);
+    return send_rsp_json(fd, cmd, "{\"code\":\"1\",\"queued\":true,\"appId\":\"%s\"}", app_id);
+}
+
+static void serve_client(int cfd, const char *peer_ip) {
+    struct timeval tv;
+    tv.tv_sec = 25;
+    tv.tv_usec = 0;
+    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    int one = 1;
+    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    UploadSession sess;
+    memset(&sess, 0, sizeof(sess));
+    sess.out_fd = -1;
+    sess.auto_install = 1;
+
+    /* Challenge: every connection gets a fresh 32-byte nonce. */
+    uint8_t nonce[32];
+    char nonce_hex[65];
+    int authed = 0;
+    {
+        int ufd = open("/dev/urandom", O_RDONLY);
+        size_t got = 0;
+        while (ufd >= 0 && got < sizeof(nonce)) {
+            ssize_t r = read(ufd, nonce + got, sizeof(nonce) - got);
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        if (ufd >= 0) close(ufd);
+        if (got != sizeof(nonce)) return;
+        static const char *hx = "0123456789abcdef";
+        for (int i = 0; i < 32; ++i) { nonce_hex[i * 2] = hx[nonce[i] >> 4]; nonce_hex[i * 2 + 1] = hx[nonce[i] & 15]; }
+        nonce_hex[64] = '\0';
+        if (send_rsp_json(cfd, CMD_HELLO, "{\"code\":\"1\",\"proto\":\"HKTP/1\",\"auth\":\"ed25519\",\"nonce\":\"%s\"}",
+                          nonce_hex) != 0) return;
+    }
+    write_state(peer_ip, "connected", 0, "");
+
+    for (;;) {
+        uint8_t hdr[10];
+        if (recv_exact(cfd, hdr, sizeof(hdr)) != 0) break;
+
+        if (hdr[0] != HKTP_MAGIC) {
+            hkd_log("rejected non-HKTP magic 0x%02x from %s", hdr[0], peer_ip);
+            break;
+        }
+        uint8_t chan = hdr[1];
+        uint32_t cmd = ((uint32_t)hdr[2] << 24) | ((uint32_t)hdr[3] << 16) |
+                       ((uint32_t)hdr[4] << 8)  | (uint32_t)hdr[5];
+        uint32_t len = ((uint32_t)hdr[6] << 24) | ((uint32_t)hdr[7] << 16) |
+                       ((uint32_t)hdr[8] << 8)  | (uint32_t)hdr[9];
+        if (len > HKTP_MAX_FRAME_LEN) {
+            hkd_log("rejected oversized frame len=%u from %s", len, peer_ip);
+            break;
+        }
+        if (len > 0 && recv_exact(cfd, g_rx_payload, len) != 0) break;
+        g_rx_payload[len] = '\0';
+
+        int rc = 0;
+        if (!authed && !(chan == HKTP_CHAN_CTRL && (cmd == CMD_AUTH || cmd == CMD_STATUS || cmd == CMD_HEARTBEAT))) {
+            hkd_log("rejected unauthenticated cmd 0x%08x from %s", cmd, peer_ip);
+            send_rsp_json(cfd, cmd, "{\"code\":\"10\",\"msg\":\"authentication required\"}");
+            break;
+        }
+        if (chan == HKTP_CHAN_CTRL && cmd == CMD_AUTH) {
+            char msg[96];
+            int mlen = snprintf(msg, sizeof(msg), "HKTP1-AUTH:%s", nonce_hex);
+            uint8_t pk[32];
+            load_pubkey(pk);
+            if (len == 64 && hk_ed25519_verify(g_rx_payload, (const uint8_t *)msg, (size_t)mlen, pk) == 0) {
+                authed = 1;
+                hkd_log("auth ok peer=%s", peer_ip);
+                rc = send_rsp_json(cfd, CMD_AUTH, "{\"code\":\"1\"}");
+            } else {
+                hkd_log("auth FAILED peer=%s", peer_ip);
+                send_rsp_json(cfd, CMD_AUTH, "{\"code\":\"10\",\"msg\":\"bad signature\"}");
+                break;
+            }
+        } else if (chan == HKTP_CHAN_DATA && cmd == CMD_DATA) {
+            rc = handle_data_chunk(&sess, g_rx_payload, len);
+            if (rc == 0 && sess.expected_size) {
+                int pct = (int)(sess.received_size * 100 / sess.expected_size);
+                static int last_pct = -1;
+                if (pct / 10 != last_pct / 10) { write_state(peer_ip, "receiving", pct, sess.filename); last_pct = pct; }
+            }
+        } else if (chan == HKTP_CHAN_DATA && cmd == CMD_PROGRESS) {
+            rc = 0; /* Compatible with docs/108 cmd6 progress frame */
+        } else if (chan == HKTP_CHAN_CTRL) {
+            if (cmd == CMD_RESET) {
+                reset_upload(&sess);
+                rc = send_rsp_json(cfd, CMD_RESET, "{\"code\":\"1\"}");
+            } else if (cmd == CMD_STATUS) {
+                if (authed) {
+                    rc = handle_status(cfd);
+                } else {
+                    rc = send_rsp_json(cfd, CMD_STATUS, "{\"code\":\"1\",\"protocol\":\"HKTP/1\",\"version\":\"1.1\",\"port\":%d,\"authed\":false}", g_port);
+                }
+            } else if (cmd == CMD_LOG) {
+                rc = handle_log(cfd, (const char *)g_rx_payload);
+            } else if (cmd == CMD_LOGCLEAR) {
+                char p1[336], p2[336];
+                snprintf(p1, sizeof(p1), "%s/launch.log", g_root);
+                snprintf(p2, sizeof(p2), "%s/launch.log.1", g_root);
+                unlink(p1); unlink(p2);
+                rc = send_rsp_json(cfd, CMD_LOGCLEAR, "{\"code\":\"1\"}");
+            } else if (cmd == CMD_LAUNCH || cmd == CMD_STOP) {
+                rc = handle_ctl(cfd, cmd, (const char *)g_rx_payload);
+            } else if (cmd == CMD_START) {
+                rc = handle_start(cfd, &sess, (const char *)g_rx_payload);
+            } else if (cmd == CMD_PREPARE) {
+                rc = handle_prepare(cfd, &sess);
+            } else if (cmd == CMD_END) {
+                char fn[128];
+                snprintf(fn, sizeof(fn), "%s", sess.filename);
+                rc = handle_end(cfd, &sess);
+                write_state(peer_ip, "connected", 100, fn);
+            } else if (cmd == CMD_UNINSTALL) {
+                rc = handle_uninstall(cfd, (const char *)g_rx_payload);
+            } else if (cmd == CMD_HEARTBEAT) {
+                rc = 0;
+            } else {
+                rc = send_rsp_json(cfd, cmd, "{\"code\":\"9\",\"msg\":\"unknown cmd\"}");
+            }
+        } else {
+            break;
+        }
+        if (rc != 0) break;
+    }
+
+    reset_upload(&sess);
+    write_state("", "idle", 0, "");
+}
+
+int main(int argc, char **argv) {
+    const char *bind_ip = "0.0.0.0";
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
+            g_port = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--bind") == 0 && i + 1 < argc) {
+            bind_ip = argv[++i];
+        } else if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) {
+            snprintf(g_root, sizeof(g_root), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--pubkey-file") == 0 && i + 1 < argc) {
+            snprintf(g_pubkey_file, sizeof(g_pubkey_file), "%s", argv[++i]);
+        } else if (strcmp(argv[i], "--installer") == 0 && i + 1 < argc) {
+            snprintf(g_installer_override, sizeof(g_installer_override), "%s", argv[++i]);
+        }
+    }
+
+    if (g_port <= 0 || g_port == 22 || g_port == 5555 || g_port == 10086 || g_port == 10950 || g_port > 65535) {
+        fprintf(stderr, "hkd: forbidden port %d (must avoid SSH 22, ADB 5555, OTA 10086/10950)\n", g_port);
+        return 2;
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+
+    int sfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sfd < 0) {
+        perror("socket");
+        return 1;
+    }
+    int yes = 1;
+    setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)g_port);
+    if (inet_pton(AF_INET, bind_ip, &addr.sin_addr) != 1) {
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    }
+
+    if (bind(sfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        hkd_log("bind %s:%d failed errno=%d", bind_ip, g_port, errno);
+        close(sfd);
+        return 1;
+    }
+    if (listen(sfd, 4) != 0) {
+        hkd_log("listen failed errno=%d", errno);
+        close(sfd);
+        return 1;
+    }
+
+    hkd_log("listening on %s:%d protocol=HKTP/1 root=%s", bind_ip, g_port, g_root);
+
+    for (;;) {
+        struct sockaddr_in peer;
+        socklen_t plen = sizeof(peer);
+        int cfd = accept(sfd, (struct sockaddr *)&peer, &plen);
+        if (cfd < 0) {
+            if (errno == EINTR) continue;
+            struct timespec ts = { 0, 100000000L };
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        char ip[64] = "unknown";
+        inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
+        uint32_t host_ip = ntohl(peer.sin_addr.s_addr);
+        if (!is_allowed_p2p_peer(host_ip)) {
+            hkd_log("rejected non-local peer %s", ip);
+            close(cfd);
+            continue;
+        }
+        serve_client(cfd, ip);
+        close(cfd);
+    }
+}

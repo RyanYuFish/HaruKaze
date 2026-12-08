@@ -1,0 +1,3 @@
+#!/bin/sh
+mkdir -p /media/flash/userdata/harukaze
+echo HK_ENTRY_STARTED > /media/flash/userdata/harukaze/ENTRY-PROOF

@@ -1,0 +1,28 @@
+# F20 headless run (run_ui.sh, SP_VDISK=/tmp/harukaze-v2/ae5i-1.01.15.spvd) — filtered marker lines
+# lines in full serial log:     2843   'enter signal_segv' count: 0   'Menu Destory' count: 0
+5.216719 [DashTheme01] 65 changeTheme changeTheme= DashTheme01(0xaff11eb0) 
+5.440881 [DashTheme01] 1704 drawZeehobar ===|drawZeehobar: Zeeho 
+5.443995 [DashTheme01] 1704 drawZeehobar ===|drawZeehobar: Zeeho 
+5.477416 [BaseWidget] showEvent
+5.477477 [BaseWidget] showEvent
+5.477610 [BaseWidget] Widget::showEvent 1121 false 11 false
+22.471047 [DashTheme01] 1979 keyClickDown "===|keyClickDown start: 12, -1, 3" 
+22.477952 [DashTheme01] 1722 drawSettingbar ===|drawSettingbar: setting 
+24.178011 [DashTheme01] 1979 keyClickDown "===|keyClickDown start: 13, 3, 4" 
+25.889120 [DashTheme01] 517 clickEnter "===|clickEnter: 11, 14" 
+25.983303 [DashTheme01] 65 changeTheme changeTheme= DashTheme04(0xaff12d00) 
+26.007254 [LOG]:[MENU]:[LIULE]:******************************************************* Menu SetCurrentWidget MainMenu Menu(0x4a4628, name = "Menu") Sy
+26.007434 [LOG]:[MENU]:[LIULE]:******************************************************* Menu SystemUpgrade Menu(0x4a4628, name = "Menu") SetCurrentWidg
+26.037209 [LOG]:[MENU]:[LIULE]:******************************************************* SystemUpgrade  showEvent 160
+33.170733 [LOG]:[MENU]:[LIULE]:******************************************************* Menu slot_keyRe true slot_keyRe 228
+33.172430 [BaseWidget] 735 slots_theme_chage theme_inst/cur_page: 0 
+33.174395 [DashTheme01] 65 changeTheme changeTheme= DashTheme01(0xaff11eb0) 
+41.450285 [DashTheme01] 517 clickEnter "===|clickEnter: 11, 14" 
+41.451661 [LOG]:[MENU]:[LIULE]:******************************************************* SystemUpgrade  showEvent 160
+41.452861 [DashTheme01] 65 changeTheme changeTheme= DashTheme04(0xaff12d00) 
+41.453194 [LOG]:[MENU]:[LIULE]:******************************************************* Menu SetCurrentWidget SystemUpgrade Menu(0x4a4628, name = "Menu
+41.453427 [LOG]:[MENU]:[LIULE]:******************************************************* Menu SystemUpgrade Menu(0x4a4628, name = "Menu") SetCurrentWidg
+41.453618 [LOG]:[MENU]:[LIULE]:******************************************************* SystemUpgrade  showEvent 160
+48.736553 [LOG]:[MENU]:[LIULE]:******************************************************* Menu slot_keyRe true slot_keyRe 228
+48.737973 [BaseWidget] 735 slots_theme_chage theme_inst/cur_page: 0 
+48.739723 [DashTheme01] 65 changeTheme changeTheme= DashTheme01(0xaff11eb0) 

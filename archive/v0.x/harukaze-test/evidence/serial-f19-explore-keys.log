@@ -1,0 +1,45 @@
+# F19 exploratory key test — verbatim marker lines from /tmp/ui-serial.log (guest 183 s – 205 s), Launcher pid 655
+# sequence sent (1.7 s spacing): D U U D D S U D S F B B S B   (starting state: instrument, toolbar idx 5 = HaruKaze)
+183.009059 [DashTheme01] "1970-01-01 00:03:02" 1979 keyClickDown "===|keyClickDown start: 14, 4, 5" 
+183.009414 [DashTheme01] "1970-01-01 00:03:02" 1981 keyClickDown "===|keyClickDown toolbarRepeat return;" 
+184.720194 [DashTheme01] "1970-01-01 00:03:04" 1940 keyClickUp "===|keyClickUp start: 14, 4, 5" 
+184.726983 [DashTheme01] "1970-01-01 00:03:04" 1722 drawSettingbar ===|drawSettingbar: setting 
+184.729868 [DashTheme01] "1970-01-01 00:03:04" 1973 keyClickUp ===|keyClickUp end 
+186.429719 [DashTheme01] "1970-01-01 00:03:06" 1940 keyClickUp "===|keyClickUp start: 13, 5, 4" 
+186.440431 [DashTheme01] "1970-01-01 00:03:06" 1704 drawZeehobar ===|drawZeehobar: Zeeho 
+186.444434 [DashTheme01] "1970-01-01 00:03:06" 1973 keyClickUp ===|keyClickUp end 
+188.133781 [DashTheme01] "1970-01-01 00:03:08" 1979 keyClickDown "===|keyClickDown start: 12, 4, 3" 
+188.135047 [DashTheme01] "1970-01-01 00:03:08" 1722 drawSettingbar ===|drawSettingbar: setting 
+188.138531 [DashTheme01] "1970-01-01 00:03:08" 2019 keyClickDown ===|keyClickDown end 
+189.841856 [DashTheme01] "1970-01-01 00:03:09" 1979 keyClickDown "===|keyClickDown start: 13, 3, 4" 
+189.844464 [DashTheme01] "1970-01-01 00:03:09" 2019 keyClickDown ===|keyClickDown end 
+191.547935 [DashTheme01] "1970-01-01 00:03:11" 517 clickEnter "===|clickEnter: 11, 14" 
+191.548608 [DashTheme01] "1970-01-01 00:03:11" 32 changeTheme =========changeTheme============ 
+191.549142 [LOG]:[MENU]:[LIULE]:******************************************************* SystemUpgrade  showEvent 160
+191.550192 [DashTheme01] "1970-01-01 00:03:11" 65 changeTheme changeTheme= DashTheme04(0xaff12d00) 
+191.550463 [LOG]:[MENU]:[LIULE]:******************************************************* Menu SetCurrentWidget SystemUpgrade Menu(0x4a49b8, n
+191.550640 [LOG]:[MENU]:[LIULE]:******************************************************* Menu SystemUpgrade Menu(0x4a49b8, name = "Menu") Set
+191.550803 [LOG]:[MENU]:[LIULE]:******************************************************* SystemUpgrade  showEvent 160
+193.279443 [LOG]:[MENU]:[LIULE]:******************************************************* Menu slot_keyUp true slot_keyUp 200
+194.967343 [LOG]:[MENU]:[LIULE]:******************************************************* Menu slot_keyDo true slot_keyDo 209
+196.672139 [LOG]:[MENU]:[LIULE]:******************************************************* Menu slot_keyEn true slot_keyEn 218
+201.793606 [LOG]:[MENU]:[LIULE]:******************************************************* Menu slot_keyRe true slot_keyRe 228
+201.795098 [BaseWidget] "1970-01-01 00:03:21" 735 slots_theme_chage theme_inst/cur_page: 0 
+201.796714 [DashTheme01] "1970-01-01 00:03:21" 32 changeTheme =========changeTheme============ 
+201.797705 [DashTheme01] "1970-01-01 00:03:21" 65 changeTheme changeTheme= DashTheme01(0xaff11eb0) 
+203.506336 [DashTheme01] "1970-01-01 00:03:23" 517 clickEnter "===|clickEnter: 11, 14" 
+203.507004 [DashTheme01] "1970-01-01 00:03:23" 32 changeTheme =========changeTheme============ 
+203.507535 [LOG]:[MENU]:[LIULE]:******************************************************* SystemUpgrade  showEvent 160
+203.508760 [DashTheme01] "1970-01-01 00:03:23" 65 changeTheme changeTheme= DashTheme04(0xaff12d00) 
+203.509103 [LOG]:[MENU]:[LIULE]:******************************************************* Menu SetCurrentWidget SystemUpgrade Menu(0x4a49b8, n
+203.509311 [LOG]:[MENU]:[LIULE]:******************************************************* Menu SystemUpgrade Menu(0x4a49b8, name = "Menu") Set
+203.509510 [LOG]:[MENU]:[LIULE]:******************************************************* SystemUpgrade  showEvent 160
+205.215660 [LOG]:[MENU]:[LIULE]:******************************************************* Menu slot_keyRe true slot_keyRe 228
+205.217059 [BaseWidget] "1970-01-01 00:03:25" 735 slots_theme_chage theme_inst/cur_page: 0 
+205.217656 [DashTheme01] "1970-01-01 00:03:25" 32 changeTheme =========changeTheme============ 
+205.218478 [DashTheme01] "1970-01-01 00:03:25" 65 changeTheme changeTheme= DashTheme01(0xaff11eb0) 
+# outcome: 'enter signal_segv' count = 0 through 250 s; Launcher alive.
+# reading: D at the last tab (idx 5) is ignored by the factory guard ("toolbarRepeat return"); U/U/D/D navigate 5->4->3->4->5;
+#          S opens the HaruKaze page (clickEnter 11,14 -> DashTheme04 -> Menu SetCurrentWidget SystemUpgrade);
+#          U/D on the page scroll the text area (slot_keyUp/slot_keyDo), S on the page is a no-op (slot_keyEn -> OperatorWidget::ModeaddOperator);
+#          F is not routed by Menu; B leaves via slot_keyRe -> slots_theme_chage(0) -> DashTheme01 (instrument). Second open/exit cycle identical.

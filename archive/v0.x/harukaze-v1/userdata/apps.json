@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "categories": [
+    {"id":"connect","name":"互联","icon":"res/cat_connect.png"},
+    {"id":"device","name":"设备","icon":"res/cat_device.png"},
+    {"id":"tools","name":"工具","icon":"res/cat_tools.png"},
+    {"id":"system","name":"系统","icon":"res/cat_system.png"}
+  ],
+  "apps": []
+}

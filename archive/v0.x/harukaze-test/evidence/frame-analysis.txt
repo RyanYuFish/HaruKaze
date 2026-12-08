@@ -1,0 +1,40 @@
+# left-rail clusters (x<72, non-dark pixels) and page layout bands
+== /tmp/f20-boot.ppm
+  rail cluster y=72..126  top colors [('003c43', 301), ('00ff18', 85), ('013d44', 43)]
+  rail cluster y=168..204  top colors [('ffffff', 289)]
+  rail cluster y=228..264  top colors [('ffffff', 402)]
+  rail cluster y=288..318  top colors [('edff00', 666)]
+  rail cluster y=342..378  top colors [('ffffff', 698)]
+  rail cluster y=402..438  top colors [('ffffff', 164)]
+  rail cluster y=528..546  top colors [('ffffff', 146)]
+  rail cluster y=558..594  top colors [('242424', 757), ('e5fff7', 142)]
+== /tmp/f20-back1.ppm
+  rail cluster y=72..126  top colors [('003c43', 301), ('00ff18', 85), ('013d44', 43)]
+  rail cluster y=174..198  top colors [('ffffff', 666)]
+  rail cluster y=228..264  top colors [('ffffff', 698)]
+  rail cluster y=282..324  top colors [('ea809e', 164)]
+  rail cluster y=558..594  top colors [('242424', 757), ('e5fff7', 142)]
+
+== page bands (F20)
+  y=10..111 x=21..951  top=[('ffffff', 767), ('e4e4e4', 45)]
+  y=141..161 x=34..164  top=[('ffffff', 94), ('707070', 21)]
+  y=203..225 x=38..283  top=[('a19e9e', 123), ('2d2d2d', 8)]
+  y=236..258 x=36..277  top=[('a19e9e', 134), ('908d8d', 10)]
+  y=269..291 x=50..238  top=[('a19e9e', 93), ('7e7c7c', 12)]
+  y=527..544 x=16..452  top=[('ffffff', 155), ('6c6c6c', 10)]
+  y=559..588 x=7..1015  top=[('242424', 870), ('e5fff7', 177)]
+
+== page bands (F19, factory OTA texts, for comparison)
+  y=10..111 x=21..951  top=[('ffffff', 767), ('e4e4e4', 45)]
+  y=138..163 x=33..222  top=[('ffffff', 144), ('e0e0e0', 8)]
+  y=206..222 x=38..374  top=[('a19e9e', 190), ('6a6868', 14)]
+  y=239..255 x=37..376  top=[('a19e9e', 202), ('6a6868', 15)]
+  y=272..289 x=37..376  top=[('a19e9e', 184), ('6a6868', 14)]
+  y=305..321 x=36..376  top=[('a19e9e', 169), ('6a6868', 13)]
+  y=338..355 x=38..376  top=[('a19e9e', 184), ('6a6868', 13)]
+  y=371..388 x=37..376  top=[('a19e9e', 181), ('6a6868', 13)]
+  y=404..420 x=37..372  top=[('a19e9e', 191), ('6a6868', 14)]
+  y=526..544 x=16..353  top=[('ffffff', 129), ('e0e0e0', 13)]
+  y=559..588 x=7..1015  top=[('242424', 870), ('e5fff7', 177)]
+
+frame md5: open1=open2 a4e3dad72e563ad31039364b05304e43 ; back1=back2 537c59983047099bf7f41a6c04503431
