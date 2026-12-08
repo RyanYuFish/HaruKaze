@@ -15,6 +15,7 @@ HaruKaze 是一个面向特定嵌入式车机仪表环境（基于 ZEEHO AE5i平
 - **低占用图形与按键解耦**：采用 **HKFB 共享显存（ARGB32）+ FIFO 按键转发** 架构，避开固件 DirectFB 单主控（single-master）死锁风险，原生适配车机四键（`U` / `D` / `Set` / `Back`）短按与长按路由。
 - **可校验的 `.hkp` 包管理**：支持三区选择器下的应用安装、启动、进程组回收、同版本重装、卸载与收件箱清理；安装时强制校验 schema、版本、SHA-256、ARMv7 EABI5 ELF 格式与文件树。
 - **独立推包守护进程（`hkd`）**：基于纯 libc socket 监听 `TCP 10088`（走 Wi-Fi Direct），支持状态查询、预检、流式推包与远程装卸。
+- **框架热更新（0.6.2+）**：`kind="runtime"` 的 `.hkp` 可在 userdata 内原子替换插件与安装器，写入目标版本并提示重启；生成与上车步骤见 [运行时热更新](docs/RUNTIME-UPDATE.md)。
 - **自动化回归验证**：支持 ARMv7 QEMU headless 全链路回归测试（校验零崩溃、零异常销毁与零原厂 OTA 弹窗干扰）。
 
 
@@ -57,6 +58,13 @@ cd runtime/tools
 
 ```bash
 python3 runtime/tools/test-f24-headless.py
+```
+
+生成 JeeTerm 可推送的框架热更新包：
+
+```bash
+python3 runtime/tools/make-runtime-hkp.py
+# 产物：HaruKaze/dist/runtime-update/harukaze-runtime-<version>.hkp
 ```
 
 

@@ -91,7 +91,7 @@ def run_round(n):
         print('  [PASS] decoys planted', flush=True)
 
         key_until('D', r'drawSettingbar'); key_until('D', r'keyClickDown start: 13')
-        p = size(); key('S'); wait(r'\[HK\] view v0\.\d+ created', p, 10.0); time.sleep(0.5)
+        p = size(); key('S'); wait(r'\[HK\] view v0\.\d+(?:\.\d+)? created', p, 10.0); time.sleep(0.5)
 
         # install koharu from inbox (cat=inbox is cat 1, rows: hk-probe, hk-sysinfo, koharu)
         p = size(); key('D'); wait(r'\[HK\] op=2 zone=0', p, 4); time.sleep(0.3)

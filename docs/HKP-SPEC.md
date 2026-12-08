@@ -12,13 +12,14 @@
 ├── inbox/<id>-<version>.hkp
 ├── tmp/
 ├── apps.json
+├── runtime.version          # 0.6.2+ 框架热更新目标版本
 └── apps/<id>/<version>/
     ├── manifest.json
     ├── bin/<entry>
     └── res/ (optional)
 ```
 
-插件、安装器和 `hkd` 由车主信任的固件维护流程部署。普通 `.hkp` 只能发布到 `apps/<id>/<version>/`，不得覆盖插件、安装器、hkd、`apps.json` 或系统文件。
+插件、安装器和 `hkd` 由车主信任的固件维护流程部署。普通 `.hkp` 只能发布到 `apps/<id>/<version>/`，不得覆盖插件、安装器、hkd、`apps.json` 或系统文件。唯一例外是 0.6.2+ 受信任的框架热更新包（`kind="runtime"`），详见 [运行时热更新](RUNTIME-UPDATE.md)。
 
 ## 2. 归档与清单
 
@@ -31,9 +32,9 @@
 | `name` | 1–24 个 Unicode 字符 |
 | `version` | 三段无前导零 SemVer，与文件名一致 |
 | `category` | `connect` / `device` / `tools` / `system` |
-| `kind` | 固定 `process` |
+| `kind` | `process`（普通应用）或 `runtime`（仅 `id="harukaze-runtime"` 的框架热更新） |
 | `description` | 可选，最多 120 个 Unicode 字符 |
-| `exec` | `bin/` 下的包内相对路径，并出现在 `files` |
+| `exec` | `process` 必填：`bin/` 下的包内相对路径，并出现在 `files`；`runtime` 必须省略 |
 | `files` | 非空数组；每项 `{path,size,sha256}`，SHA-256 为 64 位小写十六进制 |
 | `icon` | 可选；包内相对路径，推荐 `res/icon.png` |
 
@@ -61,6 +62,7 @@
 3. `hk-install` 在短文件名 YAFFS2 暂存目录完成解析/校验，发布完整版本目录，再通过 `apps.json` 的原子 rename 提交。
 4. 默认拒绝降级；`--force` 仅由受信服务端管理操作调用。GUI 中长按 Set 可发起同版本重装、停止进程、卸载或清理 inbox 文件。
 5. 卸载先从清单移除，再回收版本目录；已启动进程先停止并确认退出。失败时不得删除正在使用的版本。
+6. 框架热更新包使用 `kind="runtime"` / `id="harukaze-runtime"`，只允许 `lib/libharukaze.so`、`bin/hk-install`、`bin/hkd`、`res/icon.png` 四个路径；必须包含 `lib/libharukaze.so`。由 0.6.2+ 的 `hk-install` 原子替换 userdata 运行时文件，写入 `runtime.version` 与 `/tmp/hk-reboot.flag`，拒绝降级和同版本重装（除非 `--force`）。正在运行的 Launcher 仍使用旧映射，须重启仪表后生效。旧安装器不识别该 kind，需先通过可信通道替换 `hk-install`；完整步骤见 [运行时热更新](RUNTIME-UPDATE.md)。
 
 ## 6. 许可与安全
 

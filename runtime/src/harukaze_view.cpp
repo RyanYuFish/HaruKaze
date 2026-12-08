@@ -1,4 +1,4 @@
-// HaruKaze v0.6 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.6.2 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -49,13 +49,18 @@
 
 namespace {
 
-const char *kUserdataRoot = "/media/flash/userdata";
-const char *kHaruKazeRoot = "/media/flash/userdata/harukaze";
-const char *kAppsJson = "/media/flash/userdata/harukaze/apps.json";
-const char *kInboxDir = "/media/flash/userdata/harukaze/inbox";
-const char *kLog = "/media/flash/userdata/harukaze/launch.log";
-const char *kInstallerUser = "/media/flash/userdata/harukaze/bin/hk-install";
-const char *kInstallerApp  = "/application/harukaze/bin/hk-install";
+const char *kRuntimeVersion = "0.6.2";
+const char *kRuntimeId      = "harukaze-runtime";
+const char *kUserdataRoot   = "/media/flash/userdata";
+const char *kHaruKazeRoot   = "/media/flash/userdata/harukaze";
+const char *kAppsJson       = "/media/flash/userdata/harukaze/apps.json";
+const char *kInboxDir       = "/media/flash/userdata/harukaze/inbox";
+const char *kRuntimeVerFile = "/media/flash/userdata/harukaze/runtime.version";
+const char *kRebootFlagPath = "/tmp/hk-reboot.flag";
+const char *kLog            = "/media/flash/userdata/harukaze/launch.log";
+const char *kLogPrev        = "/media/flash/userdata/harukaze/launch.log.1";
+const char *kInstallerUser  = "/media/flash/userdata/harukaze/bin/hk-install";
+const char *kInstallerApp   = "/application/harukaze/bin/hk-install";
 
 enum {
     kScreenW = 1024,
@@ -70,7 +75,8 @@ enum {
     kMaxVisibleRows = 7,
     kHkdPort = 10088,
     kIdleTimerMs = 500,
-    kActiveTimerMs = 50               // 20 Hz HKFB polling while a foreground app is running
+    kActiveTimerMs = 100,             // 10 Hz HKFB polling (throttled for ~80% cluster CPU load)
+    kMaxLogBytes = 128 * 1024         // 128 KiB cap to protect remaining ~63 MiB userdata
 };
 
 enum KeyOp {
@@ -117,7 +123,7 @@ struct AppItem {
 
 struct InboxPkg {
     QString fileName, filePath;
-    QString id, name, version, category, description;
+    QString id, name, version, category, kind, description;
     QImage iconImg;
     bool valid;
     InboxPkg() : valid(false) {}
@@ -128,6 +134,10 @@ void logLine(const QString &s)
     const QByteArray b = s.toUtf8();
     std::fprintf(stderr, "%s\n", b.constData());
     std::fflush(stderr);
+    struct stat st;
+    if (::stat(kLog, &st) == 0 && st.st_size > kMaxLogBytes) {
+        ::rename(kLog, kLogPrev);
+    }
     QFile f(QString::fromLatin1(kLog));
     if (f.open(QIODevice::WriteOnly | QIODevice::Append)) {
         f.write(b);
@@ -142,6 +152,32 @@ void cleanupAppIpc(const QString &appId)
     const QByteArray key = QString::fromLatin1("/tmp/hk-%1.key").arg(appId).toLatin1();
     ::unlink(fb.constData());
     ::unlink(key.constData());
+}
+
+QString readTrimmedSmallFile(const char *path)
+{
+    QFile f(QString::fromLatin1(path));
+    if (!f.open(QIODevice::ReadOnly)) return QString();
+    return QString::fromUtf8(f.read(64)).trimmed();
+}
+
+// Returns non-empty target version when a runtime .hkp update has been installed
+// on disk and is waiting for a dashboard / Launcher restart to take effect.
+QString queryPendingRebootVersion()
+{
+    const QString flagVer = readTrimmedSmallFile(kRebootFlagPath);
+    if (!flagVer.isEmpty()) {
+        if (flagVer == QLatin1String(kRuntimeVersion)) {
+            ::unlink(kRebootFlagPath);
+            return QString();
+        }
+        return flagVer;
+    }
+    const QString diskVer = readTrimmedSmallFile(kRuntimeVerFile);
+    if (!diskVer.isEmpty() && diskVer != QLatin1String(kRuntimeVersion)) {
+        return diskVer;
+    }
+    return QString();
 }
 
 QString categoryDisplayName(const QString &id)
@@ -211,6 +247,10 @@ qint64 computeWatchSignature()
     const QFileInfo afi(QString::fromLatin1(kAppsJson));
     if (afi.exists()) {
         sig ^= (afi.lastModified().toMSecsSinceEpoch() * 131) ^ afi.size();
+    }
+    const QFileInfo rfi(QString::fromLatin1(kRuntimeVerFile));
+    if (rfi.exists()) {
+        sig ^= (rfi.lastModified().toMSecsSinceEpoch() * 257) ^ rfi.size();
     }
     QDir dir(QString::fromLatin1(kInboxDir));
     if (dir.exists()) {
@@ -292,8 +332,12 @@ void inspectPackageArchive(InboxPkg &pkg)
             if (!nm.isEmpty()) pkg.name = nm;
             pkg.version = mo.value(QLatin1String("version")).toString();
             pkg.category = mo.value(QLatin1String("category")).toString();
+            pkg.kind = mo.value(QLatin1String("kind")).toString();
             pkg.description = mo.value(QLatin1String("description")).toString().trimmed();
-            pkg.valid = !pkg.id.isEmpty() && !pkg.version.isEmpty();
+            const bool kindOk = (pkg.kind.isEmpty() ||
+                                 pkg.kind == QLatin1String("process") ||
+                                 (pkg.kind == QLatin1String("runtime") && pkg.id == QLatin1String(kRuntimeId)));
+            pkg.valid = !pkg.id.isEmpty() && !pkg.version.isEmpty() && kindOk;
         }
     }
     if (!iconBytes.isEmpty()) {
@@ -392,7 +436,7 @@ class HaruKazeView : public QWidget
 {
 public:
     explicit HaruKazeView(QWidget *parent)
-        : QWidget(parent), fbFrame_(0), zone_(ZoneCategory), cat_(0), row_(0),
+        : QWidget(parent), fbFrame_(0), fbCacheFrame_(0), zone_(ZoneCategory), cat_(0), row_(0),
           manageIdx_(0), timerId_(0), timerIntervalMs_(kIdleTimerMs),
           bgAccumMs_(0), telemetryTick_(0), keys_(0), noticeOk_(true),
           diskTotal_(0), diskUsed_(0), diskAvail_(0), watchSig_(0)
@@ -402,12 +446,13 @@ public:
         setAutoFillBackground(true);
         brandImg_.loadFromData(kBrandIcon32Png, sizeof(kBrandIcon32Png), "PNG");
         sleddingImg_.loadFromData(kBrandIcon128Png, sizeof(kBrandIcon128Png), "PNG");
+        pendingRebootVer_ = queryPendingRebootVersion();
         reloadAll();
         refreshTelemetry();
         watchSig_ = computeWatchSignature();
         timerId_ = startTimer(timerIntervalMs_);
-        logLine(QString::fromLatin1("[HK] view v0.6 created apps=%1 inbox=%2 sledding=%3x%4 disk_mb=%5 pid=%6")
-                .arg(apps_.size()).arg(inbox_.size())
+        logLine(QString::fromLatin1("[HK] view v%1 created apps=%2 inbox=%3 sledding=%4x%5 disk_mb=%6 pid=%7")
+                .arg(QLatin1String(kRuntimeVersion)).arg(apps_.size()).arg(inbox_.size())
                 .arg(sleddingImg_.width()).arg(sleddingImg_.height())
                 .arg(formatMb(diskTotal_)).arg(int(getpid())));
     }
@@ -415,6 +460,11 @@ public:
     ~HaruKazeView()
     {
         if (timerId_) killTimer(timerId_);
+        for (int i = 0; i < apps_.size(); ++i) {
+            if (apps_[i].running && apps_[i].pid > 0) {
+                terminateApp(apps_[i], false);
+            }
+        }
     }
 
     // Returns true when handled inside HaruKaze, false to let firmware exit/fallback run.
@@ -473,7 +523,7 @@ public:
                 terminateApp(apps_[i], false);
             }
         }
-        fbFrame_ = 0;
+        resetFbCache();
         syncTimerRate();
         zone_ = ZoneCategory;
         manageActions_.clear();
@@ -495,6 +545,7 @@ public:
                 apps_[i].exitedOk = WIFEXITED(st) && WEXITSTATUS(st) == 0;
                 apps_[i].exitStatus = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
                 cleanupAppIpc(apps_[i].id);
+                resetFbCache();
                 logLine(QString::fromLatin1("[HK] app exited %1 status=%2")
                         .arg(apps_[i].id).arg(apps_[i].exitStatus));
                 changed = true;
@@ -509,9 +560,11 @@ public:
             ++telemetryTick_;
             QFile state(QString::fromLatin1(kHaruKazeRoot) + QLatin1String("/run/hkd.state"));
             QString status = QString::fromUtf8("JeeTerm 未连接");
+            bool receivingNow = false;
             if (state.open(QIODevice::ReadOnly)) {
                 const QByteArray data = state.read(512);
                 if (data.contains("\nphase=receiving\n")) {
+                    receivingNow = true;
                     const int start = data.indexOf("\npct=");
                     const int end = data.indexOf('\n', start + 5);
                     bool ok = false;
@@ -525,19 +578,26 @@ public:
                     status = QString::fromUtf8("JeeTerm 已收包");
                 }
             }
+            if (!receivingNow && !pendingRebootVer_.isEmpty()) {
+                status = QString::fromUtf8("待重启生效 v%1").arg(pendingRebootVer_);
+            }
             if (linkStatus_ != status) {
                 linkStatus_ = status;
                 changed = true;
             }
+
             const qint64 sig = computeWatchSignature();
             if (sig != watchSig_) {
                 watchSig_ = sig;
+                pendingRebootVer_ = queryPendingRebootVersion();
                 reloadAll();
                 refreshTelemetry();
                 noticeOk_ = true;
-                notice_ = QString::fromUtf8("应用列表与收件箱已同步更新");
-                logLine(QString::fromLatin1("[HK] live-reload apps=%1 inbox=%2")
-                        .arg(apps_.size()).arg(inbox_.size()));
+                notice_ = !pendingRebootVer_.isEmpty()
+                    ? QString::fromUtf8("框架已更新至 v%1，请重启仪表生效").arg(pendingRebootVer_)
+                    : QString::fromUtf8("应用列表与收件箱已同步更新");
+                logLine(QString::fromLatin1("[HK] live-reload apps=%1 inbox=%2 reboot_ver=%3")
+                        .arg(apps_.size()).arg(inbox_.size()).arg(pendingRebootVer_));
                 changed = true;
             } else if ((telemetryTick_ % 3 == 0) && catIds_.value(cat_) == QLatin1String("inbox")) {
                 const quint64 prevAvail = diskAvail_;
@@ -549,7 +609,7 @@ public:
             }
         }
 
-        const quint32 fbFrame = readForegroundFb(0);
+        const quint32 fbFrame = readForegroundFb(false);
         if (fbFrame != fbFrame_) {
             if (fbFrame_ == 0 && fbFrame)
                 logLine(QString::fromLatin1("[HK] hkfb first frame=%1").arg(fbFrame));
@@ -565,6 +625,7 @@ protected:
         zone_ = ZoneCategory;
         manageActions_.clear();
         notice_.clear();
+        pendingRebootVer_ = queryPendingRebootVersion();
         reloadAll();
         refreshTelemetry();
         watchSig_ = computeWatchSignature();
@@ -581,12 +642,9 @@ protected:
         // Full black backing masks host-shell widgets while keeping [0..93] & [551..599] pure black.
         p.fillRect(rect(), QColor(0, 0, 0));
 
-        {
-            QImage fb;
-            if (readForegroundFb(&fb)) {
-                p.drawImage(0, kSafeTop, fb);
-                return;
-            }
+        if (readForegroundFb(true) && !fbCache_.isNull()) {
+            p.drawImage(0, kSafeTop, fbCache_);
+            return;
         }
 
         const QString fontFamily = QString::fromUtf8("Alibaba PuHuiTi");
@@ -609,8 +667,14 @@ protected:
         p.drawText(QRect(52, kSafeTop + 6, kRailW - 60, 36),
                    Qt::AlignLeft | Qt::AlignVCenter, QString::fromLatin1("HaruKaze"));
         p.setFont(hintFont);
+        if (!pendingRebootVer_.isEmpty() && linkStatus_.startsWith(QString::fromUtf8("待重启"))) {
+            p.setPen(QColor(255, 204, 77));
+        } else {
+            p.setPen(Qt::white);
+        }
         p.drawText(QRect(12, kSafeTop + 42, kRailW - 24, 24),
                    Qt::AlignLeft | Qt::AlignVCenter, linkStatus_);
+
         p.setFont(midFont);
         const QFontMetrics fmMid(midFont);
         const int firstCategory = qMax(0, cat_ - 5);
@@ -654,7 +718,6 @@ protected:
         const QString curCat = catIds_.value(cat_);
         const bool isInbox = (curCat == QLatin1String("inbox"));
         const int totalVis = itemCountForCat(curCat);
-        // On "应用安装" Tab while focus is in ZoneCategory (or inbox empty), NO inbox item is selected.
         const bool inboxOverviewMode = isInbox && (zone_ == ZoneCategory || inbox_.isEmpty());
 
         p.setFont(smallFont);
@@ -739,7 +802,12 @@ protected:
 
                 if (!stText.isEmpty()) {
                     p.setFont(smallFont);
-                    if (!activeFocus) p.setPen(QColor(170, 174, 184));
+                    if (!activeFocus) {
+                        if (stText == QString::fromUtf8("待重启") || stText == QString::fromUtf8("框架更新"))
+                            p.setPen(QColor(255, 204, 77));
+                        else
+                            p.setPen(QColor(170, 174, 184));
+                    }
                     p.drawText(QRect(kListEnd - 120, rowTop, 108, 46),
                                Qt::AlignRight | Qt::AlignVCenter, stText);
                 }
@@ -765,6 +833,14 @@ protected:
     }
 
 private:
+    // Release cached QImage immediately on app exit to return ~1.86 MB RAM to the 50 MB budget.
+    void resetFbCache()
+    {
+        fbFrame_ = 0;
+        fbCacheFrame_ = 0;
+        fbCache_ = QImage();
+    }
+
     void syncTimerRate()
     {
         bool anyRunning = false;
@@ -783,11 +859,6 @@ private:
         }
     }
 
-    // White-bordered pure-black card shown when "应用安装" Tab is active with no inbox item selected:
-    //   - White border + #000000 black background
-    //   - Official Material Icons "Sledding" (U+E5BF) white logo
-    //   - Real userdata statvfs disk occupancy bar & numbers
-    //   - Wi-Fi Direct connection prompt + dedicated port 10088 (avoiding SSH 22)
     void paintInboxOverviewCard(QPainter &p, const QRect &cardRect,
                                 const QFont &titleFont, const QFont &bodyFont, const QFont &hintFont)
     {
@@ -814,7 +885,8 @@ private:
         p.setPen(QColor(186, 190, 200));
         p.drawText(QRect(kCardX + 16, kSafeTop + 168, kCardW - 32, 22),
                    Qt::AlignHCenter | Qt::AlignVCenter,
-                   QString::fromUtf8("无线推送 .hkp 应用包 · 收件箱 %1 项").arg(inbox_.size()));
+                   QString::fromUtf8("HaruKaze v%1 · 收件箱 %2 项")
+                       .arg(QLatin1String(kRuntimeVersion)).arg(inbox_.size()));
 
         // 3. Disk usage panel (userdata statvfs)
         const QRect diskBox(kCardX + 20, kSafeTop + 198, kCardW - 40, 76);
@@ -898,18 +970,29 @@ private:
                    Qt::AlignLeft | Qt::AlignVCenter,
                    QString::fromUtf8("专有通道：%1:%2（避开 SSH 22）").arg(p2pIp_).arg(int(kHkdPort)));
 
-        // 5. Optional status notice banner (dark-mode palette)
-        if (!notice_.isEmpty()) {
+        // 5. Status / pending-reboot notice banner (dark-mode palette)
+        const QString effNotice = !notice_.isEmpty()
+            ? notice_
+            : (!pendingRebootVer_.isEmpty()
+                   ? QString::fromUtf8("框架更新 v%1 已就绪，请重启仪表应用更改").arg(pendingRebootVer_)
+                   : QString());
+        if (!effNotice.isEmpty()) {
+            const bool isPendingHint = notice_.isEmpty() && !pendingRebootVer_.isEmpty();
             const QRect banner(kCardX + 20, kSafeBot - 70, kCardW - 40, 26);
             QPainterPath bp;
             bp.addRoundedRect(QRectF(banner), 6.0, 6.0);
-            p.fillPath(bp, noticeOk_ ? QColor(20, 62, 42) : QColor(72, 24, 32));
+            if (isPendingHint) {
+                p.fillPath(bp, QColor(68, 50, 14));
+                p.setPen(QColor(255, 214, 102));
+            } else {
+                p.fillPath(bp, noticeOk_ ? QColor(20, 62, 42) : QColor(72, 24, 32));
+                p.setPen(noticeOk_ ? QColor(124, 242, 172) : QColor(255, 146, 158));
+            }
             p.setFont(hintFont);
-            p.setPen(noticeOk_ ? QColor(124, 242, 172) : QColor(255, 146, 158));
             const QFontMetrics fmHint(hintFont);
             p.drawText(QRect(banner.left() + 10, banner.top(), banner.width() - 20, banner.height()),
                        Qt::AlignHCenter | Qt::AlignVCenter,
-                       fmHint.elidedText(notice_, Qt::ElideRight, banner.width() - 20));
+                       fmHint.elidedText(effNotice, Qt::ElideRight, banner.width() - 20));
         }
 
         // 6. Bottom operation hint
@@ -953,7 +1036,10 @@ private:
         if (isInbox) {
             if (row_ >= 0 && row_ < inbox_.size()) {
                 const InboxPkg &pkg = inbox_.at(row_);
-                paintAppIcon(p, iconRect, 28.0, pkg.iconImg, pkg.name, sakura);
+                const bool isRuntime = isRuntimePkg(pkg);
+                paintAppIcon(p, iconRect, 28.0,
+                             pkg.iconImg.isNull() && isRuntime ? brandImg_ : pkg.iconImg,
+                             pkg.name, sakura);
 
                 p.setFont(titleFont);
                 p.setPen(QColor(0, 0, 0));
@@ -963,15 +1049,22 @@ private:
 
                 p.setFont(bodyFont);
                 p.setPen(QColor(34, 34, 34));
-                const QString desc = pkg.description.isEmpty()
-                    ? QString::fromUtf8("待安装应用包：%1").arg(pkg.fileName)
-                    : pkg.description;
+                const QString desc = !pkg.description.isEmpty()
+                    ? pkg.description
+                    : (isRuntime
+                           ? QString::fromUtf8("HaruKaze 运行时框架更新包（当前运行 v%1，安装后重启仪表生效）")
+                                 .arg(QLatin1String(kRuntimeVersion))
+                           : QString::fromUtf8("待安装应用包：%1").arg(pkg.fileName));
                 p.drawText(QRect(kCardX + 24, kSafeTop + 248, kCardW - 48, 52),
                            Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap, desc);
 
-                const QString verLine = QString::fromUtf8("Version: %1 · %2")
-                    .arg(pkg.version.isEmpty() ? QString::fromLatin1("-") : pkg.version)
-                    .arg(categoryDisplayName(pkg.category));
+                const QString verLine = isRuntime
+                    ? QString::fromUtf8("目标版本: v%1 · 当前运行: v%2")
+                          .arg(pkg.version.isEmpty() ? QString::fromLatin1("-") : pkg.version)
+                          .arg(QLatin1String(kRuntimeVersion))
+                    : QString::fromUtf8("Version: %1 · %2")
+                          .arg(pkg.version.isEmpty() ? QString::fromLatin1("-") : pkg.version)
+                          .arg(categoryDisplayName(pkg.category));
                 p.drawText(QRect(kCardX + 20, kSafeTop + 304, kCardW - 40, 24),
                            Qt::AlignHCenter | Qt::AlignVCenter, verLine);
 
@@ -1029,7 +1122,8 @@ private:
                 p.setFont(titleFont);
                 p.setPen(QColor(0, 0, 0));
                 p.drawText(QRect(kCardX + 16, kSafeTop + 202, kCardW - 32, 38),
-                           Qt::AlignHCenter | Qt::AlignVCenter, QString::fromLatin1("HaruKaze"));
+                           Qt::AlignHCenter | Qt::AlignVCenter,
+                           QString::fromLatin1("HaruKaze v") + QLatin1String(kRuntimeVersion));
                 p.setFont(bodyFont);
                 p.setPen(QColor(100, 100, 106));
                 p.drawText(QRect(kCardX + 24, kSafeTop + 252, kCardW - 48, 52),
@@ -1038,17 +1132,28 @@ private:
             }
         }
 
-        if (!notice_.isEmpty()) {
+        const QString effNotice = !notice_.isEmpty()
+            ? notice_
+            : (!pendingRebootVer_.isEmpty()
+                   ? QString::fromUtf8("框架已更新至 v%1，请重启仪表应用更改").arg(pendingRebootVer_)
+                   : QString());
+        if (!effNotice.isEmpty()) {
+            const bool isPendingHint = notice_.isEmpty() && !pendingRebootVer_.isEmpty();
             const QRect banner(kCardX + 20, kSafeBot - 72, kCardW - 40, 28);
             QPainterPath bp;
             bp.addRoundedRect(QRectF(banner), 6.0, 6.0);
-            p.fillPath(bp, noticeOk_ ? QColor(232, 247, 238) : QColor(253, 236, 238));
+            if (isPendingHint) {
+                p.fillPath(bp, QColor(254, 243, 199));
+                p.setPen(QColor(146, 64, 14));
+            } else {
+                p.fillPath(bp, noticeOk_ ? QColor(232, 247, 238) : QColor(253, 236, 238));
+                p.setPen(noticeOk_ ? QColor(16, 118, 60) : QColor(196, 36, 48));
+            }
             p.setFont(hintFont);
-            p.setPen(noticeOk_ ? QColor(16, 118, 60) : QColor(196, 36, 48));
             const QFontMetrics fmHint(hintFont);
             p.drawText(QRect(banner.left() + 10, banner.top(), banner.width() - 20, banner.height()),
                        Qt::AlignHCenter | Qt::AlignVCenter,
-                       fmHint.elidedText(notice_, Qt::ElideRight, banner.width() - 20));
+                       fmHint.elidedText(effNotice, Qt::ElideRight, banner.width() - 20));
         }
 
         p.setFont(hintFont);
@@ -1057,7 +1162,10 @@ private:
         if (zone_ == ZoneCategory) {
             footer = QString::fromUtf8("按下Set进入列表  Back返回仪表");
         } else if (isInbox) {
-            footer = QString::fromUtf8("按下Set安装应用  长按Set管理  Back返回分类");
+            const bool selRuntime = (row_ >= 0 && row_ < inbox_.size() && isRuntimePkg(inbox_.at(row_)));
+            footer = selRuntime
+                ? QString::fromUtf8("按下Set更新框架  长按Set管理  Back返回分类")
+                : QString::fromUtf8("按下Set安装应用  长按Set管理  Back返回分类");
         } else {
             footer = QString::fromUtf8("按下Set进入  长按Set管理");
         }
@@ -1073,9 +1181,11 @@ private:
         QString title, sub;
         if (isInbox && row_ >= 0 && row_ < inbox_.size()) {
             const InboxPkg &pkg = inbox_.at(row_);
-            icon = pkg.iconImg;
+            icon = (pkg.iconImg.isNull() && isRuntimePkg(pkg)) ? brandImg_ : pkg.iconImg;
             title = pkg.name;
-            sub = QString::fromUtf8("安装包管理 · Version %1").arg(pkg.version.isEmpty() ? QString::fromLatin1("-") : pkg.version);
+            sub = (isRuntimePkg(pkg) ? QString::fromUtf8("框架更新管理 · Version %1")
+                                     : QString::fromUtf8("安装包管理 · Version %1"))
+                      .arg(pkg.version.isEmpty() ? QString::fromLatin1("-") : pkg.version);
         } else {
             const int idx = selectedApp();
             if (idx >= 0) {
@@ -1128,9 +1238,21 @@ private:
                    QString::fromUtf8("上/下选择  按下Set确认  Back取消"));
     }
 
+    bool isRuntimePkg(const InboxPkg &pkg) const
+    {
+        return pkg.kind == QLatin1String("runtime") && pkg.id == QLatin1String(kRuntimeId);
+    }
+
     QString inboxStatusLabel(const InboxPkg &pkg) const
     {
         if (!pkg.valid) return QString::fromUtf8("格式无效");
+        if (isRuntimePkg(pkg)) {
+            if (!pendingRebootVer_.isEmpty() && pendingRebootVer_ == pkg.version)
+                return QString::fromUtf8("待重启");
+            if (pkg.version == QLatin1String(kRuntimeVersion) && pendingRebootVer_.isEmpty())
+                return QString::fromUtf8("当前版本");
+            return QString::fromUtf8("框架更新");
+        }
         for (int i = 0; i < apps_.size(); ++i) {
             if (apps_[i].id == pkg.id) {
                 if (apps_[i].version == pkg.version) return QString::fromUtf8("已安装");
@@ -1363,11 +1485,19 @@ private:
             const InboxPkg &pkg = inbox_.at(row_);
             const QString st = inboxStatusLabel(pkg);
             if (pkg.valid) {
-                manageActions_.append(ManageOption(
-                    ActInstallPkg,
-                    st == QString::fromUtf8("已安装")
-                        ? QString::fromUtf8("重新安装应用包")
-                        : QString::fromUtf8("安装此应用包")));
+                if (isRuntimePkg(pkg)) {
+                    manageActions_.append(ManageOption(
+                        ActInstallPkg,
+                        (st == QString::fromUtf8("当前版本") || st == QString::fromUtf8("待重启"))
+                            ? QString::fromUtf8("强制重装框架更新包")
+                            : QString::fromUtf8("安装框架更新包")));
+                } else {
+                    manageActions_.append(ManageOption(
+                        ActInstallPkg,
+                        st == QString::fromUtf8("已安装")
+                            ? QString::fromUtf8("重新安装应用包")
+                            : QString::fromUtf8("安装此应用包")));
+                }
             }
             manageActions_.append(ManageOption(ActDeletePkg, QString::fromUtf8("删除收件箱安装包"), true));
             manageActions_.append(ManageOption(ActCancel, QString::fromUtf8("取消返回")));
@@ -1442,7 +1572,10 @@ private:
             notice_ = QString::fromUtf8("安装包清单无效，无法安装");
             return;
         }
-        const bool alreadySame = (inboxStatusLabel(pkg) == QString::fromUtf8("已安装"));
+        const QString st = inboxStatusLabel(pkg);
+        const bool alreadySame = (st == QString::fromUtf8("已安装") ||
+                                  st == QString::fromUtf8("当前版本") ||
+                                  st == QString::fromUtf8("待重启"));
         installPackagePath(pkg.filePath, force || alreadySame);
     }
 
@@ -1454,6 +1587,7 @@ private:
             : runInstallerCmd(pkgPath, QString(), out);
         logLine(QString::fromLatin1("[HK] install path=%1 force=%2 rc=%3 out=%4")
                 .arg(pkgPath).arg(int(force)).arg(rc).arg(out));
+        pendingRebootVer_ = queryPendingRebootVersion();
         reloadAll();
         refreshTelemetry();
         watchSig_ = computeWatchSignature();
@@ -1462,11 +1596,15 @@ private:
             if (out.contains(apps_[i].id) && !apps_[i].iconImg.isNull())
                 hasIcon = true;
         }
-        logLine(QString::fromLatin1("[HK] post-install apps=%1 icon_loaded=%2")
-                .arg(apps_.size()).arg(int(hasIcon)));
+        logLine(QString::fromLatin1("[HK] post-install apps=%1 icon_loaded=%2 reboot_ver=%3")
+                .arg(apps_.size()).arg(int(hasIcon)).arg(pendingRebootVer_));
         if (rc == 0) {
             noticeOk_ = true;
-            notice_ = QString::fromUtf8("安装成功：%1").arg(out.section(QLatin1Char('\n'), 0, 0));
+            if (out.startsWith(QLatin1String("OK runtime ")) && !pendingRebootVer_.isEmpty()) {
+                notice_ = QString::fromUtf8("框架已更新至 v%1，请重启仪表以应用更改").arg(pendingRebootVer_);
+            } else {
+                notice_ = QString::fromUtf8("安装成功：%1").arg(out.section(QLatin1Char('\n'), 0, 0));
+            }
         } else {
             noticeOk_ = false;
             notice_ = QString::fromUtf8("安装失败 (%1)").arg(out.section(QLatin1Char('\n'), 0, 0));
@@ -1510,7 +1648,7 @@ private:
         const int idx = selectedApp();
         if (idx < 0) return;
         terminateApp(apps_[idx], true);
-        fbFrame_ = 0;
+        resetFbCache();
         syncTimerRate();
     }
 
@@ -1556,9 +1694,8 @@ private:
                      : QString::fromUtf8("删除失败：%1").arg(fn);
     }
 
-    // HKFB: a foreground app without Qt/DirectFB (they cannot share the single-master
-    // DirectFB with Launcher) renders ARGB32 into /tmp/hk-<id>.fb; the host blits it
-    // into the safe area.  Header (little-endian u32): magic 'HKFB', w, h, frame.
+    // HKFB: a foreground app without Qt/DirectFB renders ARGB32 into /tmp/hk-<id>.fb;
+    // the host blits it into the safe area. Header (little-endian u32): magic 'HKFB', w, h, frame.
     static const quint32 kFbMagic = 0x42464b48u;
 
     int foregroundFbApp() const
@@ -1570,8 +1707,8 @@ private:
         return -1;
     }
 
-    // Returns frame counter (0 = unavailable); fills img when non-null.
-    quint32 readForegroundFb(QImage *img) const
+    // Returns frame counter (0 = unavailable). When loadPixels=true, reuses fbCache_ in-place.
+    quint32 readForegroundFb(bool loadPixels)
     {
         const int i = foregroundFbApp();
         if (i < 0) return 0;
@@ -1581,13 +1718,16 @@ private:
         if (f.read(reinterpret_cast<char*>(hdr), 16) != 16 || hdr[0] != kFbMagic) return 0;
         const quint32 w = hdr[1], h = hdr[2];
         if (w == 0 || h == 0 || w > 1024 || h > 456) return 0;
-        if (img) {
-            QByteArray px = f.read(qint64(w) * h * 4);
-            if (px.size() != int(w * h * 4)) return 0;
-            *img = QImage(reinterpret_cast<const uchar*>(px.constData()), int(w), int(h), int(w * 4),
-                          QImage::Format_ARGB32).copy();
+        const quint32 frame = hdr[3] ? hdr[3] : 1;
+        if (loadPixels && (fbCacheFrame_ != frame || fbCache_.width() != int(w) || fbCache_.height() != int(h))) {
+            if (fbCache_.width() != int(w) || fbCache_.height() != int(h) || fbCache_.format() != QImage::Format_ARGB32) {
+                fbCache_ = QImage(int(w), int(h), QImage::Format_ARGB32);
+            }
+            const qint64 want = qint64(w) * h * 4;
+            if (f.read(reinterpret_cast<char*>(fbCache_.bits()), want) != want) return 0;
+            fbCacheFrame_ = frame;
         }
-        return hdr[3] ? hdr[3] : 1;
+        return frame;
     }
 
     bool forwardToForegroundApp(KeyOp op)
@@ -1631,6 +1771,7 @@ private:
 
         // Remove any stale HKFB/FIFO left by a previously crashed run before spawning.
         cleanupAppIpc(app.id);
+        resetFbCache();
 
         const QByteArray path = app.execPath.toUtf8();
         const QByteArray workDir = QFileInfo(app.execPath).absolutePath().toUtf8();
@@ -1682,14 +1823,15 @@ private:
         }
     }
 
-    quint32 fbFrame_;
+    quint32 fbFrame_, fbCacheFrame_;
+    QImage fbCache_;
     FocusZone zone_;
     QStringList catIds_, catNames_;
     QList<AppItem> apps_;
     QList<InboxPkg> inbox_;
     QList<ManageOption> manageActions_;
     QImage brandImg_, sleddingImg_;
-    QString linkStatus_;
+    QString linkStatus_, pendingRebootVer_;
     int cat_, row_, manageIdx_, timerId_, timerIntervalMs_, bgAccumMs_, telemetryTick_, keys_;
     QString notice_;
     bool noticeOk_;

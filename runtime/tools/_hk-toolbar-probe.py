@@ -104,7 +104,7 @@ def run_one_round(round_idx):
         key_until('D', r'keyClickDown start: 13')
         p_open = log_size()
         send_key('S', 0.15)
-        wait_serial(r'\[HK\] view v0\.6 created apps=1 inbox=(?:2|3) sledding=128x128 disk_mb=[1-9]\d*\.\d', p_open, 8.0)
+        wait_serial(r'\[HK\] view v0\.6(?:\.2)? created apps=1 inbox=(?:2|3) sledding=128x128 disk_mb=[1-9]\d*\.\d', p_open, 8.0)
         time.sleep(0.5)
 
         # 2. ZoneCategory -> S enters ZoneList (tools) -> short B returns to ZoneCategory

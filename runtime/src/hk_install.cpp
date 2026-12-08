@@ -1,11 +1,12 @@
 // hk-install — .hkp (schema 1) package installer & uninstaller for AE5i / HaruKaze.
 // Supports:
-//   hk-install [--force] <pkg.hkp>
+//   hk-install [--force] <pkg.hkp>        (supports kind="process" apps & kind="runtime" framework)
 //   hk-install --uninstall <app-id>
 // Reads a gzipped tar (zlib gz*, no QtNetwork), validates schema 1, SHA-256,
-// ELF32 ARM EABI5 + interpreter, then atomically publishes apps/<id>/<version>
-// and atomically replaces apps.json via rename(2).
+// ELF32 ARM EABI5 + interpreter/ET_DYN, checks userdata free space (>=15 MiB),
+// then atomically publishes apps/<id>/<version> or runtime binaries via rename(2).
 #include <QtCore/qstring.h>
+#include <QtCore/qstringlist.h>
 #include <QtCore/qfile.h>
 #include <QtCore/qfileinfo.h>
 #include <QtCore/qdir.h>
@@ -20,10 +21,14 @@
 #include <cstring>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <vector>
 
 namespace {
-const char *kRootDefault = "/media/flash/userdata/harukaze";
+const char *kRootDefault       = "/media/flash/userdata/harukaze";
+const char *kRuntimeId         = "harukaze-runtime";
+const char *kRebootFlagPath    = "/tmp/hk-reboot.flag";
+const quint64 kMinFreeBytes    = 15ULL * 1024ULL * 1024ULL; // 15 MiB safety floor on userdata
 
 const char *rootDirPath()
 {
@@ -42,6 +47,16 @@ int fail(const char *msg, int code = 1)
 {
     std::fprintf(stderr, "%s\n", msg);
     return code;
+}
+
+bool checkFreeSpace(const QString &dirPath, quint64 minBytes)
+{
+    struct statvfs st;
+    if (::statvfs(dirPath.toUtf8().constData(), &st) != 0) return true; // non-fatal if unavailable
+    const quint64 bsize = st.f_frsize ? static_cast<quint64>(st.f_frsize)
+                                      : static_cast<quint64>(st.f_bsize);
+    const quint64 avail = static_cast<quint64>(st.f_bavail) * bsize;
+    return avail >= minBytes;
 }
 
 QByteArray field(const char *p, int n)
@@ -179,6 +194,14 @@ bool isElf32Arm(const QByteArray &b)
            b[4] == 1 && b[5] == 1 && static_cast<unsigned char>(b[18]) == 40;
 }
 
+bool isElf32ArmShared(const QByteArray &b)
+{
+    if (!isElf32Arm(b)) return false;
+    const quint16 eType = static_cast<quint16>(
+        static_cast<unsigned char>(b[16]) | (static_cast<unsigned char>(b[17]) << 8));
+    return eType == 3; // ET_DYN
+}
+
 bool hasInterpreter(const QByteArray &b)
 {
     return b.contains(QByteArray("/lib/ld-linux-armhf.so.3"));
@@ -191,6 +214,25 @@ bool writeAll(const QString &path, const QByteArray &data)
     if (f.write(data) != data.size()) return false;
     f.flush();
     ::fsync(f.handle());
+    return true;
+}
+
+// Atomically replace targetPath using a short sibling temp name (yaffs2 safe).
+bool atomicReplaceFile(const QString &targetPath, const QByteArray &data, mode_t mode)
+{
+    const QFileInfo fi(targetPath);
+    QDir().mkpath(fi.absolutePath());
+    const QString tmpPath = fi.absolutePath() + QLatin1String("/.u")
+                          + QString::number(int(::getpid()), 36);
+    if (!writeAll(tmpPath, data)) {
+        QFile::remove(tmpPath);
+        return false;
+    }
+    ::chmod(tmpPath.toUtf8().constData(), mode);
+    if (::rename(tmpPath.toUtf8().constData(), targetPath.toUtf8().constData()) != 0) {
+        QFile::remove(tmpPath);
+        return false;
+    }
     return true;
 }
 
@@ -241,8 +283,8 @@ bool removeDirRecursive(const QString &dirPath)
 
 int doUninstall(const QString &id)
 {
-    if (!isValidAppId(id))
-        return fail("E_SCHEMA: invalid app id", 2);
+    if (!isValidAppId(id) || id == QLatin1String(kRuntimeId))
+        return fail("E_SCHEMA: invalid or protected app id", 2);
     const QString root = QString::fromUtf8(rootDirPath());
     const QString jsonPath = root + QLatin1String("/apps.json");
     QJsonArray arr = readCurrentApps(jsonPath);
@@ -270,6 +312,91 @@ int doUninstall(const QString &id)
     return 0;
 }
 
+// Install dedicated HaruKaze runtime update package (kind="runtime", id="harukaze-runtime").
+int installRuntimePackage(const QString &version, const QJsonArray &files,
+                          const std::vector<Entry> &entries, bool force)
+{
+    const QString root = QString::fromUtf8(rootDirPath());
+    const QString verFile = root + QLatin1String("/runtime.version");
+    QString curVer;
+    {
+        QFile vf(verFile);
+        if (vf.open(QIODevice::ReadOnly))
+            curVer = QString::fromUtf8(vf.read(64)).trimmed();
+    }
+    if (!force && !curVer.isEmpty()) {
+        const int cmp = compareSemVer(version, curVer);
+        if (cmp < 0) {
+            std::fprintf(stderr, "E_VERSION: runtime downgrade %s < %s rejected\n",
+                         version.toUtf8().constData(), curVer.toUtf8().constData());
+            return 3;
+        }
+        if (cmp == 0) {
+            std::fprintf(stderr, "E_VERSION: runtime %s already installed\n",
+                         version.toUtf8().constData());
+            return 3;
+        }
+    }
+
+    // Strict whitelist of allowed runtime payload paths -> destination paths.
+    struct Target { QString pkgPath; QString dstPath; bool isSharedLib; QByteArray data; };
+    std::vector<Target> plan;
+    bool hasMainSo = false;
+
+    for (int i = 0; i < files.size(); ++i) {
+        const QString p = files.at(i).toObject().value(QLatin1String("path")).toString();
+        QByteArray data;
+        if (!findEntry(entries, p, data))
+            return fail("E_HASH: missing runtime file");
+
+        Target t;
+        t.pkgPath = p;
+        t.data = data;
+        if (p == QLatin1String("lib/libharukaze.so")) {
+            if (!isElf32ArmShared(data))
+                return fail("E_ELF: libharukaze.so is not ARM32 ET_DYN");
+            t.dstPath = root + QLatin1String("/libharukaze.so");
+            t.isSharedLib = true;
+            hasMainSo = true;
+        } else if (p == QLatin1String("bin/hk-install")) {
+            if (!isElf32Arm(data) || !hasInterpreter(data))
+                return fail("E_ELF: hk-install invalid ARM32 binary");
+            t.dstPath = root + QLatin1String("/bin/hk-install");
+            t.isSharedLib = false;
+        } else if (p == QLatin1String("bin/hkd")) {
+            if (!isElf32Arm(data) || !hasInterpreter(data))
+                return fail("E_ELF: hkd invalid ARM32 binary");
+            t.dstPath = root + QLatin1String("/bin/hkd");
+            t.isSharedLib = false;
+        } else if (p == QLatin1String("res/icon.png")) {
+            continue; // preview icon only, not deployed to runtime root
+        } else {
+            std::fprintf(stderr, "E_SCHEMA: disallowed runtime path %s\n", p.toUtf8().constData());
+            return 1;
+        }
+        plan.push_back(t);
+    }
+
+    if (!hasMainSo)
+        return fail("E_SCHEMA: runtime package must include lib/libharukaze.so");
+
+    for (size_t i = 0; i < plan.size(); ++i) {
+        if (!atomicReplaceFile(plan[i].dstPath, plan[i].data, 0755)) {
+            std::fprintf(stderr, "E_IO: atomic replace failed for %s\n",
+                         plan[i].dstPath.toUtf8().constData());
+            return 1;
+        }
+    }
+
+    const QByteArray verBytes = (version + QLatin1String("\n")).toUtf8();
+    atomicReplaceFile(verFile, verBytes, 0644);
+    writeAll(QString::fromLatin1(kRebootFlagPath), verBytes);
+    ::sync();
+
+    std::printf("OK runtime %s (reboot required)\n", version.toUtf8().constData());
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -289,6 +416,10 @@ int main(int argc, char **argv)
                              "       hk-install --uninstall <app-id>\n");
         return 2;
     }
+
+    const QString root = QString::fromUtf8(rootDirPath());
+    if (!checkFreeSpace(root, kMinFreeBytes))
+        return fail("E_SPACE: userdata free space below 15 MiB");
 
     const QFileInfo pkgInfo(pkg);
     if (!pkgInfo.exists() || pkgInfo.size() <= 0 || pkgInfo.size() > 8 * 1024 * 1024)
@@ -318,13 +449,16 @@ int main(int argc, char **argv)
     const QString exec = mo.value(QLatin1String("exec")).toString();
     const QString description = mo.value(QLatin1String("description")).toString().trimmed();
     int verNums[3];
+
+    const bool isRuntime = (kind == QLatin1String("runtime") && id == QLatin1String(kRuntimeId));
     if (!isValidAppId(id) || !parseSemVer(version, verNums) ||
         name.isEmpty() || name.size() > 24 || description.size() > 120 ||
-        !exec.startsWith(QLatin1String("bin/")) ||
-        kind != QLatin1String("process") ||
         (category != QLatin1String("connect") && category != QLatin1String("device") &&
          category != QLatin1String("tools") && category != QLatin1String("system")))
         return fail("E_SCHEMA: missing or invalid field");
+
+    if (!isRuntime && (kind != QLatin1String("process") || !exec.startsWith(QLatin1String("bin/"))))
+        return fail("E_SCHEMA: invalid kind or exec");
 
     const QJsonArray files = mo.value(QLatin1String("files")).toArray();
     if (files.isEmpty()) return fail("E_SCHEMA: files empty");
@@ -347,8 +481,13 @@ int main(int argc, char **argv)
             std::fprintf(stderr, "E_HASH: mismatch %s\n", p.toUtf8().constData());
             return 1;
         }
-        if (p == exec) execListed = true;
+        if (!isRuntime && p == exec) execListed = true;
     }
+
+    if (isRuntime) {
+        return installRuntimePackage(version, files, entries, force);
+    }
+
     if (!execListed) return fail("E_SCHEMA: exec not listed in files[]");
 
     QByteArray elf;
@@ -356,7 +495,6 @@ int main(int argc, char **argv)
     if (!isElf32Arm(elf) || !hasInterpreter(elf))
         return fail("E_ELF: wrong machine or interpreter");
 
-    const QString root = QString::fromUtf8(rootDirPath());
     const QString jsonPath = root + QLatin1String("/apps.json");
     QJsonArray arr = readCurrentApps(jsonPath);
     for (int i = 0; i < arr.size(); ++i) {
