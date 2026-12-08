@@ -1,0 +1,69 @@
+# HaruKaze .hkp 应用包规范
+
+> **v1.0 · 2026-12-08**。应用包唯一后缀为 `.hkp`（`.hap` 是历史笔误，不接受）。应用只从收件箱经 `hk-install` 校验、安装，再由用户显式启动。 [v1.0 总览](../README.md) · [架构](ARCHITECTURE.md)
+
+## 1. 设备目录
+
+```text
+/media/flash/userdata/harukaze/
+├── libharukaze.so
+├── bin/hk-install
+├── bin/hkd
+├── inbox/<id>-<version>.hkp
+├── tmp/
+├── apps.json
+├── runtime.version          # 0.6.2+ 框架热更新目标版本
+└── apps/<id>/<version>/
+    ├── manifest.json
+    ├── bin/<entry>
+    └── res/ (optional)
+```
+
+插件、安装器和 `hkd` 由车主信任的固件维护流程部署。普通 `.hkp` 只能发布到 `apps/<id>/<version>/`，不得覆盖插件、安装器、hkd、`apps.json` 或系统文件。唯一例外是 0.6.2+ 受信任的框架热更新包（`kind="runtime"`），详见 [运行时热更新](RUNTIME-UPDATE.md)。
+
+## 2. 归档与清单
+
+归档是 gzip 压缩的 POSIX tar，根目录含 `manifest.json`、`bin/`，`res/` 可选。文件名为 `<id>-<version>.hkp`，压缩包上限 8 MiB，解包数据上限 32 MiB。清单采用 UTF-8 JSON：
+
+| 字段 | 约束 |
+|---|---|
+| `schema` | 整数 `1` |
+| `id` | `[a-z0-9][a-z0-9-]{1,31}`，与包文件名/目录一致 |
+| `name` | 1–24 个 Unicode 字符 |
+| `version` | 三段无前导零 SemVer，与文件名一致 |
+| `category` | `connect` / `device` / `tools` / `system` |
+| `kind` | `process`（普通应用）或 `runtime`（仅 `id="harukaze-runtime"` 的框架热更新） |
+| `description` | 可选，最多 120 个 Unicode 字符 |
+| `exec` | `process` 必填：`bin/` 下的包内相对路径，并出现在 `files`；`runtime` 必须省略 |
+| `files` | 非空数组；每项 `{path,size,sha256}`，SHA-256 为 64 位小写十六进制 |
+| `icon` | 可选；包内相对路径，推荐 `res/icon.png` |
+
+只接受普通文件和必要目录；拒绝绝对路径、`.`/`..`、反斜线、重复/控制字符路径、符号链接、硬链接、设备节点、稀疏文件及特殊权限位。实际解包量、条目数、单文件尺寸均受限；安装器自行设置普通权限与唯一入口执行位。
+
+## 3. 可执行与生命周期
+
+- 入口必须为 little-endian ELF32 ARM EABI5 hard-float 动态可执行文件，目标解释器 `/lib/ld-linux-armhf.so.3`，适配 Cortex-A7 / glibc 2.30。
+- v1.0 只正式支持后台进程型 HKP：用户在 HaruKaze 页显式启动一次一个应用。Launcher 侧使用参数数组、独立工作目录和独立进程组；`U/D/Set` 不得变成任意 shell 命令入口。
+- 应用退出后显示退出码；停止/卸载只允许定向到该应用进程组。应用崩溃不得影响 Launcher。
+- **独立 GUI HKP 不属于 v1.0 已完成能力**。下阶段使用设备现有 Qt 5.3.2 Widgets / DirectFB，不新增常驻服务或网络栈；先通过 ABI、进程组、窗口焦点/返回、进程退出回收和内存预算，再允许实现 GUI。参见 [GUI HKP 骨架](../apps/gui-sysinfo/README.md)。
+
+## 4. HKTP/1 专有推包
+
+- JeeTerm 与车机 `hkd` 通过 Wi-Fi Direct 组主地址（通常 `192.168.0.1`）连接 TCP **10088**。该通道独立于 SSH `22`、ADB `5555`、OTA `10086`/`10950`。
+- 每帧固定 10 字节大端头：`0x48 ('H') | channel:u8 | cmd:u32be | length:u32be | payload`；响应 channel 为 `0x02`，控制 channel `0x01`，数据 channel `0x00`。数据 payload 最大 64 KiB。
+- 命令顺序：`RESET 0x10000007` → `STATUS 0x10000011`（可选）→ `START 0x10000001`（文件名、文件长度、SHA-256、安装标志）→ `PREPARE 0x10000002` → `DATA 0x10000005 × N` → `END 0x10000003`；远程卸载使用 `UNINSTALL 0x10000008`。
+- 每一步均通过对应 `cmd | 0x80000000` 响应和 JSON `code == "1"` 门控。车端重新计算 SHA-256 后才原子 rename 到 inbox 并调用固定 `hk-install`，不支持续传；连接中断则丢弃 `.part` 暂存文件。
+- `hkd` 不接受命令字符串，不执行 shell；只允许私网/P2P 源地址。测试之外禁止改变监听端口或放宽来源网段。
+
+## 5. 安装、升级、卸载
+
+1. JeeTerm 先检查扩展名 `.hkp`、包大小、tar/manifest、每个 `files[].size/sha256`、目标 ELF 头；再通过 `HKTP/1` 发送文件。
+2. `hkd` 限制 8 MiB 压缩包和 userdata 剩余空间（至少额外保留 8 MiB），流式收包与 SHA-256 校验成功后才 rename 到 inbox。
+3. `hk-install` 在短文件名 YAFFS2 暂存目录完成解析/校验，发布完整版本目录，再通过 `apps.json` 的原子 rename 提交。
+4. 默认拒绝降级；`--force` 仅由受信服务端管理操作调用。GUI 中长按 Set 可发起同版本重装、停止进程、卸载或清理 inbox 文件。
+5. 卸载先从清单移除，再回收版本目录；已启动进程先停止并确认退出。失败时不得删除正在使用的版本。
+6. 框架热更新包使用 `kind="runtime"` / `id="harukaze-runtime"`，只允许 `lib/libharukaze.so`、`bin/hk-install`、`bin/hkd`、`res/icon.png` 四个路径；必须包含 `lib/libharukaze.so`。由 0.6.2+ 的 `hk-install` 原子替换 userdata 运行时文件，写入 `runtime.version` 与 `/tmp/hk-reboot.flag`，拒绝降级和同版本重装（除非 `--force`）。正在运行的 Launcher 仍使用旧映射，须重启仪表后生效。旧安装器不识别该 kind，需先通过可信通道替换 `hk-install`；完整步骤见 [运行时热更新](RUNTIME-UPDATE.md)。
+
+## 6. 许可与安全
+
+只安装车主信任来源的包；SHA-256 仅验证完整性，不证明发布者身份。传输安全由 HKTP/1 的 Wi-Fi Direct 私网边界与车端/手机端整包校验提供；**不能将 10088 暴露至公共网络**。HKP 权限等同目标进程用户权限，代码按 root 威胁模型审查。禁止系统分区写入、MCU/车辆控制、私钥/API key 打包及规避原厂安全/驻车门控。
