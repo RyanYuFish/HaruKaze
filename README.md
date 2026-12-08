@@ -1,14 +1,11 @@
-# HaruKaze v1.0（热更新版）
+# HaruKaze
 
 HaruKaze 是一个面向特定嵌入式车机仪表环境（基于 ZEEHO AE5i 平台 `SW.1.01.15` 底座）的用户态应用运行时与包管理框架。项目以**仿真与隔离测试**为核心边界，在原生界面中扩展独立入口，提供安全的 `.hkp` 应用包管理、共享显存渲染通道（HKFB）与纯按键交互路由。
-
-**v1.0 定义**：具备框架热更新能力的 HaruKaze 发布版本；产品版本为 `v1.0`，运行时组件版本为 `0.6.2`（`kRuntimeVersion` / `runtime.version`）。本干净分支不包含 `apps/` 下开发中的第三方 HKP，也不包含早期归档 HKP/二进制。
 
 > **安全与免责声明**
 >
 > - 运行时严格限制在用户态边界内：严禁写入系统分区、MCU、CAN/485 总线、车控接口及应用清单外路径。
 > - 任何基于本仓库进行的二次修改或实机测试所引发的硬件损坏、数据丢失或安全风险，均由使用者自行承担。
-> - 干净发布分支禁止提交正在开发的 `.hkp`、私钥、原始固件镜像与个人设备数据；`.gitignore` 已排除 `apps/*`、`*.hkp` 与 `archive/v0.x/harukaze-v1/`。
 
 
 
@@ -18,7 +15,7 @@ HaruKaze 是一个面向特定嵌入式车机仪表环境（基于 ZEEHO AE5i �
 - **低占用图形与按键解耦**：采用 **HKFB 共享显存（ARGB32）+ FIFO 按键转发** 架构，避开固件 DirectFB 单主控（single-master）死锁风险，原生适配车机四键（`U` / `D` / `Set` / `Back`）短按与长按路由。
 - **可校验的 `.hkp` 包管理**：支持三区选择器下的应用安装、启动、进程组回收、同版本重装、卸载与收件箱清理；安装时强制校验 schema、版本、SHA-256、ARMv7 EABI5 ELF 格式与文件树。
 - **独立推包守护进程（`hkd`）**：基于纯 libc socket 监听 `TCP 10088`（走 Wi-Fi Direct），支持状态查询、预检、流式推包与远程装卸。
-- **框架热更新（0.6.2+）**：`kind="runtime"` 的 `.hkp` 可在 userdata 内原子替换插件与安装器，写入目标版本并提示重启；生成与上车步骤见 [运行时热更新](docs/RUNTIME-UPDATE.md)。
+- **框架热更新**：`kind="runtime"` 的 `.hkp` 可在 userdata 内原子替换插件与安装器，写入目标版本并提示重启；生成与上车步骤见 [运行时热更新](docs/RUNTIME-UPDATE.md)。
 - **自动化回归验证**：支持 ARMv7 QEMU headless 全链路回归测试（校验零崩溃、零异常销毁与零原厂 OTA 弹窗干扰）。
 
 
@@ -74,9 +71,9 @@ python3 runtime/tools/make-runtime-hkp.py
 
 
 
-## 固件植入指导（v1.0）
+## 固件植入
 
-1. 在固件工程副本上操作：只读保留原厂金盘，使用与 Launcher 补丁脚本匹配的基线；基线 SHA 不匹配时停止。
+1. 在固件工程副本上操作：使用与 Launcher 补丁脚本匹配的基线；基线 SHA 不匹配时停止。
 2. 构建产物：`bash runtime/tools/build.sh`；生成更新包：`python3 runtime/tools/make-runtime-hkp.py`。
 3. `spapp.` 内植入第 6 Tab 图标（`art/tabbar_harukaze_{nor,sel}.png`）、`/application/harukaze/` 运行时 payload，以及由 `appinfo.rc LATERC` 拉起的 `runtime/tools/bootstrap.sh`。
 4. `bootstrap.sh` 将插件与工具展开到 `/media/flash/userdata/harukaze/`，并拉起 `hkd --port 10088`；不得占用原厂 `10086` / `10950` 或 SSH `22`。
