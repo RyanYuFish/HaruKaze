@@ -1,4 +1,4 @@
-// HaruKaze v0.6.2 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.6.3 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -49,7 +49,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.6.2";
+const char *kRuntimeVersion = "0.6.3";
 const char *kRuntimeId      = "harukaze-runtime";
 const char *kUserdataRoot   = "/media/flash/userdata";
 const char *kHaruKazeRoot   = "/media/flash/userdata/harukaze";
@@ -59,6 +59,8 @@ const char *kRuntimeVerFile = "/media/flash/userdata/harukaze/runtime.version";
 const char *kRebootFlagPath = "/tmp/hk-reboot.flag";
 const char *kLog            = "/media/flash/userdata/harukaze/launch.log";
 const char *kLogPrev        = "/media/flash/userdata/harukaze/launch.log.1";
+const char *kZeelinkLog     = "/media/flash/userdata/harukaze/zeelink-widget.log";
+const char *kZeelinkLogPrev = "/media/flash/userdata/harukaze/zeelink-widget.log.1";
 const char *kInstallerUser  = "/media/flash/userdata/harukaze/bin/hk-install";
 const char *kInstallerApp   = "/application/harukaze/bin/hk-install";
 
@@ -84,7 +86,9 @@ enum KeyOp {
     OpDown = 2,
     OpSet = 3,
     OpSetLong = 4,
-    OpBack = 5
+    OpBack = 5,
+    OpLeft = 6,
+    OpRight = 7
 };
 
 enum FocusZone {
@@ -143,6 +147,30 @@ void logLine(const QString &s)
         f.write(b);
         f.write("\n", 1);
     }
+}
+
+int openZeelinkLog()
+{
+    struct stat st;
+    if (::lstat(kZeelinkLog, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 1024 * 1024) {
+        if (::rename(kZeelinkLog, kZeelinkLogPrev) != 0) return -1;
+    }
+    const int fd = ::open(kZeelinkLog,
+                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (fd < 0) return -1;
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        ::close(fd);
+        errno = EINVAL;
+        return -1;
+    }
+    if (fd <= STDERR_FILENO) {
+        const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        const int saved = errno;
+        ::close(fd);
+        errno = saved;
+        return moved;
+    }
+    return fd;
 }
 
 void cleanupAppIpc(const QString &appId)
@@ -478,23 +506,30 @@ public:
         }
 
         // Foreground GUI app (e.g. KoHaru / Purser) owns the safe area: forward keys over
-        // /tmp/hk-<id>.key (U/D/S/L/B). Short Back is handled by the app itself for multi-level
+        // /tmp/hk-<id>.key (U/D/S/L/B/</>). Short Back is handled by the app itself for multi-level
         // navigation; Long Back in handleLongBack() serves as the host force-exit fallback.
         if (forwardToForegroundApp(op)) return true;
 
-        if (op == OpBack) {
+        if (op == OpBack || op == OpLeft) {
             if (zone_ == ZoneManage) {
                 zone_ = ZoneList;
                 manageActions_.clear();
-                logLine(QString::fromLatin1("[HK] manage closed -> list"));
+                logLine(QString::fromLatin1(op == OpLeft ? "[HK] left: manage closed -> list"
+                                                         : "[HK] manage closed -> list"));
                 update();
                 return true;
             }
             if (zone_ == ZoneList) {
                 zone_ = ZoneCategory;
                 notice_.clear();
-                logLine(QString::fromLatin1("[HK] list -> category"));
+                logLine(QString::fromLatin1(op == OpLeft ? "[HK] left: list -> category"
+                                                         : "[HK] list -> category"));
                 update();
+                return true;
+            }
+            if (op == OpLeft) {
+                // Physical Left stays on HaruKaze root rather than exiting to cluster.
+                logLine(QString::fromLatin1("[HK] left at category root -> stay"));
                 return true;
             }
             // At ZoneCategory root: return false so thunk_left calls cave_hkLeft -> exit to cluster.
@@ -642,9 +677,17 @@ protected:
         // Full black backing masks host-shell widgets while keeping [0..93] & [551..599] pure black.
         p.fillRect(rect(), QColor(0, 0, 0));
 
-        if (readForegroundFb(true) && !fbCache_.isNull()) {
-            p.drawImage(0, kSafeTop, fbCache_);
-            return;
+        bool videoAperture = false;
+        if (readForegroundFb(true, &videoAperture)) {
+            if (videoAperture) {
+                p.setCompositionMode(QPainter::CompositionMode_Clear);
+                p.fillRect(QRect(0, kSafeTop, kScreenW, kSafeH), Qt::transparent);
+                return;
+            }
+            if (!fbCache_.isNull()) {
+                p.drawImage(0, kSafeTop, fbCache_);
+                return;
+            }
         }
 
         const QString fontFamily = QString::fromUtf8("Alibaba PuHuiTi");
@@ -1428,7 +1471,7 @@ private:
             row_ = 0;
             notice_.clear();
             if (catIds_.value(cat_) == QLatin1String("inbox")) refreshTelemetry();
-        } else if (op == OpSet || op == OpSetLong) {
+        } else if (op == OpSet || op == OpSetLong || op == OpRight) {
             if (catIds_.value(cat_) == QLatin1String("inbox")) {
                 scanInbox();
                 refreshTelemetry();
@@ -1470,7 +1513,7 @@ private:
             } else {
                 launchSelected();
             }
-        } else if (op == OpSetLong) {
+        } else if (op == OpSetLong || op == OpRight) {
             openManageMenu();
         }
     }
@@ -1708,8 +1751,10 @@ private:
     }
 
     // Returns frame counter (0 = unavailable). When loadPixels=true, reuses fbCache_ in-place.
-    quint32 readForegroundFb(bool loadPixels)
+    // High-bit frame sentinel from zeelink-widget signals hardware video aperture mode.
+    quint32 readForegroundFb(bool loadPixels, bool *videoApertureOut = 0)
     {
+        if (videoApertureOut) *videoApertureOut = false;
         const int i = foregroundFbApp();
         if (i < 0) return 0;
         QFile f(QString::fromLatin1("/tmp/hk-%1.fb").arg(apps_[i].id));
@@ -1719,6 +1764,15 @@ private:
         const quint32 w = hdr[1], h = hdr[2];
         if (w == 0 || h == 0 || w > 1024 || h > 456) return 0;
         const quint32 frame = hdr[3] ? hdr[3] : 1;
+        if (videoApertureOut &&
+            w == kScreenW && h == kSafeH &&
+            static_cast<qint32>(frame) < 0 &&
+            apps_[i].id == QLatin1String("zeelink-widget")) {
+            if (f.size() != 16 + qint64(kScreenW) * kSafeH * 4) return 0;
+            fbCacheFrame_ = 0;
+            *videoApertureOut = true;
+            return frame;
+        }
         if (loadPixels && (fbCacheFrame_ != frame || fbCache_.width() != int(w) || fbCache_.height() != int(h))) {
             if (fbCache_.width() != int(w) || fbCache_.height() != int(h) || fbCache_.format() != QImage::Format_ARGB32) {
                 fbCache_ = QImage(int(w), int(h), QImage::Format_ARGB32);
@@ -1744,6 +1798,8 @@ private:
             else if (op == OpSet) ch = 'S';
             else if (op == OpSetLong) ch = 'L';
             else if (op == OpBack) ch = 'B';
+            else if (op == OpLeft) ch = '<';
+            else if (op == OpRight) ch = '>';
             if (!ch) return false;
             int fd = ::open(fifo.constData(), O_WRONLY | O_NONBLOCK);
             if (fd >= 0) { if (::write(fd, &ch, 1) < 0) {} ::close(fd); }
@@ -1797,16 +1853,39 @@ private:
             const_cast<char*>(envAppDir.constData()),
             const_cast<char*>(envFbPath.constData()),
             const_cast<char*>(envKeyFifo.constData()),
-            0 };
+            0, 0, 0 };
+        size_t envCount = sizeof(envp) / sizeof(envp[0]) - 3;
+
+        int appLog = -1;
+        if (app.id == QLatin1String("zeelink-widget")) {
+            envp[envCount++] = const_cast<char*>("HK_VIDEO_APERTURE=1");
+            appLog = openZeelinkLog();
+            if (appLog < 0) {
+                logLine(QString::fromLatin1("[HK] Zeelink log open failed errno=%1").arg(errno));
+            } else {
+                envp[envCount++] = const_cast<char*>("ZEELINK_LOG=debug");
+                const char marker[] = "\n[HK] Starting zeelink-widget\n";
+                (void)::write(appLog, marker, sizeof(marker) - 1);
+            }
+        }
 
         pid_t pid = ::fork();
         if (pid == 0) {
             ::setsid();
+            if (appLog >= 0) {
+                if (::dup2(appLog, STDOUT_FILENO) < 0 || ::dup2(appLog, STDERR_FILENO) < 0) _exit(126);
+            }
             for (int fd = 3; fd < 256; ++fd) ::close(fd);
             if (::chdir(workDir.constData()) != 0) {}
             ::execve(path.constData(), argv, envp);
+            if (appLog >= 0) {
+                const char error[] = "[HK] Zeelink exec failed\n";
+                (void)::write(STDERR_FILENO, error, sizeof(error) - 1);
+            }
             _exit(127);
         }
+        const int forkError = errno;
+        if (appLog >= 0) ::close(appLog);
         if (pid > 0) {
             app.running = true;
             app.launched = true;
@@ -1817,9 +1896,9 @@ private:
                     .arg(app.id).arg(pid).arg(app.execPath));
         } else {
             noticeOk_ = false;
-            notice_ = QString::fromUtf8("启动失败 (errno=%1)").arg(errno);
+            notice_ = QString::fromUtf8("启动失败 (errno=%1)").arg(forkError);
             logLine(QString::fromLatin1("[HK] launch failed %1 errno=%2")
-                    .arg(app.id).arg(errno));
+                    .arg(app.id).arg(forkError));
         }
     }
 
@@ -1863,6 +1942,8 @@ extern "C" int harukaze_key_back_long(void *page, int ms)
     if (!v || !v->isVisible() || v->parentWidget() != static_cast<QWidget *>(page)) return 0;
     return v->handleLongBack() ? 1 : 0;
 }
+extern "C" int harukaze_key_left(void *page)                 { return routeOp(page, OpLeft); }
+extern "C" int harukaze_key_right(void *page)                { return routeOp(page, OpRight); }
 
 extern "C" void *harukaze_create_widget(void *parent_widget)
 {

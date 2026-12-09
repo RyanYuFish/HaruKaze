@@ -7,8 +7,8 @@ QTINC=${QTINC:-$HERE/../build/qt5-sysroot/include}
 if [ ! -f "$QTINC/QtWidgets/qwidget.h" ]; then
   bash "$HERE/setup-qt5-headers.sh" "$QTINC"
 fi
-QTLIB="$ROOT/virtual/spsdk-root/qt/lib"
-SPLIB="$ROOT/virtual/spsdk-root/lib"
+QTLIB=${QTLIB:-$ROOT/virtual/spsdk-root/qt/lib}
+SPLIB=${SPLIB:-$ROOT/virtual/spsdk-root/lib}
 OUT=${OUT:-$ROOT/HaruKaze/dist/koharu-e2e}
 ZIG=${ZIG:-zig}
 TARGET=arm-linux-gnueabihf.2.30

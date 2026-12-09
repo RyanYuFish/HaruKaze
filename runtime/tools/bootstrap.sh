@@ -34,6 +34,7 @@ if [ -f "$SRC/payload.tar.xz" ]; then
           mv -f "$R/tmp/unpack/$b" "$R/bin/$b"
         fi
       done
+      rm -f "$R/runtime.version" /tmp/hk-reboot.flag
       echo "$want_sz" > "$R/.payload.sz"
       log "unpacked payload ($want_sz bytes)"
     else

@@ -202,6 +202,19 @@ bool isElf32ArmShared(const QByteArray &b)
     return eType == 3; // ET_DYN
 }
 
+bool hasAe7SixKeyExports(const QByteArray &b)
+{
+    return b.contains(QByteArray("\0harukaze_key_left\0", 19)) &&
+           b.contains(QByteArray("\0harukaze_key_right\0", 20));
+}
+
+bool hostRequiresAe7SixKey(const QString &root)
+{
+    QFile curSo(root + QLatin1String("/libharukaze.so"));
+    if (!curSo.open(QIODevice::ReadOnly)) return false;
+    return hasAe7SixKeyExports(curSo.readAll());
+}
+
 bool hasInterpreter(const QByteArray &b)
 {
     return b.contains(QByteArray("/lib/ld-linux-armhf.so.3"));
@@ -355,6 +368,8 @@ int installRuntimePackage(const QString &version, const QJsonArray &files,
         if (p == QLatin1String("lib/libharukaze.so")) {
             if (!isElf32ArmShared(data))
                 return fail("E_ELF: libharukaze.so is not ARM32 ET_DYN");
+            if (hostRequiresAe7SixKey(root) && !hasAe7SixKeyExports(data))
+                return fail("E_ABI: libharukaze.so missing AE7 6-key exports");
             t.dstPath = root + QLatin1String("/libharukaze.so");
             t.isSharedLib = true;
             hasMainSo = true;
