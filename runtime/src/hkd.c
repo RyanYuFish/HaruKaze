@@ -63,12 +63,17 @@
 #define CMD_STOP              0x10000015U
 #define CMD_HELLO             0x10000020U
 #define CMD_AUTH              0x10000021U
+#define CMD_FILE_GET          0x10000030U
+#define CMD_FILE_PUT_START    0x10000031U
+#define CMD_FILE_PUT_END      0x10000032U
 #define HKD_LOG_ROTATE_BYTES  (256 * 1024)
 #define CMD_HEARTBEAT         0x100000FFU
 #define RSP_MASK              0x80000000U
 
 #define HKD_MAX_PKG_SIZE      (8U * 1024U * 1024U)
+#define HKD_MAX_FILE_SIZE     (8U * 1024U * 1024U)
 #define HKD_MIN_FREE_HEADROOM (8ULL * 1024ULL * 1024ULL)
+#define HKD_MAX_REL_PATH      160U
 
 static char g_root[256] = "/media/flash/userdata/harukaze";
 static char g_installer_override[256] = "";
@@ -80,6 +85,7 @@ static const uint8_t kOwnerPubKey[32] = {
 };
 static int g_port = HKD_DEFAULT_PORT;
 static uint8_t g_rx_payload[HKTP_MAX_FRAME_LEN + 1];
+static uint8_t g_tx_payload[HKTP_MAX_FRAME_LEN];
 
 typedef struct {
     int active;
@@ -93,6 +99,18 @@ typedef struct {
     uint8_t expected_sha[32];
     hk_sha256_ctx sha_ctx;
 } UploadSession;
+
+typedef struct {
+    int active;
+    int out_fd;
+    char rel_path[HKD_MAX_REL_PATH + 1];
+    char part_path[400];
+    char final_path[480];
+    uint64_t expected_size;
+    uint64_t received_size;
+    uint8_t expected_sha[32];
+    hk_sha256_ctx sha_ctx;
+} FileSession;
 
 static void hkd_log(const char *fmt, ...) {
     char line[512];
@@ -331,6 +349,103 @@ static int valid_app_id(const char *s) {
         if (!ok) return 0;
     }
     return 1;
+}
+
+static int path_root_allowed(const char *root, int for_write) {
+    static const char *const kReadRoots[] = {
+        "logs", "run", "tmp", "inbox", "res", "data", NULL
+    };
+    static const char *const kWriteRoots[] = {
+        "logs", "tmp", "inbox", "data", NULL
+    };
+    const char *const *roots = for_write ? kWriteRoots : kReadRoots;
+    for (int i = 0; roots[i] != NULL; ++i) {
+        if (strcmp(root, roots[i]) == 0) return 1;
+    }
+    return 0;
+}
+
+static int valid_file_relative_path(const char *rel, int for_write) {
+    if (rel == NULL) return 0;
+    size_t len = strlen(rel);
+    if (len == 0 || len >= HKD_MAX_REL_PATH) return 0;
+    if (rel[0] == '/' || rel[len - 1] == '/') return 0;
+    if (strstr(rel, "..") != NULL || strchr(rel, '\\') != NULL || strchr(rel, ':') != NULL) return 0;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)rel[i];
+        if (c < 0x20 || c == 0x7f) return 0;
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/';
+        if (!ok) return 0;
+        if (c == '/' && i > 0 && rel[i - 1] == '/') return 0;
+    }
+
+    char buf[HKD_MAX_REL_PATH + 1];
+    memcpy(buf, rel, len + 1);
+    char *slash = strchr(buf, '/');
+    if (slash == NULL) {
+        if (for_write) return 0;
+        return strcmp(buf, "launch.log") == 0 || strcmp(buf, "launch.log.1") == 0 ||
+               strcmp(buf, "apps.json") == 0 || strcmp(buf, "runtime.version") == 0;
+    }
+    *slash = '\0';
+    if (buf[0] == '\0' || buf[0] == '.') return 0;
+    return path_root_allowed(buf, for_write);
+}
+
+/** Resolve a whitelisted relative path under g_root, rejecting symlinks at every level. */
+static int resolve_file_path(const char *rel, int for_write, char *out, size_t cap) {
+    if (!valid_file_relative_path(rel, for_write)) return -1;
+    char cursor[HKD_MAX_REL_PATH + 1];
+    snprintf(cursor, sizeof(cursor), "%s", rel);
+    int written = snprintf(out, cap, "%s", g_root);
+    if (written < 0 || (size_t)written >= cap) return -1;
+    size_t used = (size_t)written;
+
+    char *p = cursor;
+    while (*p != '\0') {
+        char *slash = strchr(p, '/');
+        int last = (slash == NULL);
+        if (slash != NULL) *slash = '\0';
+        size_t comp_len = strlen(p);
+        if (comp_len == 0 || comp_len > 64 || p[0] == '.') return -1;
+        int n = snprintf(out + used, cap - used, "/%s", p);
+        if (n < 0 || (size_t)n >= cap - used) return -1;
+        used += (size_t)n;
+
+        struct stat st;
+        if (lstat(out, &st) == 0) {
+            if (S_ISLNK(st.st_mode)) return -1;
+            if (last) {
+                if (!S_ISREG(st.st_mode)) return -1;
+            } else if (!S_ISDIR(st.st_mode)) {
+                return -1;
+            }
+        } else if (errno != ENOENT) {
+            return -1;
+        } else if (!last) {
+            if (!for_write || mkdir(out, 0755) != 0) return -1;
+        }
+        if (last) break;
+        p = slash + 1;
+    }
+    return 0;
+}
+
+static void reset_file_upload(FileSession *s) {
+    if (s->out_fd >= 0) {
+        close(s->out_fd);
+        s->out_fd = -1;
+    }
+    if (s->part_path[0] != '\0') {
+        unlink(s->part_path);
+        s->part_path[0] = '\0';
+    }
+    s->active = 0;
+    s->rel_path[0] = '\0';
+    s->final_path[0] = '\0';
+    s->expected_size = 0;
+    s->received_size = 0;
 }
 
 static void resolve_installer(char *out, size_t cap) {
@@ -723,6 +838,185 @@ static int handle_ctl(int fd, uint32_t cmd, const char *json) {
     return send_rsp_json(fd, cmd, "{\"code\":\"1\",\"queued\":true,\"appId\":\"%s\"}", app_id);
 }
 
+static int send_binary_frame(int fd, uint32_t cmd, const uint8_t *data, size_t len) {
+    if (len > HKTP_MAX_FRAME_LEN) return -1;
+    uint32_t rsp_cmd = cmd | RSP_MASK;
+    uint8_t hdr[10] = {
+        HKTP_MAGIC, HKTP_CHAN_DATA,
+        (uint8_t)(rsp_cmd >> 24), (uint8_t)(rsp_cmd >> 16),
+        (uint8_t)(rsp_cmd >> 8), (uint8_t)rsp_cmd,
+        (uint8_t)(len >> 24), (uint8_t)(len >> 16),
+        (uint8_t)(len >> 8), (uint8_t)len
+    };
+    if (send_exact(fd, hdr, sizeof(hdr)) != 0) return -1;
+    return len > 0 ? send_exact(fd, data, len) : 0;
+}
+
+static int handle_file_get(int fd, const char *json) {
+    char rel[HKD_MAX_REL_PATH + 1] = {0};
+    uint64_t offset = 0, want = HKTP_MAX_FRAME_LEN;
+    if (json_get_str(json, "path", rel, sizeof(rel)) != 0) {
+        return send_rsp_json(fd, CMD_FILE_GET, "{\"code\":\"2\",\"msg\":\"missing path\"}");
+    }
+    if (json_get_u64(json, "offset", &offset) != 0) offset = 0;
+    if (json_get_u64(json, "max", &want) != 0 || want == 0 || want > HKTP_MAX_FRAME_LEN) {
+        want = HKTP_MAX_FRAME_LEN;
+    }
+
+    char full[480];
+    if (resolve_file_path(rel, 0, full, sizeof(full)) != 0) {
+        return send_rsp_json(fd, CMD_FILE_GET,
+                             "{\"code\":\"2\",\"msg\":\"path outside HaruKaze file whitelist\"}");
+    }
+    struct stat st;
+    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return send_rsp_json(fd, CMD_FILE_GET, "{\"code\":\"5\",\"msg\":\"file not found\"}");
+    }
+    uint64_t size = (uint64_t)st.st_size;
+    if (size > HKD_MAX_FILE_SIZE) {
+        return send_rsp_json(fd, CMD_FILE_GET, "{\"code\":\"3\",\"msg\":\"file exceeds 8 MiB\"}");
+    }
+    if (offset > size) {
+        return send_rsp_json(fd, CMD_FILE_GET, "{\"code\":\"6\",\"msg\":\"offset beyond EOF\"}");
+    }
+    uint64_t avail = size - offset;
+    uint64_t len64 = avail < want ? avail : want;
+    size_t len = (size_t)len64;
+
+    size_t got = 0;
+    int hfd = open(full, O_RDONLY);
+    if (hfd < 0) {
+        return send_rsp_json(fd, CMD_FILE_GET, "{\"code\":\"5\",\"msg\":\"open failed\"}");
+    }
+    if (lseek(hfd, (off_t)offset, SEEK_SET) >= 0) {
+        while (got < len) {
+            ssize_t r = read(hfd, g_tx_payload + got, len - got);
+            if (r <= 0) {
+                if (r < 0 && errno == EINTR) continue;
+                break;
+            }
+            got += (size_t)r;
+        }
+    }
+    close(hfd);
+
+    if (send_rsp_json(fd, CMD_FILE_GET,
+                      "{\"code\":\"1\",\"size\":%llu,\"offset\":%llu,\"len\":%zu}",
+                      (unsigned long long)size, (unsigned long long)offset, got) != 0) return -1;
+    return send_binary_frame(fd, CMD_FILE_GET, g_tx_payload, got);
+}
+
+static int handle_file_put_start(int fd, FileSession *s, const char *json) {
+    if (s->active) return send_rsp_json(fd, CMD_FILE_PUT_START,
+                                        "{\"code\":\"9\",\"msg\":\"file upload already active\"}");
+    reset_file_upload(s);
+    char rel[HKD_MAX_REL_PATH + 1] = {0};
+    char sha_hex[128] = {0};
+    uint64_t size = 0;
+    if (json_get_str(json, "path", rel, sizeof(rel)) != 0 ||
+        json_get_u64(json, "size", &size) != 0 || size == 0 || size > HKD_MAX_FILE_SIZE ||
+        json_get_str(json, "sha256", sha_hex, sizeof(sha_hex)) != 0 ||
+        strlen(sha_hex) != 64 || decode_hex(sha_hex, 64, s->expected_sha, 32) != 0) {
+        return send_rsp_json(fd, CMD_FILE_PUT_START,
+                             "{\"code\":\"2\",\"msg\":\"invalid path/size/sha256\"}");
+    }
+    if (resolve_file_path(rel, 1, s->final_path, sizeof(s->final_path)) != 0) {
+        return send_rsp_json(fd, CMD_FILE_PUT_START,
+                             "{\"code\":\"2\",\"msg\":\"path outside writable HaruKaze whitelist\"}");
+    }
+    uint64_t total = 0, used = 0, avail = 0;
+    get_disk_stats(&total, &used, &avail);
+    if (avail > 0 && avail < size + HKD_MIN_FREE_HEADROOM) {
+        return send_rsp_json(fd, CMD_FILE_PUT_START,
+                             "{\"code\":\"4\",\"msg\":\"insufficient userdata free space\"}");
+    }
+
+    char tmp_dir[320];
+    snprintf(tmp_dir, sizeof(tmp_dir), "%s/tmp", g_root);
+    mkdir(g_root, 0755);
+    mkdir(tmp_dir, 0755);
+    snprintf(s->part_path, sizeof(s->part_path), "%s/fp.part", tmp_dir);
+    unlink(s->part_path);
+    int flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    snprintf(s->rel_path, sizeof(s->rel_path), "%s", rel);
+    s->out_fd = open(s->part_path, flags, 0644);
+    if (s->out_fd < 0) {
+        reset_file_upload(s);
+        return send_rsp_json(fd, CMD_FILE_PUT_START, "{\"code\":\"5\",\"msg\":\"cannot open staging file\"}");
+    }
+    hk_sha256_init(&s->sha_ctx);
+    s->expected_size = size;
+    s->received_size = 0;
+    s->active = 1;
+    hkd_log("file put start path=%s size=%llu", rel, (unsigned long long)size);
+    return send_rsp_json(fd, CMD_FILE_PUT_START, "{\"code\":\"1\",\"chunk\":%u}", HKTP_MAX_FRAME_LEN);
+}
+
+static int handle_file_data_chunk(FileSession *s, const uint8_t *data, uint32_t len) {
+    if (!s->active || s->out_fd < 0) return -1;
+    if (len == 0 || (uint64_t)len > s->expected_size - s->received_size) {
+        reset_file_upload(s);
+        return -1;
+    }
+    hk_sha256_update(&s->sha_ctx, data, len);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(s->out_fd, data + off, len - off);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            reset_file_upload(s);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    s->received_size += len;
+    return 0;
+}
+
+static int handle_file_put_end(int fd, FileSession *s) {
+    if (!s->active || s->out_fd < 0) {
+        reset_file_upload(s);
+        return send_rsp_json(fd, CMD_FILE_PUT_END, "{\"code\":\"2\",\"msg\":\"no file upload\"}");
+    }
+    if (s->received_size != s->expected_size) {
+        uint64_t got = s->received_size, want = s->expected_size;
+        reset_file_upload(s);
+        return send_rsp_json(fd, CMD_FILE_PUT_END,
+                             "{\"code\":\"6\",\"msg\":\"size mismatch\",\"received\":%llu,\"expected\":%llu}",
+                             (unsigned long long)got, (unsigned long long)want);
+    }
+    uint8_t actual[32];
+    hk_sha256_final(&s->sha_ctx, actual);
+    fsync(s->out_fd);
+    close(s->out_fd);
+    s->out_fd = -1;
+    uint8_t diff = 0;
+    for (int i = 0; i < 32; ++i) diff |= actual[i] ^ s->expected_sha[i];
+    if (diff != 0) {
+        hkd_log("file sha256 mismatch path=%s", s->rel_path);
+        reset_file_upload(s);
+        return send_rsp_json(fd, CMD_FILE_PUT_END, "{\"code\":\"7\",\"msg\":\"sha256 mismatch\"}");
+    }
+
+    struct stat st;
+    if (lstat(s->final_path, &st) == 0 && S_ISLNK(st.st_mode)) {
+        reset_file_upload(s);
+        return send_rsp_json(fd, CMD_FILE_PUT_END, "{\"code\":\"2\",\"msg\":\"symlink target rejected\"}");
+    }
+    if (rename(s->part_path, s->final_path) != 0) {
+        reset_file_upload(s);
+        return send_rsp_json(fd, CMD_FILE_PUT_END, "{\"code\":\"5\",\"msg\":\"rename failed\"}");
+    }
+    char path_copy[HKD_MAX_REL_PATH + 1];
+    snprintf(path_copy, sizeof(path_copy), "%s", s->rel_path);
+    reset_file_upload(s);
+    return send_rsp_json(fd, CMD_FILE_PUT_END,
+                         "{\"code\":\"1\",\"path\":\"%s\"}", path_copy);
+}
+
 static void serve_client(int cfd, const char *peer_ip) {
     struct timeval tv;
     tv.tv_sec = 25;
@@ -736,6 +1030,9 @@ static void serve_client(int cfd, const char *peer_ip) {
     memset(&sess, 0, sizeof(sess));
     sess.out_fd = -1;
     sess.auto_install = 1;
+    FileSession fsess;
+    memset(&fsess, 0, sizeof(fsess));
+    fsess.out_fd = -1;
 
     /* Challenge: every connection gets a fresh 32-byte nonce. */
     uint8_t nonce[32];
@@ -800,17 +1097,30 @@ static void serve_client(int cfd, const char *peer_ip) {
                 break;
             }
         } else if (chan == HKTP_CHAN_DATA && cmd == CMD_DATA) {
-            rc = handle_data_chunk(&sess, g_rx_payload, len);
-            if (rc == 0 && sess.expected_size) {
-                int pct = (int)(sess.received_size * 100 / sess.expected_size);
-                static int last_pct = -1;
-                if (pct / 10 != last_pct / 10) { write_state(peer_ip, "receiving", pct, sess.filename); last_pct = pct; }
+            if (fsess.active) {
+                rc = handle_file_data_chunk(&fsess, g_rx_payload, len);
+                if (rc == 0 && fsess.expected_size) {
+                    int pct = (int)(fsess.received_size * 100 / fsess.expected_size);
+                    static int last_file_pct = -1;
+                    if (pct / 10 != last_file_pct / 10) {
+                        write_state(peer_ip, "receiving-file", pct, fsess.rel_path);
+                        last_file_pct = pct;
+                    }
+                }
+            } else {
+                rc = handle_data_chunk(&sess, g_rx_payload, len);
+                if (rc == 0 && sess.expected_size) {
+                    int pct = (int)(sess.received_size * 100 / sess.expected_size);
+                    static int last_pct = -1;
+                    if (pct / 10 != last_pct / 10) { write_state(peer_ip, "receiving", pct, sess.filename); last_pct = pct; }
+                }
             }
         } else if (chan == HKTP_CHAN_DATA && cmd == CMD_PROGRESS) {
             rc = 0; /* Compatible with docs/108 cmd6 progress frame */
         } else if (chan == HKTP_CHAN_CTRL) {
             if (cmd == CMD_RESET) {
                 reset_upload(&sess);
+                reset_file_upload(&fsess);
                 rc = send_rsp_json(cfd, CMD_RESET, "{\"code\":\"1\"}");
             } else if (cmd == CMD_STATUS) {
                 if (authed) {
@@ -829,7 +1139,11 @@ static void serve_client(int cfd, const char *peer_ip) {
             } else if (cmd == CMD_LAUNCH || cmd == CMD_STOP) {
                 rc = handle_ctl(cfd, cmd, (const char *)g_rx_payload);
             } else if (cmd == CMD_START) {
-                rc = handle_start(cfd, &sess, (const char *)g_rx_payload);
+                if (fsess.active) {
+                    rc = send_rsp_json(cfd, CMD_START, "{\"code\":\"9\",\"msg\":\"file upload session active\"}");
+                } else {
+                    rc = handle_start(cfd, &sess, (const char *)g_rx_payload);
+                }
             } else if (cmd == CMD_PREPARE) {
                 rc = handle_prepare(cfd, &sess);
             } else if (cmd == CMD_END) {
@@ -839,6 +1153,19 @@ static void serve_client(int cfd, const char *peer_ip) {
                 write_state(peer_ip, "connected", 100, fn);
             } else if (cmd == CMD_UNINSTALL) {
                 rc = handle_uninstall(cfd, (const char *)g_rx_payload);
+            } else if (cmd == CMD_FILE_GET) {
+                rc = handle_file_get(cfd, (const char *)g_rx_payload);
+            } else if (cmd == CMD_FILE_PUT_START) {
+                if (sess.active) {
+                    rc = send_rsp_json(cfd, CMD_FILE_PUT_START, "{\"code\":\"9\",\"msg\":\"HKP upload session active\"}");
+                } else {
+                    rc = handle_file_put_start(cfd, &fsess, (const char *)g_rx_payload);
+                }
+            } else if (cmd == CMD_FILE_PUT_END) {
+                char path_copy[HKD_MAX_REL_PATH + 1];
+                snprintf(path_copy, sizeof(path_copy), "%s", fsess.rel_path);
+                rc = handle_file_put_end(cfd, &fsess);
+                write_state(peer_ip, "connected", 100, path_copy);
             } else if (cmd == CMD_HEARTBEAT) {
                 rc = 0;
             } else {
@@ -851,6 +1178,7 @@ static void serve_client(int cfd, const char *peer_ip) {
     }
 
     reset_upload(&sess);
+    reset_file_upload(&fsess);
     write_state("", "idle", 0, "");
 }
 

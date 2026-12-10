@@ -55,6 +55,13 @@
 - 每一步均通过对应 `cmd | 0x80000000` 响应和 JSON `code == "1"` 门控。车端重新计算 SHA-256 后才原子 rename 到 inbox 并调用固定 `hk-install`，不支持续传；连接中断则丢弃 `.part` 暂存文件。
 - `hkd` 不接受命令字符串，不执行 shell；只允许私网/P2P 源地址。测试之外禁止改变监听端口或放宽来源网段。
 
+### 4.1 10088 文件通道（HaruLink）
+
+- `FILE_GET 0x10000030`：控制帧 JSON `{path,offset,max}`；先回 `cmd|RSP_MASK` JSON `{code,size,offset,len}`，再回一个 `CHAN_DATA` 原始文件块。客户端按 offset 循环直到 EOF，`max` 上限 64 KiB。
+- `FILE_PUT_START 0x10000031`：控制帧 JSON `{path,size,sha256}`；`DATA 0x10000005` 传 64 KiB 块；`FILE_PUT_END 0x10000032` 校验 SHA-256 后原子 rename 到目标。
+- 路径相对 HaruKaze root。读取允许顶层 `launch.log`、`launch.log.1`、`apps.json`、`runtime.version` 及 `logs/run/tmp/inbox/res/data` 子目录；写入仅允许 `logs/tmp/inbox/data`。绝对路径、`..`、反斜杠、冒号、控制字符、符号链接与非白名单根目录全部拒绝。
+- 单文件上限 8 MiB，写入需保留至少 8 MiB userdata 余量。文件通道不调用安装器、不改 `apps.json`，与 HKP 安装会话互斥。
+
 ## 5. 安装、升级、卸载
 
 1. JeeTerm 先检查扩展名 `.hkp`、包大小、tar/manifest、每个 `files[].size/sha256`、目标 ELF 头；再通过 `HKTP/1` 发送文件。

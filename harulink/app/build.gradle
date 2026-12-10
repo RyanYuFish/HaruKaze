@@ -1,0 +1,27 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'io.harukaze.link'
+    compileSdk 35
+
+    defaultConfig {
+        applicationId 'io.harukaze.link'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0.0'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+// No third-party dependencies: no remote-shell stack, no crypto provider bundle,
+// no archive/compression libraries. HKTP/1 framing and hkd-compatible signing
+// are implemented with Android framework + java.* only.
+dependencies {
+}

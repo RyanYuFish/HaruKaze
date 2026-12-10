@@ -34,8 +34,11 @@ HaruKaze/
 │   ├── FIRMWARE-INTEGRATION.md
 │   └── RUNTIME-UPDATE.md
 ├── art/              # 入口 Tab 图标与视觉资源
+├── harulink/         # 公开发布用 Android 调试客户端 io.harukaze.link（仅 10088）
 └── archive/          # v0.x 历史实验补丁与验证归档（不含早期 HKP/二进制）
 ```
+
+公开发布客户端见 [harulink/README.md](harulink/README.md)：Wi‑Fi Direct、HKP 安装/卸载、10088 文件收发；不含远程 shell 能力。
 
 
 
@@ -62,7 +65,7 @@ cd runtime/tools
 python3 runtime/tools/test-f24-headless.py
 ```
 
-生成 JeeTerm 可推送的框架热更新包：
+生成 HaruLink/JeeTerm 可推送的框架热更新包：
 
 ```bash
 python3 runtime/tools/make-runtime-hkp.py
@@ -78,7 +81,7 @@ python3 runtime/tools/make-runtime-hkp.py
 3. `spapp.` 内植入第 6 Tab 图标（`art/tabbar_harukaze_{nor,sel}.png`）、`/application/harukaze/` 运行时 payload，以及由 `appinfo.rc LATERC` 拉起的 `runtime/tools/bootstrap.sh`。
 4. `bootstrap.sh` 将插件与工具展开到 `/media/flash/userdata/harukaze/`，并拉起 `hkd --port 10088`；不得占用原厂 `10086` / `10950` 或 SSH `22`。
 5. OTA 封装前必须过分区/脚本 MD5、uImage CRC、Launcher 静态审计、QEMU 冷启动与四键回归；保留原厂回滚包，首次上车仅在驻车且供电稳定时执行。
-6. 上车后核对 `[HKBOOT] done`、`[HKD] listening on 0.0.0.0:10088 protocol=HKTP/1`、`[HK] view v0.6.2 created ...`；热更新安装后按提示重启仪表。
+6. 上车后核对 `[HKBOOT] done`、`[HKD] listening on 0.0.0.0:10088 protocol=HKTP/1`、`[HK] view v0.6.7 created ...`；热更新安装后按提示重启仪表。
 
 完整步骤与禁止项见 [固件植入指导](docs/FIRMWARE-INTEGRATION.md)。
 

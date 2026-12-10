@@ -42,6 +42,9 @@
 #define CMD_LAUNCH     0x10000014U
 #define CMD_HELLO      0x10000020U
 #define CMD_AUTH       0x10000021U
+#define CMD_FILE_GET   0x10000030U
+#define CMD_FILE_PUT_START 0x10000031U
+#define CMD_FILE_PUT_END   0x10000032U
 #define RSP_MASK       0x80000000U
 
 static void encode_hex(const uint8_t *in, size_t len, char *out) {
@@ -308,6 +311,56 @@ int main(int argc, char **argv) {
                         }
                     }
                 }
+                if (rc == 0) {
+                    /* File channel: PUT -> GET -> byte compare, then path-traversal guard. */
+                    static const char file_payload[] = "harulink-file-check\n";
+                    const size_t file_len = sizeof(file_payload) - 1;
+                    uint8_t fsha[32];
+                    hk_sha256_ctx fctx;
+                    hk_sha256_init(&fctx);
+                    hk_sha256_update(&fctx, (const uint8_t *)file_payload, file_len);
+                    hk_sha256_final(&fctx, fsha);
+                    char fhex[65];
+                    encode_hex(fsha, 32, fhex);
+                    char fstart[256];
+                    int fsl = snprintf(fstart, sizeof(fstart),
+                                       "{\"path\":\"logs/netcheck.txt\",\"size\":%zu,\"sha256\":\"%s\"}",
+                                       file_len, fhex);
+                    int file_ok = fsl > 0 &&
+                        send_frame(tfd, CHAN_CTRL, CMD_FILE_PUT_START, fstart, (uint32_t)fsl) == 0 &&
+                        recv_rsp(tfd, CMD_FILE_PUT_START, resp, sizeof(resp)) == 0 &&
+                        strstr(resp, "\"code\":\"1\"") != NULL &&
+                        send_frame(tfd, CHAN_DATA, CMD_DATA, file_payload, (uint32_t)file_len) == 0 &&
+                        send_frame(tfd, CHAN_CTRL, CMD_FILE_PUT_END, NULL, 0) == 0 &&
+                        recv_rsp(tfd, CMD_FILE_PUT_END, resp, sizeof(resp)) == 0 &&
+                        strstr(resp, "\"code\":\"1\"") != NULL;
+                    if (file_ok) {
+                        const char *fg = "{\"path\":\"logs/netcheck.txt\",\"offset\":0,\"max\":65536}";
+                        uint8_t fh[10];
+                        static char fbuf[257];
+                        file_ok = send_frame(tfd, CHAN_CTRL, CMD_FILE_GET, fg, (uint32_t)strlen(fg)) == 0 &&
+                            recv_rsp(tfd, CMD_FILE_GET, resp, sizeof(resp)) == 0 &&
+                            strstr(resp, "\"code\":\"1\"") != NULL &&
+                            recv_exact(tfd, fh, 10) == 0 && fh[0] == HKTP_MAGIC && fh[1] == CHAN_DATA;
+                        if (file_ok) {
+                            uint32_t flen = ((uint32_t)fh[6] << 24) | ((uint32_t)fh[7] << 16) |
+                                            ((uint32_t)fh[8] << 8) | fh[9];
+                            file_ok = flen == file_len && flen <= sizeof(fbuf) - 1 &&
+                                recv_exact(tfd, fbuf, flen) == 0 &&
+                                memcmp(fbuf, file_payload, file_len) == 0;
+                        }
+                    }
+                    if (file_ok) {
+                        const char *bad = "{\"path\":\"../hkd.c\",\"offset\":0,\"max\":4096}";
+                        file_ok = send_frame(tfd, CHAN_CTRL, CMD_FILE_GET, bad, (uint32_t)strlen(bad)) == 0 &&
+                            recv_rsp(tfd, CMD_FILE_GET, resp, sizeof(resp)) == 0 &&
+                            strstr(resp, "\"code\":\"2\"") != NULL;
+                    }
+                    if (!file_ok) {
+                        rc = 1;
+                        fprintf(stderr, "[HKNET] FAIL file channel resp=%s\n", resp);
+                    }
+                }
                 if (rc != 0) fprintf(stderr, "[HKNET] FAIL log/launch resp=%s\n", resp);
             } else {
                 fprintf(stderr, "[HKNET] FAIL pipeline resp=%s\n", resp);
@@ -323,7 +376,7 @@ int main(int argc, char **argv) {
     (void)sys_rc;
 
     if (rc == 0) {
-        printf("[HKNET] port10088_status=OK unauth_reject=OK ota_crosstalk_guard=OK ed25519_auth=OK arm_hktp1_push_install_uninstall=OK log_pull=OK ctl_launch=OK bytes=%ld\n", pkg_len);
+        printf("[HKNET] port10088_status=OK unauth_reject=OK ota_crosstalk_guard=OK ed25519_auth=OK arm_hktp1_push_install_uninstall=OK log_pull=OK ctl_launch=OK file_channel=OK bytes=%ld\n", pkg_len);
     }
     return rc;
 }

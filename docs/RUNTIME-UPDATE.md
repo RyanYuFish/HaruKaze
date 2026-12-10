@@ -1,4 +1,4 @@
-# HaruKaze 框架运行时热更新（0.6.2+）
+# HaruKaze 框架运行时热更新（0.6.2+，当前 0.6.7 / AE7）
 
 > 适用范围：AE5i `SW.1.01.15` 用户态 HaruKaze 运行时，版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
 > 不是 OTA，不写系统分区、MCU、CAN/485 或原厂 `apps.json` 之外的车控路径。
@@ -16,7 +16,7 @@ python3 HaruKaze/runtime/tools/make-runtime-hkp.py
 |---|---|
 | `HaruKaze/dist/koharu-e2e/libharukaze.so` | Qt 插件，含 `kRuntimeVersion`、`runtime.version` 与待重启提示逻辑 |
 | `HaruKaze/dist/koharu-e2e/hk-install` | 安装器，新增 `kind="runtime"` 分支、空间检查与原子替换 |
-| `HaruKaze/dist/runtime-update/harukaze-runtime-<version>.hkp` | 通过 JeeTerm 推送的框架热更新包；单独目录，避免改变唯一仿真盘 inbox |
+| `HaruKaze/dist/runtime-update/harukaze-runtime-<version>.hkp` | 通过 HaruLink/JeeTerm 推送的框架热更新包；单独目录，避免改变唯一仿真盘 inbox |
 
 脚本从 `harukaze_view.cpp` 读取版本号，避免包与插件版本漂移。包内只有：
 
@@ -41,7 +41,7 @@ lib/libharukaze.so
 
 ### 3.1 一次性引导
 
-旧版 `hk-install` 不识别 `kind="runtime"`。若车上仍是 0.6.2 之前的安装器，先用可信通道（JeeTerm SSH）把新 `hk-install` 放到：
+旧版 `hk-install` 不识别 `kind="runtime"`。若车上仍是 0.6.2 之前的安装器，先用可信的车主维护通道把新 `hk-install` 放到：
 
 ```text
 /media/flash/userdata/harukaze/bin/hk-install
