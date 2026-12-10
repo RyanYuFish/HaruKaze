@@ -1,22 +1,40 @@
 # HaruLink · `io.harukaze.link`
 
-HaruLink 是 HaruKaze 公开发布用的 Android 调试客户端。它不是完整 JeeTerm 分支：只保留车辆连接和 HaruKaze 相关能力，剔除所有远程 shell、密钥直连终端、ADB/取证压缩等私有功能。
+HaruLink 是 HaruKaze 公开发布用的 Android 调试客户端。只保留车辆连接和 HaruKaze 相关能力；不保留远程 shell、密钥直连终端、ADB/取证压缩等私有能力。
 
 | 项 | 值 |
 |---|---|
 | 包名 | `io.harukaze.link` |
-| 版本 | `1.0.0` / versionCode `1` |
+| 版本 | `1.1.0` / versionCode `2` |
 | 通道 | Wi‑Fi Direct + TCP `10088` / HKTP/1 |
-| 构建产物 | `app/build/outputs/apk/release/app-release-unsigned.apk` |
+| 构建产物 | `app/build/outputs/apk/release/app-release.apk`（已签名） |
 | 依赖 | Android framework + `java.*`；无第三方库 |
 
 ## 能力
 
-- 扫描/连接仪表 Wi‑Fi Direct，自动把组主地址填入连接地址。
-- 导入无口令 OpenSSH Ed25519 私钥，完成 hkd 的 HKTP/1 AUTH。
+- 复用 JeeTerm 的 Wi‑Fi Direct 状态机：扫描/停止扫描、连接中/已连接/断开状态、车辆优先排序、组主地址自动填入。
+- 导入车主授权的无口令 OpenSSH Ed25519 私钥，完成 hkd 的 HKTP/1 AUTH。
+- 车机公钥由 `hkd` 内置，UI 不再要求输入或粘贴公钥；所有读写、安装、卸载均只走 10088。
 - 查询 `hkd` 状态、userdata 空间、inbox 与已安装应用。
 - 推送 `.hkp` 并安装；按 appId 卸载。
-- 通过 10088 读取/写入 HaruKaze 用户目录下的文件，例如 `launch.log`、`logs/…`、`tmp/…`。
+- 图形化文件管理器：目录列表、进入/上级/刷新、绝对路径输入、下载选中文件、上传文件到当前目录。
+
+## 文件管理器
+
+默认打开 `/media/flash/userdata/harukaze/`。界面显示绝对路径；发送前客户端把该根前缀映射成车端白名单相对路径，其他绝对路径、越权目录与符号链接在客户端即拒绝。
+
+车端 `hkd` 做最终裁决：
+
+| 操作 | 允许路径 |
+|---|---|
+| 读取 | `launch.log`、`launch.log.1`、`apps.json`、`runtime.version` |
+| 读取 | `logs/…`、`run/…`、`tmp/…`、`inbox/…`、`res/…`、`data/…` 下普通文件 |
+| 列目录 | HaruKaze root、`logs/`、`run/`、`tmp/`、`inbox/`、`res/`、`data/` 及其子目录 |
+| 写入 | `logs/…`、`tmp/…`、`inbox/…`、`data/…` 下普通文件 |
+
+单文件上限 8 MiB；写入按 START → DATA(64 KiB) → END 完成 SHA‑256 校验。列目录走 `FILE_LIST 0x10000033`，只读、不解析符号链接、最多 128 项。
+
+> 真机需刷入含文件通道的 `hkd`（本分支 `runtime/src/hkd.c`）。旧车端只有 HKP/状态/日志命令，文件 GET/PUT/LIST 会返回 unknown cmd。
 
 ## 明确不具备
 
@@ -25,29 +43,15 @@ HaruLink 是 HaruKaze 公开发布用的 Android 调试客户端。它不是完�
 - 无 7z/dump/ADB 取证功能。
 - 不内嵌任何车主私钥；私钥只由用户在手机上通过文件选择器授权读取。
 
-## 文件白名单
-
-车端 `hkd` 做最终裁决，客户端只做同规则预检。
-
-| 操作 | 允许路径 |
-|---|---|
-| 读取 | `launch.log`、`launch.log.1`、`apps.json`、`runtime.version` |
-| 读取 | `logs/…`、`run/…`、`tmp/…`、`inbox/…`、`res/…`、`data/…` 下普通文件 |
-| 写入 | `logs/…`、`tmp/…`、`inbox/…`、`data/…` 下普通文件 |
-
-绝对路径、`..`、反斜杠、冒号、控制字符、符号链接、隐藏目录和非白名单根目录全部拒绝。单文件上限 8 MiB，写入需按 START → DATA(64 KiB) → END 完成 SHA‑256 校验。
-
-> 真机需刷入含文件通道的 `hkd`（本分支 `runtime/src/hkd.c`）。旧 v26 车端只有 HKP/状态/日志命令，文件 GET/PUT 会返回 unknown cmd。
-
 ## 认证
 
-1. 在手机上选择车机授权的无口令 OpenSSH Ed25519 私钥。
-2. 车机公钥默认使用 hkd 内嵌 key；如车端用 `--pubkey-file` 改过，在“车机公钥”框填 base64、`ssh-ed25519 …` 公钥行或 64 位 hex。
-3. HaruLink 先验私钥公钥体与车机公钥一致，再调用 hkd-compatible 签名；标准 RFC 8032 签名不能通过当前 v26 hkd。
+1. 手机上选择车机授权的无口令 OpenSSH Ed25519 私钥。
+2. HaruLink 用 `hkd` 内置公钥校验私钥匹配，再调用 hkd-compatible 签名。
+3. 标准 RFC 8032 签名不能通过当前 hkd；不要修改签名实现。
 
 ## 构建
 
- macOS / Android SDK 环境：
+macOS / Android SDK 环境：
 
 ```sh
 # JAVA_HOME 指向本机 Java 17 安装目录
@@ -66,20 +70,12 @@ harulink.keyPassword=<key-password>
 
 APK 使用 v2/v3 签名，兼容 Android 7.0+（含 Android 9）；`minSdk=24`，`targetSdk=34`。
 
-已验证：
-
-```text
-package: name='io.harukaze.link' versionCode='1' versionName='1.0.0'
-sdkVersion:'24' targetSdkVersion:'34'
-application-label:'HaruLink'
-```
-
 ## 验证记录
 
-- `hkd.c` native 编译通过；10088 文件通道端到端：`PUT_OK GET_OK CONTENT_OK PATH_GUARD_OK`。
-- `hk-netcheck` 扩展后 native 全链通过：端口状态、OTA 串扰防护、AUTH、HKP 推包安装/卸载、日志、LAUNCH、文件 GET/PUT。
+- `hkd.c` native 编译通过；10088 端到端 `PUT_OK GET_OK LIST_OK CONTENT_OK PATH_GUARD_OK`。
+- `hk-netcheck` 全链 PASS（含 `file_channel=OK file_list=OK`）。
 - HaruLink debug/release APK 构建通过；APK 无 SSH/JSch/BouncyCastle/compress/tukaani/Material 依赖。
-- `app-release.apk` 通过 v2/v3 签名校验；`adb install -r` 在已连接 adb 设备安装成功，`versionName=1.0.0`，启动后无 crash 日志。
+- `app-release.apk` 通过 v2/v3 签名校验；`adb install -r` 在已连接 adb 设备安装成功。
 - 未做真车验证；实车使用由车主自行确认。
 
 ## 发布边界

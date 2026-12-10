@@ -66,6 +66,7 @@
 #define CMD_FILE_GET          0x10000030U
 #define CMD_FILE_PUT_START    0x10000031U
 #define CMD_FILE_PUT_END      0x10000032U
+#define CMD_FILE_LIST         0x10000033U
 #define HKD_LOG_ROTATE_BYTES  (256 * 1024)
 #define CMD_HEARTBEAT         0x100000FFU
 #define RSP_MASK              0x80000000U
@@ -430,6 +431,141 @@ static int resolve_file_path(const char *rel, int for_write, char *out, size_t c
         p = slash + 1;
     }
     return 0;
+}
+
+/** Directory form of the file whitelist: empty means HaruKaze root. */
+static int valid_file_rel_dir(const char *rel) {
+    if (rel == NULL || rel[0] == '\0') return 1;
+    size_t len = strlen(rel);
+    if (len >= HKD_MAX_REL_PATH || rel[0] == '/' || rel[len - 1] == '/') return 0;
+    if (strstr(rel, "..") != NULL || strstr(rel, "//") != NULL ||
+        strchr(rel, '\\') != NULL || strchr(rel, ':') != NULL) return 0;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned char c = (unsigned char)rel[i];
+        if (c < 0x20 || c == 0x7f) return 0;
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c == '/';
+        if (!ok) return 0;
+        if (c == '/' && i > 0 && rel[i - 1] == '/') return 0;
+    }
+    char buf[HKD_MAX_REL_PATH + 1];
+    memcpy(buf, rel, len + 1);
+    char *slash = strchr(buf, '/');
+    if (slash == NULL) return 1;          /* top-level entries are enumerated by the UI */
+    *slash = '\0';
+    if (buf[0] == '\0' || buf[0] == '.') return 0;
+    return path_root_allowed(buf, 0);
+}
+
+static int resolve_dir_path(const char *rel, char *out, size_t cap) {
+    if (!valid_file_rel_dir(rel)) return -1;
+    int written = snprintf(out, cap, "%s", g_root);
+    if (written < 0 || (size_t)written >= cap) return -1;
+    size_t used = (size_t)written;
+    if (rel == NULL || rel[0] == '\0') {
+        struct stat st;
+        if (lstat(out, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return -1;
+        return 0;
+    }
+    char cursor[HKD_MAX_REL_PATH + 1];
+    snprintf(cursor, sizeof(cursor), "%s", rel);
+    char *p = cursor;
+    while (*p != '\0') {
+        char *slash = strchr(p, '/');
+        if (slash != NULL) *slash = '\0';
+        size_t comp_len = strlen(p);
+        if (comp_len == 0 || comp_len > 64 || p[0] == '.') return -1;
+        int n = snprintf(out + used, cap - used, "/%s", p);
+        if (n < 0 || (size_t)n >= cap - used) return -1;
+        used += (size_t)n;
+        struct stat st;
+        if (lstat(out, &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return -1;
+        if (slash == NULL) break;
+        p = slash + 1;
+    }
+    return 0;
+}
+
+static void json_append_escaped(char *buf, size_t cap, size_t *used, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; ++p) {
+        if (*used + 7 >= cap) return;
+        if (*p == '"' || *p == '\\') {
+            buf[(*used)++] = '\\';
+            buf[(*used)++] = (char)*p;
+        } else if (*p < 0x20 || *p == 0x7f) {
+            buf[(*used)++] = '?';
+        } else {
+            buf[(*used)++] = (char)*p;
+        }
+    }
+}
+
+struct HkdListEntry { char name[65]; int dir; uint64_t size; };
+
+static int cmp_hkd_list_entry(const void *a, const void *b) {
+    const struct HkdListEntry *x = (const struct HkdListEntry *)a;
+    const struct HkdListEntry *y = (const struct HkdListEntry *)b;
+    if (x->dir != y->dir) return x->dir ? -1 : 1;
+    return strcmp(x->name, y->name);
+}
+
+/** Read-only graphical file-browser support over the same 10088 HKTP/1 channel. */
+static int handle_file_list(int fd, const char *json) {
+    char rel[HKD_MAX_REL_PATH + 1] = {0};
+    if (find_json_value(json, "path") != NULL &&
+        json_get_str(json, "path", rel, sizeof(rel)) != 0) {
+        return send_rsp_json(fd, CMD_FILE_LIST, "{\"code\":\"2\",\"msg\":\"invalid path\"}");
+    }
+    char root[512];
+    if (resolve_dir_path(rel, root, sizeof(root)) != 0) {
+        return send_rsp_json(fd, CMD_FILE_LIST,
+                             "{\"code\":\"5\",\"msg\":\"directory not found or unsafe\"}");
+    }
+    DIR *dir = opendir(root);
+    if (dir == NULL) {
+        return send_rsp_json(fd, CMD_FILE_LIST, "{\"code\":\"5\",\"msg\":\"opendir failed\"}");
+    }
+    struct HkdListEntry entries[128];
+    size_t count = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL && count < 128) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        if (strlen(de->d_name) >= sizeof(entries[0].name)) continue;
+        char full[600];
+        int n = snprintf(full, sizeof(full), "%s/%s", root, de->d_name);
+        if (n < 0 || (size_t)n >= sizeof(full)) continue;
+        struct stat st;
+        if (lstat(full, &st) != 0 || S_ISLNK(st.st_mode)) continue;
+        if (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode)) continue;
+        struct HkdListEntry *e = &entries[count++];
+        snprintf(e->name, sizeof(e->name), "%s", de->d_name);
+        e->dir = S_ISDIR(st.st_mode) ? 1 : 0;
+        e->size = e->dir ? 0 : (uint64_t)st.st_size;
+    }
+    closedir(dir);
+    qsort(entries, count, sizeof(entries[0]), cmp_hkd_list_entry);
+
+    char out[7800];
+    size_t used = 0;
+    memcpy(out, "{\"code\":\"1\",\"path\":\"", 20); used = 20;
+    json_append_escaped(out, sizeof(out), &used, rel);
+    const char *tail = "\",\"entries\":[";
+    memcpy(out + used, tail, strlen(tail)); used += strlen(tail);
+    for (size_t i = 0; i < count; ++i) {
+        const char *seg = i == 0 ? "" : ",";
+        memcpy(out + used, seg, strlen(seg)); used += strlen(seg);
+        memcpy(out + used, "{\"n\":\"", 6); used += 6;
+        json_append_escaped(out, sizeof(out), &used, entries[i].name);
+        int n = snprintf(out + used, sizeof(out) - used, "\",\"d\":%s,\"s\":%llu}",
+                         entries[i].dir ? "true" : "false",
+                         (unsigned long long)entries[i].size);
+        if (n < 0 || (size_t)n >= sizeof(out) - used) break;
+        used += (size_t)n;
+    }
+    const char *end = "]}";
+    memcpy(out + used, end, strlen(end)); used += strlen(end);
+    out[used] = '\0';
+    return send_rsp_json(fd, CMD_FILE_LIST, "%s", out);
 }
 
 static void reset_file_upload(FileSession *s) {
@@ -1155,6 +1291,8 @@ static void serve_client(int cfd, const char *peer_ip) {
                 rc = handle_uninstall(cfd, (const char *)g_rx_payload);
             } else if (cmd == CMD_FILE_GET) {
                 rc = handle_file_get(cfd, (const char *)g_rx_payload);
+            } else if (cmd == CMD_FILE_LIST) {
+                rc = handle_file_list(cfd, (const char *)g_rx_payload);
             } else if (cmd == CMD_FILE_PUT_START) {
                 if (sess.active) {
                     rc = send_rsp_json(cfd, CMD_FILE_PUT_START, "{\"code\":\"9\",\"msg\":\"HKP upload session active\"}");

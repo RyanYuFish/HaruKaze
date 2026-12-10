@@ -1,5 +1,9 @@
 package io.harukaze.link;
 
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
 import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
@@ -56,6 +60,9 @@ public final class HaruKazeClient {
     /** 10088 文件通道单文件上限（与车端 hkd 白名单一致）。 */
     public static final long MAX_FILE_BYTES = 8L * 1024L * 1024L;
 
+    /** 图形化文件管理器的起始绝对路径；客户端会映射为车端白名单内的相对路径。 */
+    public static final String HARUKAZE_ROOT_ABS = "/media/flash/userdata/harukaze/";
+
     /** 运行时热更新包的唯一 id（HKP-SPEC §5 / RUNTIME-UPDATE.md）。 */
     public static final String RUNTIME_ID = "harukaze-runtime";
     private static final String RUNTIME_LIB = "lib/libharukaze.so";
@@ -84,6 +91,7 @@ public final class HaruKazeClient {
     private static final int CMD_FILE_GET  = 0x10000030;
     private static final int CMD_FILE_PUT_START = 0x10000031;
     private static final int CMD_FILE_PUT_END   = 0x10000032;
+    private static final int CMD_FILE_LIST      = 0x10000033;
     private static final int RSP_MASK      = 0x80000000;
 
     private static final int CONNECT_TIMEOUT_MS = 5000;
@@ -128,6 +136,23 @@ public final class HaruKazeClient {
             this.path = path;
             this.size = size;
             this.transferred = transferred;
+        }
+    }
+
+    /** One entry returned by the 10088 directory listing command. */
+    public static final class FileEntry {
+        public final String name;
+        public final boolean dir;
+        public final long size;
+
+        public FileEntry(String name, boolean dir, long size) {
+            this.name = name;
+            this.dir = dir;
+            this.size = size;
+        }
+
+        @Override public String toString() {
+            return (dir ? "[目录] " : "[文件] ") + name + (dir ? "" : "  " + size + " B");
         }
     }
 
@@ -254,6 +279,80 @@ public final class HaruKazeClient {
                     || root.equals("inbox") || root.equals("res") || root.equals("data");
         }
         if (!ok) throw new IOException("远端路径根目录不在 HaruKaze 文件白名单内：" + root);
+    }
+
+    /**
+     * Accept the absolute path shown in the file manager and map it to the relative path
+     * required by hkd. Any other absolute path is rejected; no shell or extra channel is used.
+     */
+    public static String normalizeRemotePath(String input, boolean forWrite) throws IOException {
+        String p = input == null ? "" : input.trim().replace('\\', '/');
+        String prefix = HARUKAZE_ROOT_ABS.substring(0, HARUKAZE_ROOT_ABS.length() - 1);
+        if (p.equals(prefix) || p.startsWith(prefix + "/")) {
+            p = p.substring(prefix.length());
+        }
+        while (p.startsWith("./")) p = p.substring(2);
+        while (p.startsWith("/")) p = p.substring(1);
+        while (p.endsWith("/") && p.length() > 0) p = p.substring(0, p.length() - 1);
+        if (p.isEmpty()) return p;
+        guardRemoteFilePath(p, forWrite);
+        return p;
+    }
+
+    /** Same mapping for directories; hkd exposes HaruKaze root as the empty relative path. */
+    public static String normalizeRemoteDir(String input) throws IOException {
+        String p = input == null ? "" : input.trim().replace('\\', '/');
+        String prefix = HARUKAZE_ROOT_ABS.substring(0, HARUKAZE_ROOT_ABS.length() - 1);
+        if (p.equals(prefix) || p.startsWith(prefix + "/")) p = p.substring(prefix.length());
+        while (p.startsWith("./")) p = p.substring(2);
+        while (p.startsWith("/")) p = p.substring(1);
+        while (p.endsWith("/") && p.length() > 0) p = p.substring(0, p.length() - 1);
+        if (p.isEmpty()) return p;
+        if (p.length() > 160 || p.contains("..") || p.contains("\\") || p.contains(":") ||
+            p.contains("//")) throw new IOException("目录路径不在 HaruKaze 白名单内");
+        String root = p.indexOf('/') < 0 ? p : p.substring(0, p.indexOf('/'));
+        if (!(root.equals("logs") || root.equals("run") || root.equals("tmp") ||
+              root.equals("inbox") || root.equals("res") || root.equals("data"))) {
+            throw new IOException("目录根目录不在 HaruKaze 白名单内：" + root);
+        }
+        return p;
+    }
+
+    /** List a whitelisted directory through the same authenticated 10088 HKTP/1 channel. */
+    public static List<FileEntry> listDir(String host, int port, String path, Signer signer, Log log)
+            throws IOException {
+        guardPort(port);
+        String rel = normalizeRemoteDir(path);
+        try (Socket s = openAuthenticatedSocket(host, port, signer)) {
+            String req = "{\"path\":\"" + escapeJson(rel) + "\"}";
+            sendFrame(s, CHAN_CTRL, CMD_FILE_LIST, req.getBytes(StandardCharsets.UTF_8));
+            String rsp = recvRspJson(s, CMD_FILE_LIST);
+            List<FileEntry> result = new ArrayList<>();
+            try {
+                JSONObject obj = new JSONObject(rsp);
+                if (!"1".equals(obj.optString("code"))) {
+                    throw new IOException("车端拒绝列目录：" + rsp);
+                }
+                JSONArray items = obj.optJSONArray("entries");
+                if (items != null) {
+                    for (int i = 0; i < items.length(); i++) {
+                        JSONObject item = items.getJSONObject(i);
+                        result.add(new FileEntry(item.getString("n"), item.optBoolean("d"),
+                                item.optLong("s")));
+                    }
+                }
+            } catch (JSONException e) {
+                throw new IOException("车端目录应答格式错误：" + rsp, e);
+            }
+            if (log != null) log.line("✓ 已列出 " + absPath(rel) + "（" + result.size() + " 项）");
+            return result;
+        }
+    }
+
+    /** Convert a relative whitelist path back to the absolute path displayed in the UI. */
+    public static String absPath(String relative) {
+        if (relative == null || relative.isEmpty()) return HARUKAZE_ROOT_ABS;
+        return HARUKAZE_ROOT_ABS + relative.replace('\\', '/');
     }
 
     /**
@@ -546,14 +645,14 @@ public final class HaruKazeClient {
     public static FileResult fetchFile(String host, int port, String remotePath, OutputStream out,
                                        Signer signer, Progress progress, Log log) throws IOException {
         guardPort(port);
-        guardRemoteFilePath(remotePath, false);
+        String rel = normalizeRemotePath(remotePath, false);
         if (out == null) throw new IOException("缺少文件输出流");
         try (Socket s = openAuthenticatedSocket(host, port, signer)) {
             long offset = 0;
             long declaredSize = -1;
             for (;;) {
                 long deadline = deadlineAfter(RESPONSE_TIMEOUT_MS);
-                String req = "{\"path\":\"" + escapeJson(remotePath) + "\",\"offset\":" + offset
+                String req = "{\"path\":\"" + escapeJson(rel) + "\",\"offset\":" + offset
                         + ",\"max\":" + CHUNK_SIZE + "}";
                 sendFrame(s, CHAN_CTRL, CMD_FILE_GET, req.getBytes(StandardCharsets.UTF_8));
                 Map<String, String> ack = recvControlObject(s, CMD_FILE_GET, deadline);
@@ -577,8 +676,8 @@ public final class HaruKazeClient {
                 if (offset >= declaredSize) break;
             }
             out.flush();
-            if (log != null) log.line("✓ 已取回 " + remotePath + "（" + offset + " B）");
-            return new FileResult(remotePath, declaredSize < 0 ? 0 : declaredSize, offset);
+            if (log != null) log.line("✓ 已取回 " + absPath(rel) + "（" + offset + " B）");
+            return new FileResult(rel, declaredSize < 0 ? 0 : declaredSize, offset);
         }
     }
 
@@ -586,7 +685,7 @@ public final class HaruKazeClient {
     public static FileResult putFile(String host, int port, String remotePath, File localFile,
                                      Signer signer, Progress progress, Log log) throws IOException {
         guardPort(port);
-        guardRemoteFilePath(remotePath, true);
+        String rel = normalizeRemotePath(remotePath, true);
         if (localFile == null || !localFile.isFile()) throw new IOException("找不到本地文件");
         long size = localFile.length();
         if (size <= 0 || size > MAX_FILE_BYTES) {
@@ -594,7 +693,7 @@ public final class HaruKazeClient {
         }
         String sha = sha256Hex(localFile);
         try (Socket s = openAuthenticatedSocket(host, port, signer)) {
-            String start = "{\"path\":\"" + escapeJson(remotePath) + "\",\"size\":" + size
+            String start = "{\"path\":\"" + escapeJson(rel) + "\",\"size\":" + size
                     + ",\"sha256\":\"" + sha + "\"}";
             sendFrame(s, CHAN_CTRL, CMD_FILE_PUT_START, start.getBytes(StandardCharsets.UTF_8));
             String startRsp = recvRspJson(s, CMD_FILE_PUT_START);
@@ -621,8 +720,8 @@ public final class HaruKazeClient {
             if (!"1".equals(jsonString(endRsp, "code"))) {
                 throw new IOException("车端文件落盘失败：" + endRsp);
             }
-            if (log != null) log.line("✓ 已发送 " + remotePath + "（" + sent + " B）");
-            return new FileResult(remotePath, size, sent);
+            if (log != null) log.line("✓ 已发送 " + absPath(rel) + "（" + sent + " B）");
+            return new FileResult(rel, size, sent);
         }
     }
 

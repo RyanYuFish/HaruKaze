@@ -45,6 +45,7 @@
 #define CMD_FILE_GET   0x10000030U
 #define CMD_FILE_PUT_START 0x10000031U
 #define CMD_FILE_PUT_END   0x10000032U
+#define CMD_FILE_LIST      0x10000033U
 #define RSP_MASK       0x80000000U
 
 static void encode_hex(const uint8_t *in, size_t len, char *out) {
@@ -351,6 +352,13 @@ int main(int argc, char **argv) {
                         }
                     }
                     if (file_ok) {
+                        const char *fl = "{\"path\":\"logs\"}";
+                        file_ok = send_frame(tfd, CHAN_CTRL, CMD_FILE_LIST, fl, (uint32_t)strlen(fl)) == 0 &&
+                            recv_rsp(tfd, CMD_FILE_LIST, resp, sizeof(resp)) == 0 &&
+                            strstr(resp, "\"code\":\"1\"") != NULL &&
+                            strstr(resp, "netcheck.txt") != NULL;
+                    }
+                    if (file_ok) {
                         const char *bad = "{\"path\":\"../hkd.c\",\"offset\":0,\"max\":4096}";
                         file_ok = send_frame(tfd, CHAN_CTRL, CMD_FILE_GET, bad, (uint32_t)strlen(bad)) == 0 &&
                             recv_rsp(tfd, CMD_FILE_GET, resp, sizeof(resp)) == 0 &&
@@ -376,7 +384,7 @@ int main(int argc, char **argv) {
     (void)sys_rc;
 
     if (rc == 0) {
-        printf("[HKNET] port10088_status=OK unauth_reject=OK ota_crosstalk_guard=OK ed25519_auth=OK arm_hktp1_push_install_uninstall=OK log_pull=OK ctl_launch=OK file_channel=OK bytes=%ld\n", pkg_len);
+        printf("[HKNET] port10088_status=OK unauth_reject=OK ota_crosstalk_guard=OK ed25519_auth=OK arm_hktp1_push_install_uninstall=OK log_pull=OK ctl_launch=OK file_channel=OK file_list=OK bytes=%ld\n", pkg_len);
     }
     return rc;
 }

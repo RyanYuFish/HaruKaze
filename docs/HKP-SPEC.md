@@ -59,7 +59,9 @@
 
 - `FILE_GET 0x10000030`：控制帧 JSON `{path,offset,max}`；先回 `cmd|RSP_MASK` JSON `{code,size,offset,len}`，再回一个 `CHAN_DATA` 原始文件块。客户端按 offset 循环直到 EOF，`max` 上限 64 KiB。
 - `FILE_PUT_START 0x10000031`：控制帧 JSON `{path,size,sha256}`；`DATA 0x10000005` 传 64 KiB 块；`FILE_PUT_END 0x10000032` 校验 SHA-256 后原子 rename 到目标。
+- `FILE_LIST 0x10000033`：控制帧 JSON `{path}`（空字符串表示 HaruKaze root）；返回 `{code,path,entries}`，每项 `{n,d,s}` 为名称、是否目录、字节数。只读，不解析符号链接，按目录优先/名称排序，单次最多 128 项。
 - 路径相对 HaruKaze root。读取允许顶层 `launch.log`、`launch.log.1`、`apps.json`、`runtime.version` 及 `logs/run/tmp/inbox/res/data` 子目录；写入仅允许 `logs/tmp/inbox/data`。绝对路径、`..`、反斜杠、冒号、控制字符、符号链接与非白名单根目录全部拒绝。
+- 手机端文件管理器可显示绝对路径（默认 `/media/flash/userdata/harukaze/`），发送前必须映射为该 root 下的安全相对路径；其他绝对路径在客户端即拒绝，不额外开端口或 shell。
 - 单文件上限 8 MiB，写入需保留至少 8 MiB userdata 余量。文件通道不调用安装器、不改 `apps.json`，与 HKP 安装会话互斥。
 
 ## 5. 安装、升级、卸载
