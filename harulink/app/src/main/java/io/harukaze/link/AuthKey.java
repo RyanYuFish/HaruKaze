@@ -104,6 +104,8 @@ final class AuthKey {
             String[] parts = s.split("\\s+");
             if (parts.length < 2) throw new IOException("ssh-ed25519 公钥行不完整");
             s = parts[1];
+        } else {
+            s = s.replaceAll("\\s", "");
         }
         if (s.matches("[0-9a-fA-F]{64}")) return decodeHex(s);
         byte[] blob;

@@ -38,6 +38,16 @@ dist/runtime-update/harukaze-runtime-<version>.hkp
 
 校验要点：ELF32 ARM EABI5；`GLIBC_*` 符号版本不超过 `GLIBC_2.16`；`hk-install` / `hkd` 解释器为 `/lib/ld-linux-armhf.so.3`。
 
+### 2.1 先导出连接密钥（必须先做）
+
+给新固件整合 HaruKaze 时，先在可信、离线的环境准备一对专用 Ed25519 密钥。把它想成一对配套的门和钥匙：
+
+- **公钥**：放到车机端 `hkd` 能读取的授权位置，相当于“门锁”。格式按车端 `hkd` 的要求生成。
+- **私钥**：由车主离线保管，供 HaruLink 在手机上导入，相当于“钥匙”。若车机内置 SSH 已启用，并且同一公钥已加入授权，这把私钥也能用于 SSH 登录或维护；HaruLink 本身不提供 SSH 终端。
+- **必须成对**：公钥与私钥不匹配时，HaruLink 会认证失败，状态查询、安装/卸载、文件管理都不能用。
+- HaruLink 现在既能导入公钥也能导入私钥；不导入公钥时，只会使用旧车机包内置的默认公钥。新整合不要依赖这个旧默认值。
+- 不要在文档、提交、OTA、APK 或日志里写真实密钥内容、口令、车架号、手机号、个人路径等任何隐私信息。本指导只说明步骤，不提供示例密钥。
+
 ## 3. 植入点
 
 ### 3.1 Launcher / spapp
@@ -61,7 +71,7 @@ dist/runtime-update/harukaze-runtime-<version>.hkp
 
 - 不要在仓库或 OTA 中夹带正在开发的 `.hkp` 应用；`.hkp` 只通过公开客户端/HKTP 推到 inbox。
 - 运行时热更新包只含 `manifest.json`、`bin/hk-install`、`lib/libharukaze.so`；`kind=runtime`，`id=harukaze-runtime`。
-- 私钥、VIN、MAC、Wi-Fi 密码、个人路径不得写入提交、README 或包内配置。
+- 私钥、口令、VIN、MAC、Wi-Fi 密码、个人路径不得写入提交、README、OTA 或包内配置；公钥只放入车端约定的授权位置。
 
 ## 4. OTA 封装前门禁
 
@@ -84,7 +94,7 @@ dist/runtime-update/harukaze-runtime-<version>.hkp
 
 ## 6. 回滚
 
-- 优先恢复原厂 OTA/金盘。
+- 优先恢复原厂 OTA。
 - 仅临时禁用 HaruKaze：移除 `appinfo.rc` 中的 `LATERC` 启动项并保留 userdata；不要删除正在映射的 `libharukaze.so` 后再热重启页面。
 - 框架热更新失败时，进程内旧映射仍保持可用；重启前不要反复替换同一文件。
 
@@ -92,4 +102,3 @@ dist/runtime-update/harukaze-runtime-<version>.hkp
 
 - 不写系统分区、MCU、CAN/485、车控接口。
 - 不在公共仓库提交任何 `.hkp`、二进制产物、私钥或设备标识。
-- 不把静态检查、QEMU 回归等同于实车验证。

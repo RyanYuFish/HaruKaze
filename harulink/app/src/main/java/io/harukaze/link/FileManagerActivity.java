@@ -218,7 +218,7 @@ public final class FileManagerActivity extends Activity {
 
     private HaruKazeClient.Signer signer() throws IOException {
         if (authKey == null) authKey = AuthStore.load(this);
-        return AuthStore.signer(authKey);
+        return AuthStore.signer(this, authKey);
     }
 
     private File copyToCache(Uri uri, String name, long max) throws IOException {

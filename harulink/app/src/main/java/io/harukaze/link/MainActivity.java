@@ -37,6 +37,7 @@ import java.util.List;
 public final class MainActivity extends Activity {
     private static final int REQ_KEY = 1;
     private static final int REQ_HKP = 2;
+    private static final int REQ_PUBKEY = 3;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private SharedPreferences prefs;
@@ -52,6 +53,7 @@ public final class MainActivity extends Activity {
     private EditText hostEdit;
     private EditText appIdEdit;
     private TextView statusText;
+    private TextView keyStatusText;
     private TextView logText;
     private LinearLayout peersBox;
     private Button scanButton;
@@ -162,11 +164,26 @@ public final class MainActivity extends Activity {
         peersBox.setOrientation(LinearLayout.VERTICAL);
         root.addView(fullWidth(peersBox));
 
+        LinearLayout keyRow = row();
+        keyRow.addView(button("导入公钥", v -> openFile(REQ_PUBKEY)));
+        keyRow.addView(button("导入私钥", v -> openFile(REQ_KEY)));
+        keyRow.addView(button("清除密钥", v -> {
+            AuthStore.clear(this);
+            refreshKeyStatus();
+            log("✓ 已清除本机密钥引用");
+        }));
+        root.addView(keyRow);
+
+        keyStatusText = new TextView(this);
+        keyStatusText.setTextSize(12);
+        keyStatusText.setTextColor(Color.rgb(27, 94, 32));
+        root.addView(fullWidth(keyStatusText));
+        refreshKeyStatus();
+
         LinearLayout linkRow = row();
-        linkRow.addView(button("导入私钥", v -> openFile(REQ_KEY)));
         linkRow.addView(button("查询状态", v -> runWithKey(key -> {
             HaruKazeClient.Status st = HaruKazeClient.queryStatus(
-                    host(), HaruKazeClient.DEFAULT_PORT, AuthStore.signer(key), this::log);
+                    host(), HaruKazeClient.DEFAULT_PORT, AuthStore.signer(this, key), this::log);
             log("HKTP/1 版本 " + st.version + " · 端口 " + st.port
                     + " · 可用 " + st.availBytes + " B");
             log("inbox：" + st.inboxFiles);
@@ -181,7 +198,7 @@ public final class MainActivity extends Activity {
         hkpRow.addView(button("卸载应用", v -> runWithKey(key -> {
             String id = appIdEdit.getText().toString().trim();
             String result = HaruKazeClient.uninstallApp(
-                    host(), HaruKazeClient.DEFAULT_PORT, id, AuthStore.signer(key), this::log);
+                    host(), HaruKazeClient.DEFAULT_PORT, id, AuthStore.signer(this, key), this::log);
             log("卸载返回：" + result);
         })));
         root.addView(hkpRow);
@@ -200,9 +217,9 @@ public final class MainActivity extends Activity {
         })));
 
         TextView helper = new TextView(this);
-        helper.setText("仅使用 HaruKaze 预留 10088 端口；车机公钥由 hkd 内置，无需输入。"
-                + "文件管理默认打开 " + HaruKazeClient.HARUKAZE_ROOT_ABS + "，支持绝对路径。"
-                + "不含远程 shell。");
+        helper.setText("仅使用 HaruKaze 预留 10088 端口。公钥可导入固件整合时导出的文件；"
+                + "未导入时使用车机内置默认公钥。私钥由车主提供，也可用于车机内置 SSH（若已启用并授权）。"
+                + "文件管理默认打开 " + HaruKazeClient.HARUKAZE_ROOT_ABS + "，支持绝对路径。");
         helper.setTextSize(12);
         helper.setTextColor(Color.rgb(90, 90, 90));
         helper.setPadding(0, dp(6), 0, dp(8));
@@ -213,8 +230,8 @@ public final class MainActivity extends Activity {
         logText.setTextIsSelectable(true);
         logText.setBackgroundColor(Color.rgb(245, 245, 245));
         logText.setPadding(dp(8), dp(8), dp(8), dp(8));
-        log("HaruLink 1.1.0 · 仅 10088；Wi-Fi Direct 扫描/连接复用 JeeTerm 状态机。");
-        log("步骤：扫描车辆 → 点设备连接 → 导入私钥 → 查询/安装/文件管理。");
+        log("HaruLink 1.2.0 · 仅 10088；支持导入公钥/私钥。");
+        log("步骤：扫描车辆 → 连接车机 → 按固件导出的密钥导入公钥/私钥 → 查询/安装/文件管理。");
         root.addView(fullWidth(logText));
         updateP2pButtons();
     }
@@ -325,6 +342,13 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private void refreshKeyStatus() {
+        if (keyStatusText == null) return;
+        String pub = AuthStore.hasPublicKey(this) ? "已导入公钥" : "内置默认公钥";
+        String priv = AuthStore.hasPrivateKey(this) ? "已导入私钥" : "未导入私钥";
+        keyStatusText.setText("密钥状态：" + pub + " · " + priv);
+    }
+
     private void openFile(int requestCode) {
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT)
                 .addCategory(Intent.CATEGORY_OPENABLE)
@@ -343,15 +367,22 @@ public final class MainActivity extends Activity {
         super.onActivityResult(req, result, data);
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
-        if (req == REQ_KEY) {
+        if (req == REQ_KEY || req == REQ_PUBKEY) {
+            final boolean isPublic = req == REQ_PUBKEY;
             try {
                 getContentResolver().takePersistableUriPermission(
                         uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                AuthStore.saveKeyUri(this, uri);
-                log("✓ 已保存 Ed25519 私钥引用（内容不复制到公开工程）");
             } catch (Exception e) {
-                toast("无法保存私钥引用：" + e.getMessage());
+                toast("无法获得文件访问权限：" + e.getMessage());
+                return;
             }
+            runTask(() -> {
+                if (isPublic) AuthStore.savePublicKeyUri(this, uri);
+                else AuthStore.saveKeyUri(this, uri);
+                main.post(this::refreshKeyStatus);
+                log(isPublic ? "✓ 已保存公钥引用（不使用未导入文件的内容显示）"
+                        : "✓ 已保存 Ed25519 私钥引用（内容不复制到公开工程）");
+            });
             return;
         }
         if (req == REQ_HKP) {
@@ -364,7 +395,7 @@ public final class MainActivity extends Activity {
                 try {
                     HaruKazeClient.InstallResult res = HaruKazeClient.pushHkp(
                             host(), HaruKazeClient.DEFAULT_PORT, local,
-                            fileName(uri.getPath()), true, AuthStore.signer(key), null, this::log);
+                            fileName(uri.getPath()), true, AuthStore.signer(this, key), null, this::log);
                     log("安装结果：" + (res.installed ? "成功" : "仅暂存") + " · " + res.detail);
                 } finally {
                     key.destroy();

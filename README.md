@@ -72,9 +72,10 @@ HaruKaze/
 
 ## HaruLink 客户端
 
-- 公开 Android 调试客户端源码与构建说明见 [harulink/README.md](harulink/README.md)；包名 `io.harukaze.link`，仅用 10088 / HKTP/1，无 SSH/终端。
-- 互联到 HaruKaze 必须持有**车主授权的无口令 OpenSSH Ed25519 私钥**。来源为车主/固件植入者保管的车机授权密钥对私钥，与车端 `hkd` 内置验签公钥、车机 `authorized_keys`（JeeTerm 手工导入所用密钥）成对；HaruLink 不生成、不内嵌、不分发。用户通过手机文件选择器导入，App 仅保存文件 URI。
-- 车机公钥已内置隐藏；HKP 安装/卸载与文件读写全部走 10088。
+- Android 调试客户端源码与构建说明见 [harulink/README.md](harulink/README.md)；包名 `io.harukaze.link`，仅用 10088 / HKTP/1，无 SSH/终端。
+- **整合固件时先准备一对专用钥匙**：公钥放到车机端作为“门锁”，私钥交给车主在 HaruLink 里导入。两者必须配对；没有这一步，HaruLink 会认证失败，状态查询、安装/卸载、文件管理都无法使用。
+- HaruLink 同时支持导入公钥和私钥；不导入公钥时，只兼容已经内置默认公钥的旧车机包。新整合不要依赖旧默认值。
+- 同一把私钥若已授权给车机内置 SSH，也可用于 SSH 登录/维护；HaruLink 本身不提供 SSH 终端。私钥由车主离线保管，不写进仓库、APK、OTA 或日志。
 
 ## 文档
 
