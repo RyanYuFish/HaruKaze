@@ -1,105 +1,90 @@
 # HaruKaze
 
-HaruKaze 是一个面向特定嵌入式车机仪表环境（基于 ZEEHO AE5i 平台 `SW.1.01.15` 底座）的用户态应用运行时与包管理框架。项目以**仿真与隔离测试**为核心边界，在原生界面中扩展独立入口，提供安全的 `.hkp` 应用包管理、共享显存渲染通道（HKFB）与纯按键交互路由。
+HaruKaze 是面向嵌入式仪表环境的**用户态应用运行时与 `.hkp` 包管理框架**。它只做隔离界面实验、包管理与按键交互；不提供车控、诊断写入或系统分区修改能力。
 
-> **安全与免责声明**
+> 边界
 >
-> - 运行时严格限制在用户态边界内：严禁写入系统分区、MCU、CAN/485 总线、车控接口及应用清单外路径。
-> - 任何基于本仓库进行的二次修改或实机测试所引发的硬件损坏、数据丢失或安全风险，均由使用者自行承担。
+> - 仅用户态：不写系统分区、MCU、CAN/485 或车控接口。
+> - 不生成 OTA；固件植入只可在车主明确授权的工程副本上进行，并保留原厂回滚手段。
+> - 静态检查与仿真通过不等于实车验证。实车风险由使用者自行承担。
+> - 公开仓库不含私钥、个人设备信息、固件镜像、开发中的 HKP 或二进制产物。
 
+当前源码运行时版本：`v0.6.8`（按键原始事件响应更新）。
 
+## 能力
 
-## 核心特性
-
-- **原生融合入口与安全视口**：在主页「设置」下方扩展第 6 个 Tab；应用渲染严格限定在中央安全视口（`y=94..550`，`1024×456`），不遮挡顶部状态/告警栏与底部电量/续航/时钟栏。
-- **低占用图形与按键解耦**：采用 **HKFB 共享显存（ARGB32）+ FIFO 按键转发** 架构，避开固件 DirectFB 单主控（single-master）死锁风险，原生适配车机四键（`U` / `D` / `Set` / `Back`）短按与长按路由。
-- **可校验的 `.hkp` 包管理**：支持三区选择器下的应用安装、启动、进程组回收、同版本重装、卸载与收件箱清理；安装时强制校验 schema、版本、SHA-256、ARMv7 EABI5 ELF 格式与文件树。
-- **独立推包守护进程（`hkd`）**：基于纯 libc socket 监听 `TCP 10088`（走 Wi-Fi Direct），支持状态查询、预检、流式推包与远程装卸。
-- **框架热更新**：`kind="runtime"` 的 `.hkp` 可在 userdata 内原子替换插件与安装器，写入目标版本并提示重启；生成与上车步骤见 [运行时热更新](docs/RUNTIME-UPDATE.md)。
-- **自动化回归验证**：支持 ARMv7 QEMU headless 全链路回归测试（校验零崩溃、零异常销毁与零原厂 OTA 弹窗干扰）。
-
-
+- **宿主入口**：在原厂菜单框架内扩展独立入口；应用渲染限定在中央安全视口，顶栏告警/骑行信息与底栏电量/续航/时钟仍由原生进程负责。
+- **HKFB + FIFO**：应用写共享显存帧缓冲，宿主统一合成；物理按键经命名管道以单字节转发，避免子应用直接创建图形栈主控。
+- **原始按键模式（v0.6.8+）**：交互型应用可显式 opt-in，接收按下/释放配对字节；宿主自动提高帧缓冲轮询频率，并处理返回键长按退出。详见 [应用开发指南](docs/APP-DEV-GUIDE.md)。
+- **`.hkp` 包管理**：收件箱选择、安装、启动、停止、卸载、同版本重装与资源校验；校验清单、SHA-256、ELF 格式、版本与可用空间。
+- **专有推包通道**：`hkd` 使用专用本地 TCP 通道（HKTP/1），不复用原厂升级/诊断端口，不提供远程 shell；禁止暴露到公共网络。
+- **框架热更新**：受信任的 `kind="runtime"` 包可原子替换插件与安装器，按提示重启后生效。见 [运行时热更新](docs/RUNTIME-UPDATE.md)。
+- **公开调试客户端**：[HaruLink](harulink/README.md)（`io.harukaze.link`）仅保留车辆连接、HKP 装卸与受白名单约束的文件收发；无 SSH/终端能力。
+- **回归验证**：提供 ARMv7 QEMU headless 脚本，覆盖冷启动、HKTP/1 自检、HKP 生命周期、按键路由与 GUI 应用启停。
 
 ## 仓库结构
 
 ```text
 HaruKaze/
-├── runtime/          # 车机端运行时底座（UI 插件、hkd 守护进程、包安装器、构建与回归脚本）
-├── apps/             # 本地第三方 HKP 应用开发目录（默认忽略私有应用，详见 apps/README.md）
-├── docs/             # 架构设计、HKP 规范、版本说明、研究取证与应用开发指南
-│   ├── ARCHITECTURE.md
-│   ├── HKP-SPEC.md
-│   ├── APP-DEV-GUIDE.md
-│   ├── V1.0-RELEASE.md
-│   ├── FIRMWARE-INTEGRATION.md
-│   └── RUNTIME-UPDATE.md
-├── art/              # 入口 Tab 图标与视觉资源
-├── harulink/         # 公开发布用 Android 调试客户端 io.harukaze.link（仅 10088）
-└── archive/          # v0.x 历史实验补丁与验证归档（不含早期 HKP/二进制）
+├── runtime/    # 车机端运行时、hkd、安装器、构建与 headless 回归脚本
+├── apps/       # 本地开发目录；开发中的 HKP 不进入公开分支
+├── docs/       # 架构、包规范、开发指南、发布与固件植入文档
+├── art/        # 入口图标与视觉资源
+├── harulink/   # 公开 Android 调试客户端源码
+└── archive/    # 历史实验资料；不发布早期 HKP/二进制
 ```
 
-公开发布客户端见 [harulink/README.md](harulink/README.md)：Wi‑Fi Direct、HKP 安装/卸载、10088 文件收发；不含远程 shell 能力。
+## 快速开始（隔离仿真）
 
+1. 准备 Zig 或 `arm-linux-gnueabihf` 交叉工具链、Qt 5.3.2 头文件、Python 3 与 QEMU。
+2. 构建运行时产物：
 
+   ```sh
+   bash runtime/tools/build.sh
+   ```
 
-## 快速开始（仿真验证）
+3. 生成唯一仿真测试盘：
 
-1. 准备工具链与依赖
+   ```sh
+   python3 runtime/tools/build-e2e-disk.py
+   ```
 
-- 宿主环境需安装 `arm-linux-gnueabihf`（或 Zig ARMv7 交叉编译工具链，目标 glibc 2.30）、`python3` 及 `qemu-system-arm`。
-- 如需构建宿主插件，请先运行 `runtime/tools/setup-qt5-headers.sh` 准备 Qt 5.3.2 头文件。
+4. 跑 headless 回归：
 
-1. 构建运行时
+   ```sh
+   python3 runtime/tools/test-f24-headless.py 2
+   python3 runtime/tools/test-koharu-headless.py <仿真盘路径> 2
+   ```
 
-```bash
-cd runtime/tools
-./build.sh
-```
+5. 生成可推送的框架热更新包（产物在 `dist/`，不入库）：
 
-1. 生成仿真盘并运行 Headless 回归
+   ```sh
+   python3 runtime/tools/make-runtime-hkp.py
+   ```
 
-- 将只读基准镜像放置在本地指定路径后，使用 `runtime/tools/build-e2e-disk.py` 生成仿真测试盘。
-- 执行回归测试：
+## 固件植入摘要
 
-```bash
-python3 runtime/tools/test-f24-headless.py
-```
+- 只在固件工程副本上操作；基线校验失败立即停止。
+- 运行时 payload 落在车机用户数据目录，不覆盖原厂系统文件。
+- `hkd` 使用专用本地 TCP 通道；不得占用原厂升级/诊断端口或远程管理端口。
+- OTA 封装前必须过分区/脚本校验、启动链审计、QEMU 冷启动与按键回归；本地保留原厂恢复包。
+- 首次上车仅在驻车、供电稳定条件下由车主自行执行。完整步骤见 [固件植入指导](docs/FIRMWARE-INTEGRATION.md)。
 
-生成 HaruLink/JeeTerm 可推送的框架热更新包：
+## 文档
 
-```bash
-python3 runtime/tools/make-runtime-hkp.py
-# 产物：HaruKaze/dist/runtime-update/harukaze-runtime-<version>.hkp
-```
+- [架构说明](docs/ARCHITECTURE.md)
+- [`.hkp` 包规范](docs/HKP-SPEC.md)
+- [应用开发指南](docs/APP-DEV-GUIDE.md)
+- [运行时热更新](docs/RUNTIME-UPDATE.md)
+- [v1.0 发布清单](docs/V1.0-RELEASE.md)
+- [HaruLink 客户端](harulink/README.md)
 
+## 贡献
 
+提交前确认：无个人路径、密钥、车架号/序列号、MAC、Wi‑Fi 口令、私有 `.hkp` 或二进制；不引入系统分区/车控总线写入逻辑。
 
-## 固件植入
+## 声明与许可
 
-1. 在固件工程副本上操作：使用与 Launcher 补丁脚本匹配的基线；基线 SHA 不匹配时停止。
-2. 构建产物：`bash runtime/tools/build.sh`；生成更新包：`python3 runtime/tools/make-runtime-hkp.py`。
-3. `spapp.` 内植入第 6 Tab 图标（`art/tabbar_harukaze_{nor,sel}.png`）、`/application/harukaze/` 运行时 payload，以及由 `appinfo.rc LATERC` 拉起的 `runtime/tools/bootstrap.sh`。
-4. `bootstrap.sh` 将插件与工具展开到 `/media/flash/userdata/harukaze/`，并拉起 `hkd --port 10088`；不得占用原厂 `10086` / `10950` 或 SSH `22`。
-5. OTA 封装前必须过分区/脚本 MD5、uImage CRC、Launcher 静态审计、QEMU 冷启动与四键回归；保留原厂回滚包，首次上车仅在驻车且供电稳定时执行。
-6. 上车后核对 `[HKBOOT] done`、`[HKD] listening on 0.0.0.0:10088 protocol=HKTP/1`、`[HK] view v0.6.7 created ...`；热更新安装后按提示重启仪表。
+本项目与任何车厂及其关联公司无隶属、授权或赞助关系。相关名称与图标归各自权利人所有。本项目仅用于合法自有设备上的兼容性研究与界面恢复，不提供官方支持，也不保证持续兼容。
 
-完整步骤与禁止项见 [固件植入指导](docs/FIRMWARE-INTEGRATION.md)。
-
-## 应用开发
-希望为 HaruKaze 编写独立 `.hkp` 应用？请直接阅读完整开发文档：
-
-- HaruKaze 应用开发指南：涵盖 HKFB 显存协议、FIFO 四键交互、交叉编译约束、最小 C 模板、`.hkp` 打包与 QEMU 验证全流程。
-- HKP 包格式规范：包清单字段、校验规则与目录约束。
-- 系统架构文档：底座插件、按键路由与生命周期管理细节。
-
-## 参与贡献
-欢迎通过 Issue 反馈仿真回归问题，或通过 Pull Request 改进运行时底座与文档。提交代码前请确保：
-
-1. 不包含任何个人设备信息、私钥、固件二进制镜像或非授权第三方代码。
-2. 遵循用户态隔离红线，不引入任何系统分区或车控总线写入逻辑。
-
-## 非官方声明与许可证
-
-本项目与任何车厂及其关联公司没有隶属、授权、赞助或合作关系。相关名称、图标归各自权利人所有。本项目仅用于个人设备上的兼容性研究与界面恢复，不提供官方支持，也不保证持续兼容。使用者应确保对目标设备具有合法使用权，并自行遵守所在地法律与厂商保修政策。
-
-原创代码及文档以 **AGPL-3.0** 授权；该许可不适用于第三方 HKP、商标及通过其接口获取的数据内容。
+原创代码与文档以 **AGPL-3.0** 授权；该许可不适用于第三方 HKP、商标及通过其接口获取的数据内容。

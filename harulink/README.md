@@ -50,7 +50,8 @@ HaruLink 是 HaruKaze 公开发布用的 Android 调试客户端。它不是完�
  macOS / Android SDK 环境：
 
 ```sh
-JAVA_HOME=/opt/homebrew/Cellar/openjdk@17/17.0.21.1/libexec/openjdk.jdk/Contents/Home \
+# JAVA_HOME 指向本机 Java 17 安装目录
+JAVA_HOME=<JDK17_HOME> \
   ./harulink/gradlew -p ./harulink assembleRelease --offline --no-daemon
 ```
 

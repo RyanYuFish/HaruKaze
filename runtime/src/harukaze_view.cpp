@@ -1,4 +1,4 @@
-// HaruKaze v0.6.7 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.6.8 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -51,15 +51,23 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.6.7";
+const char *kRuntimeVersion = "0.6.8";
 constexpr int kZeeLinkLongPressMs = 2000;
 constexpr int kZeeLinkExitHoldMs = 5000;
+constexpr int kRawExitHoldMs = 5000;
 struct ZeeLinkKey { int qtKey; char tap; char hold; int holdMs; };
 constexpr ZeeLinkKey kZeeLinkKeys[] = {
     {0x1100227, 'u', 'U', kZeeLinkLongPressMs},
     {0x110022b, 'd', 'D', kZeeLinkLongPressMs},
     {0x1100226, 's', 'L', kZeeLinkLongPressMs},
     {0x110022e, 'R', 'X', kZeeLinkExitHoldMs},
+};
+struct RawKeyDef { int qtKey; char press; char release; };
+constexpr RawKeyDef kRawKeys[] = {
+    {0x1100227, 'U', 'u'},
+    {0x110022b, 'D', 'd'},
+    {0x1100226, 'S', 's'},
+    {0x110022e, 'B', 'b'},
 };
 const char *kRuntimeId      = "harukaze-runtime";
 const char *kUserdataRoot   = "/media/flash/userdata";
@@ -89,6 +97,7 @@ enum {
     kHkdPort = 10088,
     kIdleTimerMs = 500,
     kActiveTimerMs = 100,             // 10 Hz HKFB polling (throttled for ~80% cluster CPU load)
+    kRawKeyTimerMs = 33,              // ~30 Hz HKFB polling for interactive raw-key apps (e.g. Doom)
     kMaxLogBytes = 128 * 1024         // 128 KiB cap to protect remaining ~63 MiB userdata
 };
 
@@ -189,8 +198,10 @@ void cleanupAppIpc(const QString &appId)
     if (appId.isEmpty()) return;
     const QByteArray fb = QString::fromLatin1("/tmp/hk-%1.fb").arg(appId).toLatin1();
     const QByteArray key = QString::fromLatin1("/tmp/hk-%1.key").arg(appId).toLatin1();
+    const QByteArray raw = QString::fromLatin1("/tmp/hk-%1.rawkey").arg(appId).toLatin1();
     ::unlink(fb.constData());
     ::unlink(key.constData());
+    ::unlink(raw.constData());
 }
 
 QString readTrimmedSmallFile(const char *path)
@@ -500,6 +511,7 @@ public:
     ~HaruKazeView()
     {
         stopZeeLinkKeyTimer();
+        stopRawExitTimer();
         if (timerId_) killTimer(timerId_);
         for (int i = 0; i < apps_.size(); ++i) {
             if (apps_[i].running && apps_[i].pid > 0) {
@@ -567,6 +579,7 @@ public:
     {
         if (!isVisible()) return false;
         if (zeeLinkForeground() > 0) return true;
+        if (rawKeyForeground() >= 0) return true;
         for (int i = 0; i < apps_.size(); ++i) {
             if (apps_[i].running && apps_[i].pid > 0) {
                 terminateApp(apps_[i], false);
@@ -587,6 +600,20 @@ public:
             const pid_t target = keyTargetPid_;
             stopZeeLinkKeyTimer();
             if (heldKey_) sendZeeLinkKey(target, heldKey_->hold);
+            return;
+        }
+        if (event->timerId() == rawExitTimer_) {
+            const pid_t target = rawExitPid_;
+            stopRawExitTimer();
+            const int idx = rawKeyForeground();
+            if (idx >= 0 && apps_[idx].pid == target) {
+                logLine(QString::fromLatin1("[HK] raw-key 5s back hold -> stop %1 pid=%2")
+                        .arg(apps_[idx].id).arg(target));
+                terminateApp(apps_[idx], false);
+                resetFbCache();
+                syncTimerRate();
+                update();
+            }
             return;
         }
         bool changed = false;
@@ -681,10 +708,39 @@ protected:
             (watched == this && event->type() == QEvent::Hide)) {
             stopZeeLinkKeyTimer();
             heldKey_ = nullptr;
+            stopRawExitTimer();
+            const int rawIdx = rawKeyForeground();
+            if (rawIdx >= 0) sendRawKey(apps_[rawIdx].id, '!');
         }
         if (event->type() != QEvent::KeyPress && event->type() != QEvent::KeyRelease)
             return QWidget::eventFilter(watched, event);
         const auto *key = static_cast<QKeyEvent *>(event);
+        const int rawIdx = rawKeyForeground();
+        if (rawIdx >= 0) {
+            const RawKeyDef *rk = nullptr;
+            for (const RawKeyDef &cand : kRawKeys) {
+                if (cand.qtKey == key->key()) {
+                    rk = &cand;
+                    break;
+                }
+            }
+            if (rk) {
+                if (!key->isAutoRepeat()) {
+                    if (event->type() == QEvent::KeyPress) {
+                        if (rk->press == 'B') {
+                            stopRawExitTimer();
+                            rawExitPid_ = apps_[rawIdx].pid;
+                            rawExitTimer_ = startTimer(kRawExitHoldMs, Qt::PreciseTimer);
+                        }
+                        sendRawKey(apps_[rawIdx].id, rk->press);
+                    } else if (event->type() == QEvent::KeyRelease) {
+                        if (rk->press == 'B') stopRawExitTimer();
+                        sendRawKey(apps_[rawIdx].id, rk->release);
+                    }
+                }
+                return true;
+            }
+        }
         const ZeeLinkKey *layout = nullptr;
         for (const ZeeLinkKey &candidate : kZeeLinkKeys) {
             if (candidate.qtKey == key->key()) {
@@ -954,7 +1010,7 @@ private:
                 break;
             }
         }
-        const int target = anyRunning ? kActiveTimerMs : kIdleTimerMs;
+        const int target = (rawKeyForeground() >= 0) ? kRawKeyTimerMs : (anyRunning ? kActiveTimerMs : kIdleTimerMs);
         if (target != timerIntervalMs_) {
             if (timerId_) killTimer(timerId_);
             timerIntervalMs_ = target;
@@ -1871,8 +1927,38 @@ private:
         ::close(fd);
     }
 
+    int rawKeyForeground() const
+    {
+        const int index = isVisible() ? foregroundFbApp() : -1;
+        if (index >= 0 &&
+            QFile::exists(QString::fromLatin1("/tmp/hk-%1.rawkey").arg(apps_[index].id)))
+            return index;
+        return -1;
+    }
+
+    void stopRawExitTimer()
+    {
+        if (rawExitTimer_) killTimer(rawExitTimer_);
+        rawExitTimer_ = 0;
+        rawExitPid_ = -1;
+    }
+
+    void sendRawKey(const QString &appId, char ch)
+    {
+        if (appId.isEmpty()) return;
+        const QByteArray fifo = QString::fromLatin1("/tmp/hk-%1.key").arg(appId).toLatin1();
+        const int fd = ::open(fifo.constData(), O_WRONLY | O_NONBLOCK | O_NOFOLLOW);
+        if (fd < 0) return;
+        struct stat st;
+        if (::fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode)) {
+            if (::write(fd, &ch, 1) < 0) {}
+        }
+        ::close(fd);
+    }
+
     bool forwardToForegroundApp(KeyOp op)
     {
+        if (rawKeyForeground() >= 0) return true;
         if (op == OpBack && zeeLinkForeground() > 0) return true;
         for (int i = 0; i < apps_.size(); ++i) {
             AppItem &a = apps_[i];
@@ -2009,6 +2095,8 @@ private:
     QElapsedTimer keyElapsed_;
     pid_t keyTargetPid_ = -1;
     const ZeeLinkKey *heldKey_ = nullptr;
+    int rawExitTimer_ = 0;
+    pid_t rawExitPid_ = -1;
 };
 
 QPointer<HaruKazeView> g_view;

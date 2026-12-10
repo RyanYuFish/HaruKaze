@@ -1,7 +1,7 @@
-# HaruKaze 框架运行时热更新（0.6.2+，当前 0.6.7 / AE7）
+# HaruKaze 框架运行时热更新（0.6.2+，当前 0.6.8）
 
-> 适用范围：AE5i `SW.1.01.15` 用户态 HaruKaze 运行时，版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
-> 不是 OTA，不写系统分区、MCU、CAN/485 或原厂 `apps.json` 之外的车控路径。
+> 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
+> 不是 OTA，不写系统分区、MCU、CAN/485 或车控接口。
 
 ## 1. 产物与生成
 
@@ -65,8 +65,8 @@ lib/libharukaze.so
 
 ## 5. 验证
 
-- 构建：`build.sh` 7/7 产物，目标 `arm-linux-gnueabihf.2.30`（符号版本 ≤ `GLIBC_2.16`），ARM EABI5。`libharukaze.so` SHA-256 `67db2a9133485fd30aea513c1b36a68fa99bb27dc913bb4c747b5cc75b22e238`，`hk-install` SHA-256 `63340ec7acc004f747f693031b3af0b568a705b2a5d4ea517407ec09a5d3216f`。
-- 包：`harukaze-runtime-0.6.2.hkp` SHA-256 `9fad1eb5b5b84e37af8b373c2b2ab45d9e0014175c2e1b3b71341d734a58a33b`（脚本使用固定 gzip mtime，可重复生成）；`manifest.json` 与两个 payload 的 size/SHA-256 逐项核对通过。
-- QEMU 直调安装：在临时 `HARUKAZE_ROOT` 下用新 `hk-install` 安装该 runtime 包，返回 `OK runtime 0.6.2`、`runtime.version=0.6.2`、`/tmp/hk-reboot.flag=0.6.2`，插件与安装器均落盘。
-- headless：`test-f24-headless.py 2` PASS（`segv=0 menu_destory=0 ota_popup=0`）；`test-koharu-headless.py <唯一SPVD> 2` PASS（`segv=0 menu_destory=0`）。最终盘单轮复核 F24 PASS；KoHaru 首次因控制台 marker 超时失败，重试 PASS，非补丁相关。
-- 未覆盖：真车旧安装器 → 新安装器的带外引导、重启后真实加载新插件、实车 Wi-Fi Direct 10088 推送。
+- 构建：`build.sh` 7/7 产物，目标 `arm-linux-gnueabihf.2.30`（符号版本 ≤ `GLIBC_2.16`），ARM EABI5。产物指纹以本地构建输出为准，不在公开文档固化。
+- 包：`harukaze-runtime-0.6.8.hkp` 由当前源码确定性生成（固定 gzip mtime）；`manifest.json` 与 payload 的 size/SHA-256 由脚本逐项计算核验。本次构建 SHA-256 `dd0e9eaf72468f1be63d8987c374065a6cd1555972b3a49453e6217016cacac2`，仅作本次记录。
+- 热更新语义：`hk-install` 读取 `runtime.version` 做 SemVer 比较，拒绝降级；写入版本与重启标记后提示重启。
+- headless（0.6.8）：`test-f24-headless.py 2` PASS（`v0.6.8`、`segv=0 menu_destory=0 ota_popup=0`）；`test-koharu-headless.py <仿真盘路径> 2` PASS（`v0.6.8`、`segv=0 menu_destory=0`）。
+- 未覆盖：真车旧安装器带外引导、重启后真实加载新插件、实车 Wi-Fi Direct 10088 推送。

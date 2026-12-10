@@ -2,7 +2,7 @@
 
 ## 0. 边界
 
-本文只描述如何将 **HaruKaze（运行时 0.6.2）** 植入已有车机固件的工程流程。它不是现成 OTA，也不授权修改原始镜像、系统分区、MCU、CAN/485 总线或实车。所有写操作仅可在车主明确授权、驻车且供电稳定的条件下，对 firmware 工程副本执行；必须保留原厂回滚包。
+本文只描述如何将 **HaruKaze（运行时 0.6.8）** 植入已有车机固件的工程流程。它不是现成 OTA，也不授权修改原始镜像、系统分区、MCU、CAN/485 总线或实车。所有写操作仅可在车主明确授权、驻车且供电稳定的条件下，对 firmware 工程副本执行；必须保留原厂回滚包。
 
 ## 1. 输入与版本约束
 
@@ -11,14 +11,14 @@
 | 干净源码 | `v1.0-clean` 分支；`apps/` 下开发中的 HKP、早期 `archive/v0.x/harukaze-v1/` 二进制均不提交 |
 | 固件基线 | 与 Launcher 补丁脚本匹配的固定版本 |
 | 工具链 | Zig / `arm-linux-gnueabihf` 目标 `arm-linux-gnueabihf.2.30`；Qt 5.3.2 头；`python3`；QEMU |
-| 运行时版本 | 产品 `v1.0`；插件/安装器 `0.6.2`（`kRuntimeVersion`） |
+| 运行时版本 | 产品 `v1.0`；`kRuntimeVersion=0.6.8` |
 
 基线 SHA 不匹配时停止，不得“试补丁”。
 
 ## 2. 构建运行时
 
 ```sh
-git clone https://github.com/RyanYuFish/HaruKaze.git
+git clone <公开仓库地址>
 cd HaruKaze
 git checkout v1.0-clean
 bash runtime/tools/build.sh
@@ -33,7 +33,7 @@ dist/koharu-e2e/hk-install
 dist/koharu-e2e/hkd
 dist/koharu-e2e/hk-netcheck
 dist/koharu-e2e/payload.tar.xz
-dist/runtime-update/harukaze-runtime-0.6.2.hkp
+dist/runtime-update/harukaze-runtime-<version>.hkp
 ```
 
 校验要点：ELF32 ARM EABI5；`GLIBC_*` 符号版本不超过 `GLIBC_2.16`；`hk-install` / `hkd` 解释器为 `/lib/ld-linux-armhf.so.3`。
@@ -59,7 +59,7 @@ dist/runtime-update/harukaze-runtime-0.6.2.hkp
 
 ### 3.2 安装包约束
 
-- 不要在仓库或 OTA 中夹带正在开发的 `.hkp` 应用； `.hkp` 只通过 JeeTerm/HKTP 推到 inbox。
+- 不要在仓库或 OTA 中夹带正在开发的 `.hkp` 应用；`.hkp` 只通过公开客户端/HKTP 推到 inbox。
 - 运行时热更新包只含 `manifest.json`、`bin/hk-install`、`lib/libharukaze.so`；`kind=runtime`，`id=harukaze-runtime`。
 - 私钥、VIN、MAC、Wi-Fi 密码、个人路径不得写入提交、README 或包内配置。
 
@@ -77,10 +77,10 @@ dist/runtime-update/harukaze-runtime-0.6.2.hkp
 # 串口/日志期望
 [HKBOOT] done
 [HKD] listening on 0.0.0.0:10088 protocol=HKTP/1
-[HK] view v0.6.2 created ...
+[HK] view v0.6.8 created ...
 ```
 
-核对项：第 6 Tab 图标与简介正常；顶栏告警/骑行栏与底部电量/续航/时钟栏仍由原生进程刷新；HaruKaze 页可从 inbox 安装运行时包；安装后按提示重启仪表，再确认 `runtime.version=0.6.2`。
+核对项：第 6 Tab 图标与简介正常；顶栏告警/骑行栏与底部电量/续航/时钟栏仍由原生进程刷新；HaruKaze 页可从 inbox 安装运行时包；安装后按提示重启仪表，再确认 `runtime.version=0.6.8`。
 
 ## 6. 回滚
 
