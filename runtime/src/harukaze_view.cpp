@@ -1,4 +1,4 @@
-// HaruKaze v0.6.3 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.6.7 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -15,6 +15,8 @@
 #include <QtCore/qfileinfo.h>
 #include <QtCore/qdir.h>
 #include <QtCore/qdatetime.h>
+#include <QtCore/qcoreapplication.h>
+#include <QtCore/qelapsedtimer.h>
 #include <QtCore/qpointer.h>
 #include <QtCore/qjsondocument.h>
 #include <QtCore/qjsonobject.h>
@@ -49,7 +51,16 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.6.3";
+const char *kRuntimeVersion = "0.6.7";
+constexpr int kZeeLinkLongPressMs = 2000;
+constexpr int kZeeLinkExitHoldMs = 5000;
+struct ZeeLinkKey { int qtKey; char tap; char hold; int holdMs; };
+constexpr ZeeLinkKey kZeeLinkKeys[] = {
+    {0x1100227, 'u', 'U', kZeeLinkLongPressMs},
+    {0x110022b, 'd', 'D', kZeeLinkLongPressMs},
+    {0x1100226, 's', 'L', kZeeLinkLongPressMs},
+    {0x110022e, 'R', 'X', kZeeLinkExitHoldMs},
+};
 const char *kRuntimeId      = "harukaze-runtime";
 const char *kUserdataRoot   = "/media/flash/userdata";
 const char *kHaruKazeRoot   = "/media/flash/userdata/harukaze";
@@ -479,6 +490,7 @@ public:
         refreshTelemetry();
         watchSig_ = computeWatchSignature();
         timerId_ = startTimer(timerIntervalMs_);
+        QCoreApplication::instance()->installEventFilter(this);
         logLine(QString::fromLatin1("[HK] view v%1 created apps=%2 inbox=%3 sledding=%4x%5 disk_mb=%6 pid=%7")
                 .arg(QLatin1String(kRuntimeVersion)).arg(apps_.size()).arg(inbox_.size())
                 .arg(sleddingImg_.width()).arg(sleddingImg_.height())
@@ -487,6 +499,7 @@ public:
 
     ~HaruKazeView()
     {
+        stopZeeLinkKeyTimer();
         if (timerId_) killTimer(timerId_);
         for (int i = 0; i < apps_.size(); ++i) {
             if (apps_[i].running && apps_[i].pid > 0) {
@@ -553,6 +566,7 @@ public:
     bool handleLongBack()
     {
         if (!isVisible()) return false;
+        if (zeeLinkForeground() > 0) return true;
         for (int i = 0; i < apps_.size(); ++i) {
             if (apps_[i].running && apps_[i].pid > 0) {
                 terminateApp(apps_[i], false);
@@ -567,8 +581,14 @@ public:
         return false;
     }
 
-    void timerEvent(QTimerEvent *)
+    void timerEvent(QTimerEvent *event)
     {
+        if (event->timerId() == keyHoldTimer_) {
+            const pid_t target = keyTargetPid_;
+            stopZeeLinkKeyTimer();
+            if (heldKey_) sendZeeLinkKey(target, heldKey_->hold);
+            return;
+        }
         bool changed = false;
         for (int i = 0; i < apps_.size(); ++i) {
             if (!apps_[i].running || apps_[i].pid <= 0) continue;
@@ -655,6 +675,46 @@ public:
     }
 
 protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        if (event->type() == QEvent::ApplicationDeactivate ||
+            (watched == this && event->type() == QEvent::Hide)) {
+            stopZeeLinkKeyTimer();
+            heldKey_ = nullptr;
+        }
+        if (event->type() != QEvent::KeyPress && event->type() != QEvent::KeyRelease)
+            return QWidget::eventFilter(watched, event);
+        const auto *key = static_cast<QKeyEvent *>(event);
+        const ZeeLinkKey *layout = nullptr;
+        for (const ZeeLinkKey &candidate : kZeeLinkKeys) {
+            if (candidate.qtKey == key->key()) {
+                layout = &candidate;
+                break;
+            }
+        }
+        if (!layout)
+            return QWidget::eventFilter(watched, event);
+        const pid_t target = zeeLinkForeground();
+        if (target <= 0 && !heldKey_) return QWidget::eventFilter(watched, event);
+        if (!key->isAutoRepeat()) {
+            if (event->type() == QEvent::KeyRelease && heldKey_ == layout) {
+                const pid_t recipient = keyTargetPid_;
+                const qint64 duration = keyElapsed_.elapsed();
+                const char action = duration >= layout->holdMs ? layout->hold :
+                    layout->hold == 'X' && duration >= kZeeLinkLongPressMs ? 'H' : layout->tap;
+                stopZeeLinkKeyTimer();
+                heldKey_ = nullptr;
+                sendZeeLinkKey(recipient, action);
+            } else if (event->type() == QEvent::KeyPress && !heldKey_ && target > 0) {
+                heldKey_ = layout;
+                keyTargetPid_ = target;
+                keyElapsed_.start();
+                keyHoldTimer_ = startTimer(layout->holdMs, Qt::PreciseTimer);
+            }
+        }
+        return true;
+    }
+
     void showEvent(QShowEvent *)
     {
         zone_ = ZoneCategory;
@@ -680,8 +740,9 @@ protected:
         bool videoAperture = false;
         if (readForegroundFb(true, &videoAperture)) {
             if (videoAperture) {
+                // Match EasyConnect's clear composition in the central HKFB viewport.
                 p.setCompositionMode(QPainter::CompositionMode_Clear);
-                p.fillRect(QRect(0, kSafeTop, kScreenW, kSafeH), Qt::transparent);
+                p.fillRect(0, kSafeTop, kScreenW, kSafeH, Qt::transparent);
                 return;
             }
             if (!fbCache_.isNull()) {
@@ -1740,6 +1801,7 @@ private:
     // HKFB: a foreground app without Qt/DirectFB renders ARGB32 into /tmp/hk-<id>.fb;
     // the host blits it into the safe area. Header (little-endian u32): magic 'HKFB', w, h, frame.
     static const quint32 kFbMagic = 0x42464b48u;
+    static const quint32 kFbVideoFlag = 0x80000000u;
 
     int foregroundFbApp() const
     {
@@ -1752,9 +1814,9 @@ private:
 
     // Returns frame counter (0 = unavailable). When loadPixels=true, reuses fbCache_ in-place.
     // High-bit frame sentinel from zeelink-widget signals hardware video aperture mode.
-    quint32 readForegroundFb(bool loadPixels, bool *videoApertureOut = 0)
+    quint32 readForegroundFb(bool loadPixels, bool *videoAperture = 0)
     {
-        if (videoApertureOut) *videoApertureOut = false;
+        if (videoAperture) *videoAperture = false;
         const int i = foregroundFbApp();
         if (i < 0) return 0;
         QFile f(QString::fromLatin1("/tmp/hk-%1.fb").arg(apps_[i].id));
@@ -1764,13 +1826,11 @@ private:
         const quint32 w = hdr[1], h = hdr[2];
         if (w == 0 || h == 0 || w > 1024 || h > 456) return 0;
         const quint32 frame = hdr[3] ? hdr[3] : 1;
-        if (videoApertureOut &&
-            w == kScreenW && h == kSafeH &&
-            static_cast<qint32>(frame) < 0 &&
-            apps_[i].id == QLatin1String("zeelink-widget")) {
-            if (f.size() != 16 + qint64(kScreenW) * kSafeH * 4) return 0;
+        if (videoAperture && (frame & kFbVideoFlag) &&
+            w == kScreenW && h == kSafeH && apps_[i].id == QLatin1String("zeelink-widget")) {
+            if (f.size() != 16 + qint64(w) * h * 4) return 0;
+            *videoAperture = true;
             fbCacheFrame_ = 0;
-            *videoApertureOut = true;
             return frame;
         }
         if (loadPixels && (fbCacheFrame_ != frame || fbCache_.width() != int(w) || fbCache_.height() != int(h))) {
@@ -1784,8 +1844,36 @@ private:
         return frame;
     }
 
+    pid_t zeeLinkForeground() const
+    {
+        const int index = isVisible() ? foregroundFbApp() : -1;
+        if (index >= 0 && apps_[index].id == QLatin1String("zeelink-widget"))
+            return apps_[index].pid;
+        return -1;
+    }
+
+    void stopZeeLinkKeyTimer()
+    {
+        if (keyHoldTimer_) killTimer(keyHoldTimer_);
+        keyHoldTimer_ = 0;
+        keyTargetPid_ = -1;
+    }
+
+    void sendZeeLinkKey(pid_t target, char command)
+    {
+        if (target <= 0 || zeeLinkForeground() != target) return;
+        const int fd = ::open("/tmp/hk-zeelink-widget.key", O_WRONLY | O_NONBLOCK | O_NOFOLLOW);
+        if (fd < 0) return;
+        struct stat st;
+        if (::fstat(fd, &st) == 0 && S_ISFIFO(st.st_mode) && ::write(fd, &command, 1) == 1) {
+            logLine(QString::fromLatin1("[HK] ZeeLink key %1").arg(QChar(command)));
+        }
+        ::close(fd);
+    }
+
     bool forwardToForegroundApp(KeyOp op)
     {
+        if (op == OpBack && zeeLinkForeground() > 0) return true;
         for (int i = 0; i < apps_.size(); ++i) {
             AppItem &a = apps_[i];
             if (!a.running || a.pid <= 0) continue;
@@ -1917,6 +2005,10 @@ private:
     quint64 diskTotal_, diskUsed_, diskAvail_;
     QString p2pIp_, p2pIface_;
     qint64 watchSig_;
+    int keyHoldTimer_ = 0;
+    QElapsedTimer keyElapsed_;
+    pid_t keyTargetPid_ = -1;
+    const ZeeLinkKey *heldKey_ = nullptr;
 };
 
 QPointer<HaruKazeView> g_view;
