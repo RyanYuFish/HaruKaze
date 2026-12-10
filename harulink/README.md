@@ -55,6 +55,17 @@ JAVA_HOME=<JDK17_HOME> \
   ./harulink/gradlew -p ./harulink assembleRelease --offline --no-daemon
 ```
 
+`assembleRelease` 必须产出已签名 APK。若未配置本机签名属性，Gradle 会退回 Android debug 签名以适配本地安装；正式分发请在 `harulink/local.properties`（已忽略，不入库）配置：
+
+```properties
+harulink.storeFile=/absolute/path/to/release.jks
+harulink.storePassword=<store-password>
+harulink.keyAlias=<alias>
+harulink.keyPassword=<key-password>
+```
+
+APK 使用 v2/v3 签名，兼容 Android 7.0+（含 Android 9）；`minSdk=24`，`targetSdk=34`。
+
 已验证：
 
 ```text
@@ -68,6 +79,7 @@ application-label:'HaruLink'
 - `hkd.c` native 编译通过；10088 文件通道端到端：`PUT_OK GET_OK CONTENT_OK PATH_GUARD_OK`。
 - `hk-netcheck` 扩展后 native 全链通过：端口状态、OTA 串扰防护、AUTH、HKP 推包安装/卸载、日志、LAUNCH、文件 GET/PUT。
 - HaruLink debug/release APK 构建通过；APK 无 SSH/JSch/BouncyCastle/compress/tukaani/Material 依赖。
+- `app-release.apk` 通过 v2/v3 签名校验；`adb install -r` 在已连接 adb 设备安装成功，`versionName=1.0.0`，启动后无 crash 日志。
 - 未做真车验证；实车使用由车主自行确认。
 
 ## 发布边界
