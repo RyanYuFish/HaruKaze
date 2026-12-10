@@ -13,7 +13,8 @@ HaruLink 是 HaruKaze 公开发布用的 Android 调试客户端。只保留车�
 ## 能力
 
 - 复用 JeeTerm 的 Wi‑Fi Direct 状态机：扫描/停止扫描、连接中/已连接/断开状态、车辆优先排序、组主地址自动填入。
-- 导入车主授权的无口令 OpenSSH Ed25519 私钥，完成 hkd 的 HKTP/1 AUTH。
+- **连接前置条件**：必须持有车主授权的无口令 OpenSSH Ed25519 私钥。来源为车主/固件植入者保管的车机授权密钥对私钥，与 `hkd` 内置验签公钥、车机 `authorized_keys`（JeeTerm 手工导入所用密钥）成对。HaruLink 不生成、不内嵌、不分发该私钥。
+- 用户通过系统文件选择器导入私钥完成 hkd 的 HKTP/1 AUTH；App 只保存文件 URI，不复制内容入工程、日志或上传。
 - 车机公钥由 `hkd` 内置，UI 不再要求输入或粘贴公钥；所有读写、安装、卸载均只走 10088。
 - 查询 `hkd` 状态、userdata 空间、inbox 与已安装应用。
 - 推送 `.hkp` 并安装；按 appId 卸载。
@@ -41,13 +42,14 @@ HaruLink 是 HaruKaze 公开发布用的 Android 调试客户端。只保留车�
 - 无 SSH / JSch / BouncyCastle 依赖，无远程终端，无私钥直传车机。
 - 无 `/system`、`/media/flash/nvm`、MCU、CAN/485、OTA 分区写入。
 - 无 7z/dump/ADB 取证功能。
-- 不内嵌任何车主私钥；私钥只由用户在手机上通过文件选择器授权读取。
+- 不生成、不内嵌、不分发车主私钥；私钥由车主/固件植入者保管，用户在手机上经系统文件选择器授权读取，App 仅保存 URI。
 
 ## 认证
 
-1. 手机上选择车机授权的无口令 OpenSSH Ed25519 私钥。
-2. HaruLink 用 `hkd` 内置公钥校验私钥匹配，再调用 hkd-compatible 签名。
-3. 标准 RFC 8032 签名不能通过当前 hkd；不要修改签名实现。
+1. 从车主/固件植入者处取得授权私钥文件：无口令 OpenSSH Ed25519 格式，且必须与车端 `hkd` 内置验签公钥、车机 `authorized_keys` 成对。来源不是 HaruLink 生成，也不从 APK/仓库中提取。
+2. 点击「导入私钥」，在系统文件选择器中选定该文件；App 只持久化文件 URI，不复制私钥内容、不写日志、不上传。
+3. HaruLink 用 `hkd` 内置公钥校验私钥匹配，再调用 hkd-compatible 签名。
+4. 标准 RFC 8032 签名不能通过当前 hkd；不要修改签名实现。
 
 ## 构建
 

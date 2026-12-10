@@ -36,7 +36,8 @@ import java.util.zip.GZIPInputStream;
  * <ul>
  *   <li><b>避开 SSH 22 端口</b>：使用专有 P2P 端口 {@code 10088}（紧邻车机 P2P 工具端口 10086，
  *       避开 22 SSH、5555 ADB、10086 固件刷写、10920-10922 投屏与 10950 OTA），无需开启 dropbear
- *       root shell、无需携带 SSH 私钥，车端零任意命令执行面。</li>
+ *       root shell；不建立 SSH 会话，仅用车主导入的 Ed25519 seed 在本地完成 hkd AUTH，私钥不上传、
+ *       不落日志、不打包，车端零任意命令执行面。</li>
  *   <li><b>车机原生 10 字节分帧协议（HKTP/1）</b>：融合 10086 轻量直连与 AE5i/AE7 平台原生
  *       {@code socket_l} 10 字节头分帧模型（{@code [0x48 'H'][chan][cmd u32 BE][len u32 BE][payload]}），
  *       64 KiB 数据帧流式传输，彻底消除 10086 裸 {@code recv()} 粘包乱码与数秒硬延时，并具备逐阶段

@@ -70,6 +70,12 @@ HaruKaze/
 - OTA 封装前必须过分区/脚本校验、启动链审计、QEMU 冷启动与按键回归；本地保留原厂恢复包。
 - 首次上车仅在驻车、供电稳定条件下由车主自行执行。完整步骤见 [固件植入指导](docs/FIRMWARE-INTEGRATION.md)。
 
+## HaruLink 客户端
+
+- 公开 Android 调试客户端源码与构建说明见 [harulink/README.md](harulink/README.md)；包名 `io.harukaze.link`，仅用 10088 / HKTP/1，无 SSH/终端。
+- 互联到 HaruKaze 必须持有**车主授权的无口令 OpenSSH Ed25519 私钥**。来源为车主/固件植入者保管的车机授权密钥对私钥，与车端 `hkd` 内置验签公钥、车机 `authorized_keys`（JeeTerm 手工导入所用密钥）成对；HaruLink 不生成、不内嵌、不分发。用户通过手机文件选择器导入，App 仅保存文件 URI。
+- 车机公钥已内置隐藏；HKP 安装/卸载与文件读写全部走 10088。
+
 ## 文档
 
 - [架构说明](docs/ARCHITECTURE.md)
