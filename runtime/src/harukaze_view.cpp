@@ -51,10 +51,11 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.6.9";
+const char *kRuntimeVersion = "0.6.10";
 constexpr int kZeeLinkLongPressMs = 2000;
 constexpr int kZeeLinkExitHoldMs = 5000;
 constexpr int kRawExitHoldMs = 5000;
+constexpr int kRawSetCallbackWindowMs = 250;
 struct ZeeLinkKey { int qtKey; char tap; char hold; int holdMs; };
 constexpr ZeeLinkKey kZeeLinkKeys[] = {
     {0x1100227, 'u', 'U', kZeeLinkLongPressMs},
@@ -710,6 +711,8 @@ protected:
             (watched == this && event->type() == QEvent::Hide)) {
             stopZeeLinkKeyTimer();
             heldKey_ = nullptr;
+            rawSetReleasePending_ = false;
+            rawSetReleaseAtMs_ = 0;
             stopRawExitTimer();
             const int rawIdx = rawKeyForeground();
             if (rawIdx >= 0) sendRawKey(apps_[rawIdx].id, '!');
@@ -737,6 +740,10 @@ protected:
                         sendRawKey(apps_[rawIdx].id, rk->press);
                     } else if (event->type() == QEvent::KeyRelease) {
                         if (rk->press == 'B') stopRawExitTimer();
+                        if (rk->press == 'S') {
+                            rawSetReleasePending_ = true;
+                            rawSetReleaseAtMs_ = QDateTime::currentMSecsSinceEpoch();
+                        }
                         sendRawKey(apps_[rawIdx].id, rk->release);
                     }
                 }
@@ -1950,6 +1957,9 @@ private:
         return -1;
     }
 
+    bool rawSetReleasePending_ = false;
+    qint64 rawSetReleaseAtMs_ = 0;
+
     void stopRawExitTimer()
     {
         if (rawExitTimer_) killTimer(rawExitTimer_);
@@ -1972,7 +1982,14 @@ private:
 
     bool forwardToForegroundApp(KeyOp op)
     {
-        if (rawKeyForeground() >= 0) return true;
+        const int rawIdx = rawKeyForeground();
+        if (rawIdx >= 0) return true;
+        if (op == OpSet && rawSetReleasePending_) {
+            const qint64 age = QDateTime::currentMSecsSinceEpoch() - rawSetReleaseAtMs_;
+            rawSetReleasePending_ = false;
+            // Consume only a callback arriving immediately after the raw Set release.
+            if (age >= 0 && age <= kRawSetCallbackWindowMs) return true;
+        }
         if (op == OpBack && zeeLinkForeground() > 0) return true;
         for (int i = 0; i < apps_.size(); ++i) {
             AppItem &a = apps_[i];
