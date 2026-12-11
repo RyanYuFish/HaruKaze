@@ -1,4 +1,4 @@
-// HaruKaze v0.6.8 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.6.9 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -51,7 +51,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.6.8";
+const char *kRuntimeVersion = "0.6.9";
 constexpr int kZeeLinkLongPressMs = 2000;
 constexpr int kZeeLinkExitHoldMs = 5000;
 constexpr int kRawExitHoldMs = 5000;
@@ -68,6 +68,8 @@ constexpr RawKeyDef kRawKeys[] = {
     {0x110022b, 'D', 'd'},
     {0x1100226, 'S', 's'},
     {0x110022e, 'B', 'b'},
+    {0x110023e, '<', ','}, // AE7 joystick Left  (GPIO PE8, KeyID 0xDC)
+    {0x110023c, '>', '.'}, // AE7 joystick Right (GPIO PE7, KeyID 0xDB)
 };
 const char *kRuntimeId      = "harukaze-runtime";
 const char *kUserdataRoot   = "/media/flash/userdata";
@@ -787,25 +789,37 @@ protected:
     void paintEvent(QPaintEvent *)
     {
         QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing, true);
-        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-
-        // Full black backing masks host-shell widgets while keeping [0..93] & [551..599] pure black.
-        p.fillRect(rect(), QColor(0, 0, 0));
 
         bool videoAperture = false;
         if (readForegroundFb(true, &videoAperture)) {
             if (videoAperture) {
+                p.fillRect(0, 0, kScreenW, kSafeTop, Qt::black);
+                p.fillRect(0, kSafeBot, kScreenW, kScreenH - kSafeBot, Qt::black);
                 // Match EasyConnect's clear composition in the central HKFB viewport.
                 p.setCompositionMode(QPainter::CompositionMode_Clear);
                 p.fillRect(0, kSafeTop, kScreenW, kSafeH, Qt::transparent);
                 return;
             }
             if (!fbCache_.isNull()) {
+                const bool opaqueFastBlit = (rawKeyForeground() >= 0) &&
+                    fbCache_.width() == kScreenW && fbCache_.height() == kSafeH;
+                p.fillRect(0, 0, kScreenW, kSafeTop, Qt::black);
+                p.fillRect(0, kSafeBot, kScreenW, kScreenH - kSafeBot, Qt::black);
+                if (opaqueFastBlit) {
+                    p.setCompositionMode(QPainter::CompositionMode_Source);
+                } else {
+                    p.fillRect(0, kSafeTop, kScreenW, kSafeH, Qt::black);
+                }
                 p.drawImage(0, kSafeTop, fbCache_);
                 return;
             }
         }
+
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+
+        // Full black backing masks host-shell widgets while keeping [0..93] & [551..599] pure black.
+        p.fillRect(rect(), QColor(0, 0, 0));
 
         const QString fontFamily = QString::fromUtf8("Alibaba PuHuiTi");
         const QFont titleFont(fontFamily, 22);

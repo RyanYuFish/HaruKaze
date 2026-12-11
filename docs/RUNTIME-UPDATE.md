@@ -1,4 +1,4 @@
-# HaruKaze 框架运行时热更新（0.6.2+，当前 0.6.8）
+# HaruKaze 框架运行时热更新（0.6.2+，当前 0.6.9）
 
 > 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
 > 不是 OTA，不写系统分区、MCU、CAN/485 或车控接口。
@@ -66,7 +66,7 @@ lib/libharukaze.so
 ## 5. 验证
 
 - 构建：`build.sh` 7/7 产物，目标 `arm-linux-gnueabihf.2.30`（符号版本 ≤ `GLIBC_2.16`），ARM EABI5。产物指纹以本地构建输出为准，不在公开文档固化。
-- 包：`harukaze-runtime-0.6.8.hkp` 由当前源码确定性生成（固定 gzip mtime）；`manifest.json` 与 payload 的 size/SHA-256 由脚本逐项计算核验。本次构建 SHA-256 `dd0e9eaf72468f1be63d8987c374065a6cd1555972b3a49453e6217016cacac2`，仅作本次记录。
+- 包：`harukaze-runtime-0.6.9.hkp` 由当前源码确定性生成（固定 gzip mtime）；`manifest.json` 与 payload 的 size/SHA-256 由脚本逐项计算核验。本次构建 SHA-256 `22a572848d192e7991a826ec3d8ae3258cf88307ec50ad0350069522fde2932e`，仅作本次记录。
 - 热更新语义：`hk-install` 读取 `runtime.version` 做 SemVer 比较，拒绝降级；写入版本与重启标记后提示重启。
 - headless（0.6.8）：`test-f24-headless.py 2` PASS（`v0.6.8`、`segv=0 menu_destory=0 ota_popup=0`）；`test-koharu-headless.py <仿真盘路径> 2` PASS（`v0.6.8`、`segv=0 menu_destory=0`）。
 - 未覆盖：真车旧安装器带外引导、重启后真实加载新插件、实车 Wi-Fi Direct 10088 推送。
