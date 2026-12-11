@@ -9,8 +9,19 @@ archive/v0.x/harukaze-v1/
 dist/
 build/
 out/
+
+# 虚拟盘 / 仿真运行资产：一律本地保留，禁止提交
+# 包括 SPVD、镜像、磁盘日志、QEMU 工作盘与任意 vm/ 目录。
+dist/vm/
+vm/
+**/vm/
 *.spvd
 *.img
+*.qcow
+*.qcow2
+*.vmdk
+*.nand.journal
+*.journal
 *.hkp
 *.elf
 *.o

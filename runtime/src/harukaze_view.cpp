@@ -1,4 +1,4 @@
-// HaruKaze v0.6.9 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.6.13 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -10,6 +10,7 @@
 //   harukaze_key_back(page)             -> LeftOperator (+0xd0, short BACK -> step out or 'B' to fg app or return 0 to exit)
 //   harukaze_key_back_long(page, ms)    -> LeftLongOperator (+0xe8, >=600 ms native long BACK -> stop fg app, reset & exit)
 #include <QtCore/qstring.h>
+#include <QtCore/qvector.h>
 #include <QtCore/qstringlist.h>
 #include <QtCore/qfile.h>
 #include <QtCore/qfileinfo.h>
@@ -28,6 +29,7 @@
 #include <QtGui/qfont.h>
 #include <QtGui/qevent.h>
 #include <QtGui/qimage.h>
+#include <QtGui/qregion.h>
 #include <QtGui/qpen.h>
 #include <QtWidgets/qwidget.h>
 #include "brand_icon.h"
@@ -37,6 +39,7 @@
 #include <signal.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <arpa/inet.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -51,7 +54,8 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.6.10";
+const char *kRuntimeVersion = "0.6.13";
+static quint32 hkFbPartialCopies = 0, hkFbFullCopies = 0;
 constexpr int kZeeLinkLongPressMs = 2000;
 constexpr int kZeeLinkExitHoldMs = 5000;
 constexpr int kRawExitHoldMs = 5000;
@@ -101,6 +105,7 @@ enum {
     kIdleTimerMs = 500,
     kActiveTimerMs = 100,             // 10 Hz HKFB polling (throttled for ~80% cluster CPU load)
     kRawKeyTimerMs = 33,              // ~30 Hz HKFB polling for interactive raw-key apps (e.g. Doom)
+    kFps60TimerMs = 16,               // opt-in ~60 Hz polling: /tmp/hk-<id>.fps60 marker
     kMaxLogBytes = 128 * 1024         // 128 KiB cap to protect remaining ~63 MiB userdata
 };
 
@@ -202,9 +207,13 @@ void cleanupAppIpc(const QString &appId)
     const QByteArray fb = QString::fromLatin1("/tmp/hk-%1.fb").arg(appId).toLatin1();
     const QByteArray key = QString::fromLatin1("/tmp/hk-%1.key").arg(appId).toLatin1();
     const QByteArray raw = QString::fromLatin1("/tmp/hk-%1.rawkey").arg(appId).toLatin1();
+    const QByteArray fps60 = QString::fromLatin1("/tmp/hk-%1.fps60").arg(appId).toLatin1();
+    const QByteArray dirty = QString::fromLatin1("/tmp/hk-%1.dirty").arg(appId).toLatin1();
     ::unlink(fb.constData());
     ::unlink(key.constData());
     ::unlink(raw.constData());
+    ::unlink(fps60.constData());
+    ::unlink(dirty.constData());
 }
 
 QString readTrimmedSmallFile(const char *path)
@@ -521,6 +530,7 @@ public:
                 terminateApp(apps_[i], false);
             }
         }
+        resetFbCache();
     }
 
     // Returns true when handled inside HaruKaze, false to let firmware exit/fallback run.
@@ -619,7 +629,9 @@ public:
             }
             return;
         }
-        bool changed = false;
+        bool changed = false;       // non-FB UI/app-list changes -> full repaint
+        bool fbChanged = false;
+        QRegion fbRegion;
         for (int i = 0; i < apps_.size(); ++i) {
             if (!apps_[i].running || apps_[i].pid <= 0) continue;
             int st = 0;
@@ -699,9 +711,16 @@ public:
             if (fbFrame_ == 0 && fbFrame)
                 logLine(QString::fromLatin1("[HK] hkfb first frame=%1").arg(fbFrame));
             fbFrame_ = fbFrame;
-            changed = true;
+            fbChanged = true;
+            if (fbDirtyValid_) {
+                for (int i = 0; i < fbDirtyRects_.size(); ++i) {
+                    const QRect r = fbDirtyRects_.at(i);
+                    fbRegion += QRect(r.x(), kSafeTop + r.y(), r.width(), r.height());
+                }
+            }
         }
-        if (changed) update();
+        if (changed || (fbChanged && fbRegion.isEmpty())) update();
+        else if (fbChanged) update(fbRegion);
     }
 
 protected:
@@ -738,6 +757,16 @@ protected:
                             rawExitTimer_ = startTimer(kRawExitHoldMs, Qt::PreciseTimer);
                         }
                         sendRawKey(apps_[rawIdx].id, rk->press);
+                        // Reuse the factory menu key tone.  In raw-key mode the
+                        // foreground app consumes the vehicle keys, so the stock
+                        // Qt menu never navigates and mcucommodule emits no
+                        // sendSoundBuf.  Emit the SAME validated 0018 MENU_KEY
+                        // frame the factory launcher logs on cursor moves, so the
+                        // frontend plays the normal key click for every press.
+                        // Press only (not release) -> one tone per input.
+                        logLine(QString::fromLatin1(
+                            "[Launcher]: [QT] [Error] [mcucommodule] line: 668 668 "
+                            "\"sendSoundBuf [ 7e|7|a1|30|30|31|38|71|ef| ]\""));
                     } else if (event->type() == QEvent::KeyRelease) {
                         if (rk->press == 'B') stopRawExitTimer();
                         if (rk->press == 'S') {
@@ -793,7 +822,7 @@ protected:
         update();
     }
 
-    void paintEvent(QPaintEvent *)
+    void paintEvent(QPaintEvent *event)
     {
         QPainter p(this);
 
@@ -810,14 +839,51 @@ protected:
             if (!fbCache_.isNull()) {
                 const bool opaqueFastBlit = (rawKeyForeground() >= 0) &&
                     fbCache_.width() == kScreenW && fbCache_.height() == kSafeH;
-                p.fillRect(0, 0, kScreenW, kSafeTop, Qt::black);
-                p.fillRect(0, kSafeBot, kScreenW, kScreenH - kSafeBot, Qt::black);
-                if (opaqueFastBlit) {
-                    p.setCompositionMode(QPainter::CompositionMode_Source);
+                bool fullBlit = !fbDirtyValid_ || !opaqueFastBlit;
+                if (!fullBlit && event && !event->region().isEmpty() &&
+                    event->region().boundingRect().contains(rect())) fullBlit = true;
+                if (fullBlit) {
+                    p.fillRect(0, 0, kScreenW, kSafeTop, Qt::black);
+                    p.fillRect(0, kSafeBot, kScreenW, kScreenH - kSafeBot, Qt::black);
+                    if (opaqueFastBlit) {
+                        p.setCompositionMode(QPainter::CompositionMode_Source);
+                    } else {
+                        p.fillRect(0, kSafeTop, kScreenW, kSafeH, Qt::black);
+                    }
+                    p.drawImage(0, kSafeTop, fbCache_);
                 } else {
-                    p.fillRect(0, kSafeTop, kScreenW, kSafeH, Qt::black);
+                    // Paint EXACTLY the region the compositor scheduled.  readForegroundFb()
+                    // above may have advanced the sidecar to a NEWER frame than the one whose
+                    // rects produced event->region(); drawing fbDirtyRects_ (the newer rects)
+                    // while Qt clips to the older scheduled region leaves stale pixels behind
+                    // as black blocks.  fbCache_ already holds all pixels inside the scheduled
+                    // region, so blitting that region is both correct and still incremental.
+                    const QRegion scheduled = event ? event->region() : QRegion();
+                    if (!scheduled.isEmpty()) {
+                        const QRect br = scheduled.boundingRect();
+                        if (br.top() < kSafeTop)
+                            p.fillRect(0, 0, kScreenW, kSafeTop, Qt::black);
+                        if (br.bottom() >= kSafeBot)
+                            p.fillRect(0, kSafeBot, kScreenW, kScreenH - kSafeBot, Qt::black);
+                    }
+                    p.setCompositionMode(QPainter::CompositionMode_Source);
+                    if (scheduled.isEmpty()) {
+                        for (int i = 0; i < fbDirtyRects_.size(); ++i) {
+                            const QRect r = fbDirtyRects_.at(i);
+                            p.drawImage(QRect(r.x(), kSafeTop + r.y(), r.width(), r.height()),
+                                        fbCache_, r);
+                        }
+                    } else {
+                        const QRegion safe(0, kSafeTop, kScreenW, kSafeH);
+                        const QVector<QRect> sq = scheduled.intersected(safe).rects();
+                        for (int i = 0; i < sq.size(); ++i) {
+                            const QRect &wr = sq.at(i);
+                            const QRect src(wr.x(), wr.y() - kSafeTop,
+                                            wr.width(), wr.height());
+                            p.drawImage(wr, fbCache_, src);
+                        }
+                    }
                 }
-                p.drawImage(0, kSafeTop, fbCache_);
                 return;
             }
         }
@@ -1014,12 +1080,47 @@ protected:
     }
 
 private:
-    // Release cached QImage immediately on app exit to return ~1.86 MB RAM to the 50 MB budget.
+    void unmapFb()
+    {
+        if (fbMap_) {
+            ::munmap(const_cast<uchar *>(fbMap_), fbMapSize_);
+            fbMap_ = nullptr;
+            fbMapSize_ = 0;
+            fbMapId_.clear();
+            fbMapPid_ = -1;
+        }
+    }
+
+    void unmapDirty()
+    {
+        if (dirtyMap_) {
+            ::munmap(const_cast<DirtyShm *>(dirtyMap_), dirtyMapSize_);
+            dirtyMap_ = nullptr;
+            dirtyMapSize_ = 0;
+            dirtyMapId_.clear();
+            dirtyMapPid_ = -1;
+        }
+    }
+
+    // Release cached QImage and mmap mappings immediately on app exit to return ~1.86 MB RAM to the 50 MB budget.
     void resetFbCache()
     {
+        unmapFb();
+        unmapDirty();
         fbFrame_ = 0;
         fbCacheFrame_ = 0;
+        fbDirtyValid_ = false;
+        fbDirtyRects_.clear();
         fbCache_ = QImage();
+    }
+
+    // Opt-in fast HKFB polling.  A raw-key app writes /tmp/hk-<id>.fps60 on
+    // launch and removes it on exit; other apps keep the 33 ms default.
+    bool foregroundFps60() const
+    {
+        const int i = rawKeyForeground();
+        if (i < 0) return false;
+        return QFile::exists(QString::fromLatin1("/tmp/hk-%1.fps60").arg(apps_[i].id));
     }
 
     void syncTimerRate()
@@ -1031,12 +1132,16 @@ private:
                 break;
             }
         }
-        const int target = (rawKeyForeground() >= 0) ? kRawKeyTimerMs : (anyRunning ? kActiveTimerMs : kIdleTimerMs);
+        const bool fps60 = foregroundFps60();
+        const int target = fps60 ? kFps60TimerMs
+                         : (rawKeyForeground() >= 0) ? kRawKeyTimerMs
+                         : (anyRunning ? kActiveTimerMs : kIdleTimerMs);
         if (target != timerIntervalMs_) {
             if (timerId_) killTimer(timerId_);
             timerIntervalMs_ = target;
             timerId_ = startTimer(timerIntervalMs_);
-            logLine(QString::fromLatin1("[HK] timer interval=%1ms").arg(timerIntervalMs_));
+            logLine(QString::fromLatin1("[HK] timer interval=%1ms fps60=%2")
+                    .arg(timerIntervalMs_).arg(int(fps60)));
         }
     }
 
@@ -1880,11 +1985,111 @@ private:
     static const quint32 kFbMagic = 0x42464b48u;
     static const quint32 kFbVideoFlag = 0x80000000u;
 
+    // Optional app-written dirty-rect sidecar: /tmp/hk-<id>.dirty.
+    // Keeps the HKFB pixel layout unchanged; old apps simply omit this file.
+    static const quint32 kDirtyMagic = 0x52444b48u;   // 'HKDR'
+    enum { kDirtyMaxRects = 32 };
+    struct DirtyRec { quint16 x, y, w, h; };
+    struct DirtyShm {
+        quint32 magic, frame, flags, count;
+        DirtyRec r[kDirtyMaxRects];
+    };
+
+    bool ensureFbMapped(const QString &id, pid_t pid)
+    {
+        if (fbMap_ && fbMapId_ == id && fbMapPid_ == pid) return true;
+        unmapFb();
+        if (id.isEmpty() || pid <= 0) return false;
+        const QByteArray path = QString::fromLatin1("/tmp/hk-%1.fb").arg(id).toLatin1();
+        const int fd = ::open(path.constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return false;
+        struct stat st;
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 16 ||
+            st.st_size > 16 + qint64(kScreenW) * kSafeH * 4 + 4096) {
+            ::close(fd);
+            return false;
+        }
+        quint32 hdr[4];
+        if (::pread(fd, hdr, sizeof hdr, 0) != ssize_t(sizeof hdr) || hdr[0] != kFbMagic) {
+            ::close(fd);
+            return false;
+        }
+        const quint32 w = hdr[1], h = hdr[2];
+        if (w == 0 || h == 0 || w > kScreenW || h > kSafeH) {
+            ::close(fd);
+            return false;
+        }
+        const size_t minSize = 16 + size_t(w) * size_t(h) * 4;
+        if (size_t(st.st_size) < minSize) {
+            ::close(fd);
+            return false;
+        }
+        const size_t mapLen = size_t(st.st_size);
+        void *m = ::mmap(nullptr, mapLen, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) return false;
+        fbMap_ = static_cast<const uchar *>(m);
+        fbMapSize_ = mapLen;
+        fbMapId_ = id;
+        fbMapPid_ = pid;
+        return true;
+    }
+
+    bool ensureDirtyMapped(const QString &id, pid_t pid)
+    {
+        if (dirtyMap_ && dirtyMapId_ == id && dirtyMapPid_ == pid) return true;
+        unmapDirty();
+        if (id.isEmpty() || pid <= 0) return false;
+        const QByteArray path = QString::fromLatin1("/tmp/hk-%1.dirty").arg(id).toLatin1();
+        const int fd = ::open(path.constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return false;
+        struct stat st;
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+            size_t(st.st_size) < sizeof(DirtyShm)) {
+            ::close(fd);
+            return false;
+        }
+        void *m = ::mmap(nullptr, sizeof(DirtyShm), PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) return false;
+        dirtyMap_ = static_cast<const DirtyShm *>(m);
+        dirtyMapSize_ = sizeof(DirtyShm);
+        dirtyMapId_ = id;
+        dirtyMapPid_ = pid;
+        return true;
+    }
+
+    // Returns true when a matching sidecar was read. fbDirtyValid_ == false
+    // means "full repaint" (no sidecar, full-frame flag, or stale frame).
+    bool loadDirtySidecar(const QString &id, pid_t pid, quint32 frame)
+    {
+        fbDirtyValid_ = false;
+        fbDirtyRects_.clear();
+        if (!ensureDirtyMapped(id, pid)) return false;
+        DirtyShm d;
+        __sync_synchronize();
+        std::memcpy(&d, dirtyMap_, sizeof d);
+        if (d.magic != kDirtyMagic || d.frame != frame) return false;
+        if (d.flags & 1u) return true;   // explicit full-frame flag
+        const int n = qMin<int>(d.count, kDirtyMaxRects);
+        for (int i = 0; i < n; ++i) {
+            const int x = d.r[i].x, y = d.r[i].y;
+            const int w = d.r[i].w, h = d.r[i].h;
+            if (w <= 0 || h <= 0 || x >= kScreenW || y >= kSafeH) continue;
+            QRect r(x, y, qMin(w, kScreenW - x), qMin(h, kSafeH - y));
+            if (!r.isEmpty()) fbDirtyRects_.push_back(r);
+        }
+        fbDirtyValid_ = true;
+        return true;
+    }
+
     int foregroundFbApp() const
     {
         for (int i = 0; i < apps_.size(); ++i) {
             if (!apps_[i].running || apps_[i].pid <= 0) continue;
-            if (QFile::exists(QString::fromLatin1("/tmp/hk-%1.fb").arg(apps_[i].id))) return i;
+            if (fbMap_ && apps_[i].id == fbMapId_ && apps_[i].pid == fbMapPid_) return i;
+            const QByteArray p = QString::fromLatin1("/tmp/hk-%1.fb").arg(apps_[i].id).toLatin1();
+            if (::access(p.constData(), F_OK) == 0) return i;
         }
         return -1;
     }
@@ -1896,16 +2101,26 @@ private:
         if (videoAperture) *videoAperture = false;
         const int i = foregroundFbApp();
         if (i < 0) return 0;
-        QFile f(QString::fromLatin1("/tmp/hk-%1.fb").arg(apps_[i].id));
-        if (!f.open(QIODevice::ReadOnly)) return 0;
-        quint32 hdr[4];
-        if (f.read(reinterpret_cast<char*>(hdr), 16) != 16 || hdr[0] != kFbMagic) return 0;
+        fbId_ = apps_[i].id;
+        const pid_t pid = apps_[i].pid;
+        if (!ensureFbMapped(fbId_, pid)) return 0;
+        const volatile quint32 *hdr = reinterpret_cast<const volatile quint32 *>(fbMap_);
+        const quint32 magic = hdr[0];
         const quint32 w = hdr[1], h = hdr[2];
-        if (w == 0 || h == 0 || w > 1024 || h > 456) return 0;
-        const quint32 frame = hdr[3] ? hdr[3] : 1;
+        const quint32 rawFrame = hdr[3];
+        __sync_synchronize();
+        if (magic != kFbMagic || w == 0 || h == 0 || w > kScreenW || h > kSafeH) return 0;
+        const size_t want = size_t(w) * size_t(h) * 4;
+        if (fbMapSize_ < 16 + want) {
+            unmapFb();
+            return 0;
+        }
+        const quint32 frame = rawFrame ? rawFrame : 1;
+        if (!videoAperture || !(frame & kFbVideoFlag))
+            loadDirtySidecar(fbId_, pid, frame);
         if (videoAperture && (frame & kFbVideoFlag) &&
             w == kScreenW && h == kSafeH && apps_[i].id == QLatin1String("zeelink-widget")) {
-            if (f.size() != 16 + qint64(w) * h * 4) return 0;
+            if (fbMapSize_ != 16 + want) return 0;
             *videoAperture = true;
             fbCacheFrame_ = 0;
             return frame;
@@ -1914,9 +2129,43 @@ private:
             if (fbCache_.width() != int(w) || fbCache_.height() != int(h) || fbCache_.format() != QImage::Format_ARGB32) {
                 fbCache_ = QImage(int(w), int(h), QImage::Format_ARGB32);
             }
-            const qint64 want = qint64(w) * h * 4;
-            if (f.read(reinterpret_cast<char*>(fbCache_.bits()), want) != want) return 0;
+            const bool sizeChanged = fbCacheFrame_ == 0 || fbCache_
+                .width() != int(w) || fbCache_.height() != int(h);
+            // App publishes the union of the last 6 published frames in the
+            // sidecar, so a short wake-up slip still allows a partial copy.
+            const bool skippedFrames = fbCacheFrame_ && frame > fbCacheFrame_ + 6;
+            const bool fullCopy = sizeChanged || skippedFrames || !fbDirtyValid_;
+            const uchar *srcBase = fbMap_ + 16;
+            if (fullCopy) {
+                ++hkFbFullCopies;
+                std::memcpy(fbCache_.bits(), srcBase, want);
+            } else {
+                ++hkFbPartialCopies;
+                // Copy only changed rows directly from mmap; app guarantees these
+                // cover every pixel written since the previous published frame.
+                const size_t srcStride = size_t(w) * 4;
+                const size_t dstStride = size_t(fbCache_.bytesPerLine());
+                for (int k = 0; k < fbDirtyRects_.size(); ++k) {
+                    const QRect r = fbDirtyRects_.at(k);
+                    const size_t bytes = size_t(r.width()) * 4;
+                    const uchar *src = srcBase + (size_t(r.y()) * size_t(w) + size_t(r.x())) * 4;
+                    uchar *dst = fbCache_.bits() +
+                        (size_t(r.y()) * dstStride + size_t(r.x()) * 4);
+                    if (r.x() == 0 && r.width() == int(w) && srcStride == dstStride) {
+                        std::memcpy(dst, src, bytes * size_t(r.height()));
+                    } else {
+                        for (int y = 0; y < r.height(); ++y) {
+                            std::memcpy(dst + size_t(y) * dstStride,
+                                        src + size_t(y) * srcStride, bytes);
+                        }
+                    }
+                }
+            }
             fbCacheFrame_ = frame;
+            if ((hkFbPartialCopies + hkFbFullCopies) % 150 == 0) {
+                logLine(QString::fromLatin1("[HK] hkfb copy partial=%1 full=%2")
+                        .arg(hkFbPartialCopies).arg(hkFbFullCopies));
+            }
         }
         return frame;
     }
@@ -2109,6 +2358,17 @@ private:
 
     quint32 fbFrame_, fbCacheFrame_;
     QImage fbCache_;
+    QString fbId_;
+    const uchar *fbMap_ = nullptr;
+    size_t fbMapSize_ = 0;
+    QString fbMapId_;
+    pid_t fbMapPid_ = -1;
+    const DirtyShm *dirtyMap_ = nullptr;
+    size_t dirtyMapSize_ = 0;
+    QString dirtyMapId_;
+    pid_t dirtyMapPid_ = -1;
+    QVector<QRect> fbDirtyRects_;
+    bool fbDirtyValid_ = false;
     FocusZone zone_;
     QStringList catIds_, catNames_;
     QList<AppItem> apps_;

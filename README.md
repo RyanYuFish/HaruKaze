@@ -9,13 +9,13 @@ HaruKaze 是面向嵌入式仪表环境的**用户态应用运行时与 `.hkp` �
 > - 静态检查与仿真通过不等于实车验证。实车风险由使用者自行承担。
 > - 公开仓库不含私钥、个人设备信息、固件镜像、开发中的 HKP 或二进制产物。
 
-当前源码运行时版本：`v0.6.9`（AE7 摇杆左右原始按键与全视口快速 blit）。
+当前源码运行时版本：`v0.6.13`（AE7 摇杆左右原始按键、全视口快速 blit、按应用 opt-in 的 60 Hz HKFB 轮询、HKFB 脏矩形增量合成与只读映射/及时释放）。
 
 ## 能力
 
 - **宿主入口**：在原厂菜单框架内扩展独立入口；应用渲染限定在中央安全视口，顶栏告警/骑行信息与底栏电量/续航/时钟仍由原生进程负责。
 - **HKFB + FIFO**：应用写共享显存帧缓冲，宿主统一合成；物理按键经命名管道以单字节转发，避免子应用直接创建图形栈主控。
-- **原始按键模式（v0.6.8+，v0.6.9 补齐 AE7 左右与快速 blit）**：交互型应用可显式 opt-in，接收按下/释放配对字节（含 AE7 摇杆左右）；宿主自动提高帧缓冲轮询频率、对全视口应用启用不透明快速 blit，并处理返回键长按退出。详见 [应用开发指南](docs/APP-DEV-GUIDE.md)。
+- **原始按键模式（v0.6.8+，v0.6.9 补齐 AE7 左右与快速 blit，v0.6.11 增加 60 Hz opt-in，v0.6.12 增加脏矩形增量合成，v0.6.13 改用只读映射并及时释放）**：交互型应用可显式 opt-in，接收按下/释放配对字节（含 AE7 摇杆左右）；宿主自动提高帧缓冲轮询频率、对全视口应用启用不透明快速 blit，并处理返回键长按退出。应用写 `/tmp/hk-<id>.fps60` 可单独请求 16 ms 轮询；可选写 `/tmp/hk-<id>.dirty` 让宿主只复制/绘制变化区域。详见 [应用开发指南](docs/APP-DEV-GUIDE.md)。
 - **`.hkp` 包管理**：收件箱选择、安装、启动、停止、卸载、同版本重装与资源校验；校验清单、SHA-256、ELF 格式、版本与可用空间。
 - **专有推包通道**：`hkd` 使用专用本地 TCP 通道（HKTP/1），不复用原厂升级/诊断端口，不提供远程 shell；禁止暴露到公共网络。
 - **框架热更新**：受信任的 `kind="runtime"` 包可原子替换插件与安装器，按提示重启后生效。见 [运行时热更新](docs/RUNTIME-UPDATE.md)。
@@ -43,18 +43,24 @@ HaruKaze/
    bash runtime/tools/build.sh
    ```
 
-3. 生成唯一仿真测试盘：
+3. 更新已登记的仿真测试盘（需明确授权，不新建盘）：
 
    ```sh
-   python3 runtime/tools/build-e2e-disk.py
+   python3 runtime/tools/build-e2e-disk.py \
+     --out HaruKaze/dist/vm/ae5i-1.01.15-harukaze.spvd --allow-spvd-write
    ```
 
-4. 跑 headless 回归：
+4. 跑 headless 回归（需明确授权临时工作盘与 guest 写入）：
 
    ```sh
-   python3 runtime/tools/test-f24-headless.py 2
-   python3 runtime/tools/test-koharu-headless.py <仿真盘路径> 2
+   DISK=HaruKaze/dist/vm/ae5i-1.01.15-harukaze.spvd
+   python3 runtime/tools/test-f24-headless.py --disk "$DISK" --rounds 2 \
+     --allow-spvd-copy --allow-guest-writes
+   python3 runtime/tools/test-koharu-headless.py --disk "$DISK" --rounds 2 \
+     --allow-spvd-copy --allow-guest-writes
    ```
+
+   登记盘与其 journal 属于本机测试资产；测试只复制临时工作盘，源盘哈希前后必须一致。
 
 5. 生成可推送的框架热更新包（产物在 `dist/`，不入库）：
 

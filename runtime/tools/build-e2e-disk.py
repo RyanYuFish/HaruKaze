@@ -10,7 +10,10 @@ whose spapp. carries:
   harukaze/bootstrap.sh, libharukaze.so, bin/{hk-install,hkd,hk-netcheck}, inbox/*.hkp
 Also runs prepare_guest_init.py on the output draft disk so ae5i_emu launches immediately
 without repacking rootfs. on first boot.
-Usage: build-e2e-disk.py [--base GOLDEN.spvd] [--out OUT.spvd] [--artifact-dir DIR]
+Usage: build-e2e-disk.py --out REGISTERED.spvd --allow-spvd-write [--base GOLDEN.spvd] [--artifact-dir DIR]
+
+The output must already exist under HaruKaze/dist/vm. The explicit flag is
+required because this tool writes an SPVD; it never creates a new test disk.
 """
 import argparse, hashlib, os, shutil, subprocess, sys
 
@@ -33,13 +36,24 @@ def sha(p):
 
 
 ap = argparse.ArgumentParser()
+ap.add_argument('--allow-spvd-write', action='store_true',
+                help='authorize updating an existing registered test SPVD')
 ap.add_argument('--base', default=GOLDEN, help='read-only 1.01.15 golden SPVD')
-ap.add_argument('--out', default=os.path.join(ROOT, 'HaruKaze', 'dist', 'koharu-e2e', 'ae5i-1.01.15.spvd'))
+ap.add_argument('--out', required=True, help='existing registered SPVD under HaruKaze/dist/vm')
 ap.add_argument('--artifact-dir', default=os.path.join(ROOT, 'HaruKaze', 'dist', 'koharu-e2e'))
 ap.add_argument('--firmware-so', default=os.path.join(ROOT, 'HaruKaze', 'dist', 'koharu-e2e', 'libdashclustoractivity-f24.so'))
 ap.add_argument('--appinfo', default=FACTORY_RC, help='appinfo.rc from the simulation base')
 a = ap.parse_args()
+out = os.path.abspath(a.out)
+vm_dir = os.path.abspath(os.path.join(ROOT, 'HaruKaze', 'dist', 'vm'))
+if not a.allow_spvd_write:
+    ap.error('--allow-spvd-write is required to modify an SPVD')
+if not out.startswith(vm_dir + os.sep) or not os.path.isfile(out):
+    ap.error('--out must be an existing registered SPVD under HaruKaze/dist/vm')
+if not out.endswith('.spvd'):
+    ap.error('--out must name an SPVD')
 
+a.out = out
 art = a.artifact_dir
 payload = os.path.join(art, 'spapp-payload')
 if os.path.isdir(payload):

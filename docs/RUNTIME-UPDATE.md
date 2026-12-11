@@ -1,4 +1,4 @@
-# HaruKaze 框架运行时热更新（0.6.2+，当前 0.6.9）
+# HaruKaze 框架运行时热更新（0.6.2+，当前 0.6.13）
 
 > 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
 > 不是 OTA，不写系统分区、MCU、CAN/485 或车控接口。
@@ -27,6 +27,12 @@ lib/libharukaze.so
 ```
 
 `manifest.json` 使用 `schema=1`、`id="harukaze-runtime"`、`kind="runtime"`、`category="system"`，不含 `exec`；`files[]` 的 size/SHA-256 由构建脚本自动计算。`hkd` 与本包无关，保持原版本。
+
+0.6.13 变化：HKFB 与脏矩形边车改为只读 `mmap`，应用退出或前台切换时立即解除映射并释放缓存图像，避免每帧反复 `open/read/seek` 与常驻 ~1.86 MB 副本；像素布局和 0.6.12 完全一致，旧应用无需改动。包：`dist/runtime-update/harukaze-runtime-0.6.13.hkp`，安装后重启仪表。
+
+0.6.12 变化：支持可选 `/tmp/hk-<id>.dirty` 脏矩形边车文件。前台全视口 raw-key 应用在 HKFB frame 匹配时，宿主仅读取/绘制变化矩形（每帧 ~50–150 KB 而不是 1.87 MB），并只调用 `update(region)`；首帧、状态切换（flags bit0）、跳帧或缺少边车文件时自动退回全帧路径。
+
+0.6.11 变化：前台原始按键应用创建 `/tmp/hk-<id>.fps60` 时，HKFB 轮询从 33 ms 提升到 16 ms（约 60 Hz）；无该标记的应用保持原频率。需重启仪表后生效。
 
 ## 2. 安装器行为（0.6.2+ `hk-install`）
 
@@ -66,7 +72,8 @@ lib/libharukaze.so
 ## 5. 验证
 
 - 构建：`build.sh` 7/7 产物，目标 `arm-linux-gnueabihf.2.30`（符号版本 ≤ `GLIBC_2.16`），ARM EABI5。产物指纹以本地构建输出为准，不在公开文档固化。
-- 包：`harukaze-runtime-0.6.9.hkp` 由当前源码确定性生成（固定 gzip mtime）；`manifest.json` 与 payload 的 size/SHA-256 由脚本逐项计算核验。本次构建 SHA-256 `22a572848d192e7991a826ec3d8ae3258cf88307ec50ad0350069522fde2932e`，仅作本次记录。
+- 包：`harukaze-runtime-0.6.13.hkp` 由当前源码确定性生成（固定 gzip mtime）；`manifest.json` 与 payload 的 size/SHA-256 由脚本逐项计算核验。本次构建 SHA-256 `7e3c967a264da9d9e933d419a66ee8eda513de1c482575e37697e84664f2e48a`，仅作本次记录。
 - 热更新语义：`hk-install` 读取 `runtime.version` 做 SemVer 比较，拒绝降级；写入版本与重启标记后提示重启。
-- headless（0.6.8）：`test-f24-headless.py 2` PASS（`v0.6.8`、`segv=0 menu_destory=0 ota_popup=0`）；`test-koharu-headless.py <仿真盘路径> 2` PASS（`v0.6.8`、`segv=0 menu_destory=0`）。
+- headless（0.6.13 临时替换插件）：`test-f24-headless.py --rounds 1` PASS（`v0.6.13`、`segv=0 menu_destory=0 ota_popup=0`）；`test-koharu-headless.py --rounds 1` PASS（`v0.6.13`、`segv=0 menu_destory=0`）；登记盘和其 journal 哈希前后一致。
+- 性能（Dino 1.2.1，0.6.13 临时替换插件）：`16ms fps60=1`，连续 PLAY `62.47 fps`，间隔 p50 `16.0 ms` / p95 `23.5 ms`，HKFB 增量复制 `147` 次 / 全帧 `3` 次；`segv=0`、`Menu Destory=0`、内核 panic 0。
 - 未覆盖：真车旧安装器带外引导、重启后真实加载新插件、实车 Wi-Fi Direct 10088 推送。
