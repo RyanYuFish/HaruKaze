@@ -1,4 +1,4 @@
-# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.1）
+# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.2）
 
 > 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
 > 不是 OTA，不写系统分区、MCU、CAN/485 或车控接口。
@@ -27,6 +27,8 @@ lib/libharukaze.so
 ```
 
 `manifest.json` 使用 `schema=1`、`id="harukaze-runtime"`、`kind="runtime"`、`category="system"`，不含 `exec`；`files[]` 的 size/SHA-256 由构建脚本自动计算。`hkd` 与本包无关，保持原版本。
+
+0.7.2 变化：修复 AE5i 上旧 `zeelink-widget` 的 CarPlay 视频孔径不显示。0.6.17 起主视图使用不透明零拷贝绘制；运行时只在 ZeeLink 前台期间恢复 `setAutoFillBackground(true)` 并关闭 `WA_OpaquePaintEvent`，退出或启动失败后恢复原设置，避免影响 Dino/Doom 等应用。包：`dist/runtime-update/harukaze-runtime-0.7.2.hkp`，安装后重启仪表。
 
 0.7.1 变化：修复社区 `ZeeLink` 0.6.26+ 启动即退出。该包使用大写 `id=ZeeLink`、`exec=bin/ZeeLink`，但内部 receiver 仍按 `$HK_APP_DIR/bin/zeelink-widget` 解析；运行时启动前在该目录补小写 `zeelink-widget` 符号链接（失败时尝试硬链接），并以别名作为 `argv[0]` 与工作路径。日志出现 `[HK] ZeeLink receiver alias=...` 即生效。包：`dist/runtime-update/harukaze-runtime-0.7.1.hkp`，安装后重启仪表。
 

@@ -9,7 +9,7 @@ HaruKaze 是面向嵌入式仪表环境的**用户态应用运行时与 `.hkp` �
 > - 静态检查与仿真通过不等于实车验证。实车风险由使用者自行承担。
 > - 公开仓库不含私钥、个人设备信息、固件镜像、开发中的 HKP 或二进制产物。
 
-当前源码运行时版本：`v0.7.1`（AE7 摇杆左右原始按键、全视口快速 blit、按应用 opt-in 的 60 Hz HKFB 轮询、HKFB 脏矩形增量合成与只读映射/及时释放；普通应用详情卡、ASCII 大写 ID；应用更新后清理旧版本目录及残留文件，停止在 HaruKaze 根目录写 `zeelink-widget.log`；ZeeLink 大写包名兼容小写 receiver 别名）。
+当前源码运行时版本：`v0.7.2`（AE7 摇杆左右原始按键、全视口快速 blit、按应用 opt-in 的 60 Hz HKFB 轮询、HKFB 脏矩形增量合成与只读映射/及时释放；普通应用详情卡、ASCII 大写 ID；应用更新后清理旧版本目录及残留文件，停止在 HaruKaze 根目录写 `zeelink-widget.log`；ZeeLink 大写包名兼容小写 receiver 别名；AE5i ZeeLink 视频孔径恢复旧背景设置）。
 
 ## 能力
 

@@ -1,4 +1,4 @@
-// HaruKaze v0.7.1 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.7.2 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -57,7 +57,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.7.1";
+const char *kRuntimeVersion = "0.7.2";
 static quint32 hkFbPartialCopies = 0, hkFbFullCopies = 0;
 
 void logLine(const QString &s);
@@ -731,6 +731,7 @@ public:
                 apps_[i].exitedOk = WIFEXITED(st) && WEXITSTATUS(st) == 0;
                 apps_[i].exitStatus = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
                 cleanupAppIpc(apps_[i].id);
+                if (usesZeeLinkIpc(apps_[i].id)) setZeeLinkVideoPaint(false);
                 resetFbCache();
                 logLine(QString::fromLatin1("[HK] app exited %1 status=%2")
                         .arg(apps_[i].id).arg(apps_[i].exitStatus));
@@ -2149,6 +2150,7 @@ private:
             ::waitpid(pid, &st, 0);
         }
         cleanupAppIpc(app.id);
+        if (usesZeeLinkIpc(app.id)) setZeeLinkVideoPaint(false);
         logLine(QString::fromLatin1("[HK] stopped %1 pid=%2").arg(app.id).arg(pid));
         app.running = false;
         app.pid = -1;
@@ -2505,6 +2507,16 @@ private:
         return false;
     }
 
+    // Restore the pre-0.6.17 paint flags only while ZeeLink is running.  Its
+    // AE5i video aperture relies on the old auto-filled child widget; the
+    // opaque zero-copy mode hides the VPP plane on that platform.
+    void setZeeLinkVideoPaint(bool on)
+    {
+        setAutoFillBackground(on);
+        setAttribute(Qt::WA_OpaquePaintEvent, !on);
+        if (on) update();
+    }
+
     void launchSelected()
     {
         const int idx = selectedApp();
@@ -2568,6 +2580,7 @@ private:
         size_t envCount = sizeof(envp) / sizeof(envp[0]) - 3;
 
         if (usesZeeLinkIpc(app.id)) {
+            setZeeLinkVideoPaint(true);
             envp[envCount++] = const_cast<char*>("HK_VIDEO_APERTURE=1");
             // Keep ZeeLink diagnostics in its own data directory; do not create
             // a growing zeelink-widget.log in the HaruKaze root.
@@ -2592,6 +2605,7 @@ private:
             logLine(QString::fromLatin1("[HK] launch %1 pid=%2 %3")
                     .arg(app.id).arg(pid).arg(app.execPath));
         } else {
+            if (usesZeeLinkIpc(app.id)) setZeeLinkVideoPaint(false);
             noticeOk_ = false;
             notice_ = QString::fromUtf8("启动失败 (errno=%1)").arg(forkError);
             logLine(QString::fromLatin1("[HK] launch failed %1 errno=%2")
