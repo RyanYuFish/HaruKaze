@@ -34,6 +34,8 @@
 #include <QtGui/qpen.h>
 #include <QtWidgets/qwidget.h>
 #include "brand_icon.h"
+#include "app_card_theme.h"
+#include <QtCore/qmap.h>
 #include <zlib.h>
 #include <unistd.h>
 #include <errno.h>
@@ -220,6 +222,7 @@ struct ManageOption {
 struct AppItem {
     QString id, name, version, category, description, execPath, appDir, iconPath;
     QImage iconImg;
+    AppCardTheme::Asset cardTheme;
     bool running, launched, exitedOk;
     pid_t pid;
     int exitStatus;
@@ -230,6 +233,7 @@ struct InboxPkg {
     QString fileName, filePath;
     QString id, name, version, category, kind, description;
     QImage iconImg;
+    AppCardTheme::Asset cardTheme;
     bool valid;
     InboxPkg() : valid(false) {}
 };
@@ -250,14 +254,26 @@ void logLine(const QString &s)
     }
 }
 
+// The existing ZeeLink 0.6.26 launcher has a fixed IPC and data namespace.
+bool usesZeeLinkIpc(const QString &appId)
+{
+    return appId == QLatin1String("zeelink-widget") || appId == QLatin1String("ZeeLink");
+}
+
+QString appIpcId(const QString &appId)
+{
+    return usesZeeLinkIpc(appId) ? QString::fromLatin1("zeelink-widget") : appId;
+}
+
 void cleanupAppIpc(const QString &appId)
 {
     if (appId.isEmpty()) return;
-    const QByteArray fb = QString::fromLatin1("/tmp/hk-%1.fb").arg(appId).toLatin1();
-    const QByteArray key = QString::fromLatin1("/tmp/hk-%1.key").arg(appId).toLatin1();
-    const QByteArray raw = QString::fromLatin1("/tmp/hk-%1.rawkey").arg(appId).toLatin1();
-    const QByteArray fps60 = QString::fromLatin1("/tmp/hk-%1.fps60").arg(appId).toLatin1();
-    const QByteArray dirty = QString::fromLatin1("/tmp/hk-%1.dirty").arg(appId).toLatin1();
+    const QString ipcId = appIpcId(appId);
+    const QByteArray fb = QString::fromLatin1("/tmp/hk-%1.fb").arg(ipcId).toLatin1();
+    const QByteArray key = QString::fromLatin1("/tmp/hk-%1.key").arg(ipcId).toLatin1();
+    const QByteArray raw = QString::fromLatin1("/tmp/hk-%1.rawkey").arg(ipcId).toLatin1();
+    const QByteArray fps60 = QString::fromLatin1("/tmp/hk-%1.fps60").arg(ipcId).toLatin1();
+    const QByteArray dirty = QString::fromLatin1("/tmp/hk-%1.dirty").arg(ipcId).toLatin1();
     ::unlink(fb.constData());
     ::unlink(key.constData());
     ::unlink(raw.constData());
@@ -387,73 +403,65 @@ bool readOctalTar(const char *p, int n, qint64 &out)
     return ok;
 }
 
-// Lightweight in-memory preview of manifest.json and res/icon.png inside an uninstalled .hkp.
+// Read only requested regular files. The inbox may contain uninstalled packages.
+QMap<QString, QByteArray> readPreviewAssets(const QString &path, const QMap<QString, int> &wanted)
+{
+    QMap<QString, QByteArray> found;
+    const QFileInfo info(path);
+    if (!info.isFile() || info.isSymLink() || info.size() > 8 * 1024 * 1024) return found;
+    gzFile gz = gzopen(path.toUtf8().constData(), "rb");
+    if (!gz) return found;
+    char block[512];
+    const qint64 maxArchive = 33 * 1024 * 1024;
+    for (int i = 0; i < 128 && found.size() < wanted.size() && gzread(gz, block, 512) == 512; ++i) {
+        if (block[0] == 0) break;
+        int nameLen = 0;
+        while (nameLen < 100 && block[nameLen] != '\0') ++nameLen;
+        const QString name = QString::fromUtf8(block, nameLen);
+        qint64 size;
+        const qint64 offset = gztell(gz);
+        if (!readOctalTar(block + 124, 12, size) || size < 0 || offset < 0 ||
+            size > maxArchive - offset)
+            break;
+        const qint64 next = offset + ((size + 511) / 512) * 512;
+        if (next > maxArchive) break;
+        const int limit = wanted.value(name, 0);
+        if ((block[156] == '0' || block[156] == '\0') && limit && size > 0 && size <= limit) {
+            QByteArray data(static_cast<int>(size), Qt::Uninitialized);
+            if (gzread(gz, data.data(), static_cast<unsigned>(size)) != size) break;
+            found.insert(name, data);
+        }
+        if (gzseek(gz, static_cast<z_off_t>(next), SEEK_SET) < 0) break;
+    }
+    gzclose(gz);
+    return found;
+}
+
 void inspectPackageArchive(InboxPkg &pkg)
 {
     pkg.name = pkg.fileName;
-    gzFile gz = gzopen(pkg.filePath.toUtf8().constData(), "rb");
-    if (!gz) return;
-    char block[512];
-    QByteArray manifestBytes, iconBytes;
-    int entries = 0;
-    while (gzread(gz, block, 512) == 512 && entries < 128) {
-        if (block[0] == 0) break;
-        ++entries;
-        int nlen = 0;
-        while (nlen < 100 && block[nlen] != '\0') ++nlen;
-        const QString entryName = QString::fromUtf8(block, nlen);
-        const char tf = block[156];
-        if (tf == '5' || entryName.endsWith(QLatin1Char('/'))) continue;
-        qint64 size = 0;
-        if (!readOctalTar(block + 124, 12, size) || size < 0 || size > 16 * 1024 * 1024) break;
-        const bool wantManifest = (entryName == QLatin1String("manifest.json"));
-        const bool wantIcon = (entryName == QLatin1String("res/icon.png") && size <= 2 * 1024 * 1024);
-        if (wantManifest || wantIcon) {
-            QByteArray buf;
-            buf.resize(static_cast<int>(size));
-            if (size > 0 && gzread(gz, buf.data(), static_cast<unsigned>(size)) != size) break;
-            if (wantManifest) manifestBytes = buf;
-            if (wantIcon) iconBytes = buf;
-        } else if (size > 0) {
-            qint64 rem = size;
-            char skip[1024];
-            while (rem > 0) {
-                const int chunk = rem > 1024 ? 1024 : static_cast<int>(rem);
-                if (gzread(gz, skip, static_cast<unsigned>(chunk)) != chunk) { rem = -1; break; }
-                rem -= chunk;
-            }
-            if (rem < 0) break;
-        }
-        const int pad = (512 - (size % 512)) % 512;
-        if (pad) {
-            char tmp[512];
-            if (gzread(gz, tmp, static_cast<unsigned>(pad)) != pad) break;
-        }
-        if (!manifestBytes.isEmpty() && !iconBytes.isEmpty()) break;
+    const QString manifestPath = QLatin1String("manifest.json");
+    const QString iconPath = QLatin1String("res/icon.png");
+    QMap<QString, int> wanted;
+    wanted.insert(manifestPath, 512 * 1024);
+    wanted.insert(iconPath, 2 * 1024 * 1024);
+    const QMap<QString, QByteArray> assets = readPreviewAssets(pkg.filePath, wanted);
+    const QJsonDocument doc = QJsonDocument::fromJson(assets.value(manifestPath));
+    if (doc.isObject()) {
+        const QJsonObject mo = doc.object();
+        pkg.id = mo.value(QLatin1String("id")).toString();
+        const QString name = mo.value(QLatin1String("name")).toString().trimmed();
+        if (!name.isEmpty()) pkg.name = name;
+        pkg.version = mo.value(QLatin1String("version")).toString();
+        pkg.category = mo.value(QLatin1String("category")).toString();
+        pkg.kind = mo.value(QLatin1String("kind")).toString();
+        pkg.description = mo.value(QLatin1String("description")).toString().trimmed();
+        const bool kindOk = pkg.kind.isEmpty() || pkg.kind == QLatin1String("process") ||
+                            (pkg.kind == QLatin1String("runtime") && pkg.id == QLatin1String(kRuntimeId));
+        pkg.valid = !pkg.id.isEmpty() && !pkg.version.isEmpty() && kindOk;
+        if (pkg.valid) pkg.cardTheme = AppCardTheme::fromManifest(mo);
     }
-    gzclose(gz);
-
-    if (!manifestBytes.isEmpty()) {
-        QJsonParseError err;
-        const QJsonDocument doc = QJsonDocument::fromJson(manifestBytes, &err);
-        if (err.error == QJsonParseError::NoError && doc.isObject()) {
-            const QJsonObject mo = doc.object();
-            pkg.id = mo.value(QLatin1String("id")).toString();
-            const QString nm = mo.value(QLatin1String("name")).toString().trimmed();
-            if (!nm.isEmpty()) pkg.name = nm;
-            pkg.version = mo.value(QLatin1String("version")).toString();
-            pkg.category = mo.value(QLatin1String("category")).toString();
-            pkg.kind = mo.value(QLatin1String("kind")).toString();
-            pkg.description = mo.value(QLatin1String("description")).toString().trimmed();
-            const bool kindOk = (pkg.kind.isEmpty() ||
-                                 pkg.kind == QLatin1String("process") ||
-                                 (pkg.kind == QLatin1String("runtime") && pkg.id == QLatin1String(kRuntimeId)));
-            pkg.valid = !pkg.id.isEmpty() && !pkg.version.isEmpty() && kindOk;
-        }
-    }
-    if (!iconBytes.isEmpty()) {
-        pkg.iconImg.loadFromData(iconBytes);
-    }
+    if (assets.contains(iconPath)) pkg.iconImg.loadFromData(assets.value(iconPath));
 }
 
 QString deriveAppDir(const QJsonObject &o, const QString &execPath)
@@ -468,23 +476,20 @@ QString deriveAppDir(const QJsonObject &o, const QString &execPath)
 void enrichFromManifest(AppItem &a, const QString &appDir)
 {
     if (appDir.isEmpty()) return;
-    if (a.version.isEmpty() || a.description.isEmpty()) {
-        QFile mf(appDir + QLatin1String("/manifest.json"));
-        if (mf.open(QIODevice::ReadOnly)) {
-            QJsonParseError err;
-            const QJsonDocument doc = QJsonDocument::fromJson(mf.readAll(), &err);
-            if (err.error == QJsonParseError::NoError && doc.isObject()) {
-                const QJsonObject mo = doc.object();
-                if (a.version.isEmpty())
-                    a.version = mo.value(QLatin1String("version")).toString();
-                if (a.description.isEmpty())
-                    a.description = mo.value(QLatin1String("description")).toString();
-                if (a.iconPath.isEmpty()) {
-                    const QString relIcon = mo.value(QLatin1String("icon")).toString();
-                    if (!relIcon.isEmpty())
-                        a.iconPath = appDir + QLatin1String("/") + relIcon;
-                }
+    QFile mf(appDir + QLatin1String("/manifest.json"));
+    if (mf.open(QIODevice::ReadOnly) && mf.size() <= 512 * 1024) {
+        const QJsonDocument doc = QJsonDocument::fromJson(mf.read(512 * 1024 + 1));
+        if (doc.isObject()) {
+            const QJsonObject mo = doc.object();
+            if (a.version.isEmpty())
+                a.version = mo.value(QLatin1String("version")).toString();
+            if (a.description.isEmpty())
+                a.description = mo.value(QLatin1String("description")).toString();
+            if (a.iconPath.isEmpty()) {
+                const QString relIcon = mo.value(QLatin1String("icon")).toString();
+                if (!relIcon.isEmpty()) a.iconPath = appDir + QLatin1String("/") + relIcon;
             }
+            a.cardTheme = AppCardTheme::fromManifest(mo);
         }
     }
     if (a.iconPath.isEmpty())
@@ -1181,6 +1186,9 @@ protected:
             return;
         }
 
+        if (zone_ != ZoneManage && paintApplicationTheme(p, cardRect, isInbox, bodyFont))
+            return;
+
         QPainterPath cardPath;
         cardPath.addRoundedRect(QRectF(cardRect), 10.0, 10.0);
         p.fillPath(cardPath, QColor(255, 255, 255));
@@ -1237,7 +1245,7 @@ private:
     {
         const int i = rawKeyForeground();
         if (i < 0) return false;
-        return QFile::exists(QString::fromLatin1("/tmp/hk-%1.fps60").arg(apps_[i].id));
+        return QFile::exists(QString::fromLatin1("/tmp/hk-%1.fps60").arg(appIpcId(apps_[i].id)));
     }
 
     void syncTimerRate()
@@ -1430,6 +1438,92 @@ private:
         }
     }
 
+    QString detailNotice() const
+    {
+        return !notice_.isEmpty()
+            ? notice_
+            : (!pendingRebootVer_.isEmpty()
+                   ? QString::fromUtf8("框架已更新至 v%1，请重启仪表应用更改").arg(pendingRebootVer_)
+                   : QString());
+    }
+
+    QString detailFooter(bool isInbox) const
+    {
+        QString footer;
+        if (zone_ == ZoneCategory) {
+            footer = QString::fromUtf8("按下Set进入列表  Back返回仪表");
+        } else if (isInbox) {
+            const bool selRuntime = (row_ >= 0 && row_ < inbox_.size() && isRuntimePkg(inbox_.at(row_)));
+            footer = selRuntime
+                ? QString::fromUtf8("按下Set更新框架  长按Set管理  Back返回分类")
+                : QString::fromUtf8("按下Set安装应用  长按Set管理  Back返回分类");
+        } else {
+            footer = QString::fromUtf8("按下Set进入  长按Set管理");
+        }
+        return footer;
+    }
+
+    bool paintApplicationTheme(QPainter &p, const QRect &rect, bool isInbox, const QFont &bodyFont)
+    {
+        const AppCardTheme::Asset *asset;
+        QString path;
+        const QString entry = QLatin1String(AppCardTheme::kImageEntry);
+        if (isInbox) {
+            if (row_ < 0 || row_ >= inbox_.size()) return false;
+            const InboxPkg &pkg = inbox_.at(row_);
+            asset = &pkg.cardTheme;
+            path = pkg.filePath;
+        } else {
+            const int index = selectedApp();
+            if (index < 0) return false;
+            const AppItem &app = apps_.at(index);
+            asset = &app.cardTheme;
+            path = app.appDir + QLatin1Char('/') + entry;
+        }
+
+        if (!asset->enabled()) {
+            cardThemePath_.clear();
+            cardTheme_ = QImage();
+            return false;
+        }
+
+        const QFileInfo info(path);
+        const qint64 size = info.isFile() ? info.size() : -1;
+        const qint64 stamp = info.lastModified().toMSecsSinceEpoch();
+        if (path != cardThemePath_ || size != cardThemeSize_ || stamp != cardThemeStamp_ ||
+            asset->sha256 != cardThemeHash_) {
+            cardThemePath_ = path;
+            cardThemeSize_ = size;
+            cardThemeStamp_ = stamp;
+            cardThemeHash_ = asset->sha256;
+            QByteArray data;
+            if (!info.isSymLink()) {
+                if (isInbox) {
+                    QMap<QString, int> wanted;
+                    wanted.insert(entry, asset->size);
+                    data = readPreviewAssets(path, wanted).value(entry);
+                } else if (size == asset->size) {
+                    QFile file(path);
+                    if (file.open(QIODevice::ReadOnly)) data = file.read(asset->size + 1);
+                }
+            }
+            cardTheme_ = AppCardTheme::decode(data, *asset);
+        }
+        if (cardTheme_.isNull()) return false;
+        p.fillRect(rect, QColor(17, 10, 14));
+        p.drawImage(rect, cardTheme_);
+        if (!notice_.isEmpty() && !noticeOk_) {
+            const QRect banner(rect.left() + 10, rect.bottom() - 64, rect.width() - 20, 25);
+            p.fillRect(banner, QColor(42, 12, 20, 245));
+            p.setFont(bodyFont);
+            p.setPen(QColor(255, 193, 201));
+            const QRect label = banner.adjusted(8, 0, -8, 0);
+            p.drawText(label, Qt::AlignLeft | Qt::AlignVCenter,
+                       QFontMetrics(bodyFont).elidedText(notice_, Qt::ElideRight, label.width()));
+        }
+        return true;
+    }
+
     void paintDetailCard(QPainter &p, bool isInbox, const QFont &titleFont,
                          const QFont &bodyFont, const QFont &hintFont, const QColor &sakura)
     {
@@ -1535,11 +1629,7 @@ private:
             }
         }
 
-        const QString effNotice = !notice_.isEmpty()
-            ? notice_
-            : (!pendingRebootVer_.isEmpty()
-                   ? QString::fromUtf8("框架已更新至 v%1，请重启仪表应用更改").arg(pendingRebootVer_)
-                   : QString());
+        const QString effNotice = detailNotice();
         if (!effNotice.isEmpty()) {
             const bool isPendingHint = notice_.isEmpty() && !pendingRebootVer_.isEmpty();
             const QRect banner(kCardX + 20, kSafeBot - 72, kCardW - 40, 28);
@@ -1561,19 +1651,8 @@ private:
 
         p.setFont(hintFont);
         p.setPen(QColor(24, 24, 28));
-        QString footer;
-        if (zone_ == ZoneCategory) {
-            footer = QString::fromUtf8("按下Set进入列表  Back返回仪表");
-        } else if (isInbox) {
-            const bool selRuntime = (row_ >= 0 && row_ < inbox_.size() && isRuntimePkg(inbox_.at(row_)));
-            footer = selRuntime
-                ? QString::fromUtf8("按下Set更新框架  长按Set管理  Back返回分类")
-                : QString::fromUtf8("按下Set安装应用  长按Set管理  Back返回分类");
-        } else {
-            footer = QString::fromUtf8("按下Set进入  长按Set管理");
-        }
         p.drawText(QRect(kCardX + 18, kSafeBot - 34, kCardW - 36, 24),
-                   Qt::AlignLeft | Qt::AlignVCenter, footer);
+                   Qt::AlignLeft | Qt::AlignVCenter, detailFooter(isInbox));
     }
 
     void paintManageCard(QPainter &p, const QFont &titleFont, const QFont &midFont,
@@ -2204,8 +2283,8 @@ private:
     {
         for (int i = 0; i < apps_.size(); ++i) {
             if (!apps_[i].running || apps_[i].pid <= 0) continue;
-            if (fbMap_ && apps_[i].id == fbMapId_ && apps_[i].pid == fbMapPid_) return i;
-            const QByteArray p = QString::fromLatin1("/tmp/hk-%1.fb").arg(apps_[i].id).toLatin1();
+            if (fbMap_ && appIpcId(apps_[i].id) == fbMapId_ && apps_[i].pid == fbMapPid_) return i;
+            const QByteArray p = QString::fromLatin1("/tmp/hk-%1.fb").arg(appIpcId(apps_[i].id)).toLatin1();
             if (::access(p.constData(), F_OK) == 0) return i;
         }
         return -1;
@@ -2218,7 +2297,7 @@ private:
         if (videoAperture) *videoAperture = false;
         const int i = foregroundFbApp();
         if (i < 0) return 0;
-        fbId_ = apps_[i].id;
+        fbId_ = appIpcId(apps_[i].id);
         const pid_t pid = apps_[i].pid;
         if (!ensureFbMapped(fbId_, pid)) return 0;
         const volatile quint32 *hdr = reinterpret_cast<const volatile quint32 *>(fbMap_);
@@ -2238,7 +2317,7 @@ private:
         if (!videoAperture || !(frame & kFbVideoFlag))
             loadDirtySidecar(fbId_, pid, frame);
         if (videoAperture && (frame & kFbVideoFlag) &&
-            w == kScreenW && h == kSafeH && apps_[i].id == QLatin1String("zeelink-widget")) {
+            w == kScreenW && h == kSafeH && usesZeeLinkIpc(apps_[i].id)) {
             if (fbMapSize_ != 16 + want) return 0;
             *videoAperture = true;
             fbCacheFrame_ = 0;
@@ -2297,7 +2376,7 @@ private:
     pid_t zeeLinkForeground() const
     {
         const int index = isVisible() ? foregroundFbApp() : -1;
-        if (index >= 0 && apps_[index].id == QLatin1String("zeelink-widget"))
+        if (index >= 0 && usesZeeLinkIpc(apps_[index].id))
             return apps_[index].pid;
         return -1;
     }
@@ -2325,7 +2404,7 @@ private:
     {
         const int index = isVisible() ? foregroundFbApp() : -1;
         if (index >= 0 &&
-            QFile::exists(QString::fromLatin1("/tmp/hk-%1.rawkey").arg(apps_[index].id)))
+            QFile::exists(QString::fromLatin1("/tmp/hk-%1.rawkey").arg(appIpcId(apps_[index].id))))
             return index;
         return -1;
     }
@@ -2343,7 +2422,7 @@ private:
     void sendRawKey(const QString &appId, char ch)
     {
         if (appId.isEmpty()) return;
-        const QByteArray fifo = QString::fromLatin1("/tmp/hk-%1.key").arg(appId).toLatin1();
+        const QByteArray fifo = QString::fromLatin1("/tmp/hk-%1.key").arg(appIpcId(appId)).toLatin1();
         const int fd = ::open(fifo.constData(), O_WRONLY | O_NONBLOCK | O_NOFOLLOW);
         if (fd < 0) return;
         struct stat st;
@@ -2371,7 +2450,7 @@ private:
         for (int i = 0; i < apps_.size(); ++i) {
             AppItem &a = apps_[i];
             if (!a.running || a.pid <= 0) continue;
-            const QByteArray fifo = QString::fromLatin1("/tmp/hk-%1.key").arg(a.id).toLatin1();
+            const QByteArray fifo = QString::fromLatin1("/tmp/hk-%1.key").arg(appIpcId(a.id)).toLatin1();
             struct stat st;
             if (::stat(fifo.constData(), &st) != 0 || !S_ISFIFO(st.st_mode)) continue;
             char ch = 0;
@@ -2401,6 +2480,15 @@ private:
             notice_ = QString::fromUtf8("%1 正在运行中").arg(app.name);
             return;
         }
+        if (usesZeeLinkIpc(app.id)) {
+            for (const AppItem &other : apps_) {
+                if (other.running && usesZeeLinkIpc(other.id)) {
+                    noticeOk_ = false;
+                    notice_ = QString::fromUtf8("请先退出正在运行的 ZeeLink");
+                    return;
+                }
+            }
+        }
         if (!QFile::exists(app.execPath)) {
             noticeOk_ = false;
             notice_ = QString::fromUtf8("入口不存在，请刷新或重新安装");
@@ -2413,10 +2501,11 @@ private:
 
         const QByteArray path = app.execPath.toUtf8();
         const QByteArray workDir = QFileInfo(app.execPath).absolutePath().toUtf8();
-        const QByteArray envAppId = (QString::fromLatin1("HK_APP_ID=") + app.id).toUtf8();
+        const QString ipcId = appIpcId(app.id);
+        const QByteArray envAppId = (QString::fromLatin1("HK_APP_ID=") + ipcId).toUtf8();
         const QByteArray envAppDir = (QString::fromLatin1("HK_APP_DIR=") + app.appDir).toUtf8();
-        const QByteArray envFbPath = QString::fromLatin1("HK_FB_PATH=/tmp/hk-%1.fb").arg(app.id).toLatin1();
-        const QByteArray envKeyFifo = QString::fromLatin1("HK_KEY_FIFO=/tmp/hk-%1.key").arg(app.id).toLatin1();
+        const QByteArray envFbPath = QString::fromLatin1("HK_FB_PATH=/tmp/hk-%1.fb").arg(ipcId).toLatin1();
+        const QByteArray envKeyFifo = QString::fromLatin1("HK_KEY_FIFO=/tmp/hk-%1.key").arg(ipcId).toLatin1();
 
         char arg0[512];
         ::snprintf(arg0, sizeof(arg0), "%s", path.constData());
@@ -2438,7 +2527,7 @@ private:
             0, 0, 0 };
         size_t envCount = sizeof(envp) / sizeof(envp[0]) - 3;
 
-        if (app.id == QLatin1String("zeelink-widget")) {
+        if (usesZeeLinkIpc(app.id)) {
             envp[envCount++] = const_cast<char*>("HK_VIDEO_APERTURE=1");
             // Keep ZeeLink diagnostics in its own data directory; do not create
             // a growing zeelink-widget.log in the HaruKaze root.
@@ -2488,6 +2577,11 @@ private:
     bool fbNeedFullPaint_ = true;
     qint64 lastFullRepaintMs_ = 0;
     QRegion fbPendingDirty_;
+    QImage cardTheme_;
+    QString cardThemePath_;
+    QByteArray cardThemeHash_;
+    qint64 cardThemeSize_ = -2;
+    qint64 cardThemeStamp_ = 0;
     FocusZone zone_;
     QStringList catIds_, catNames_;
     QList<AppItem> apps_;
