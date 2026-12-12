@@ -1,4 +1,4 @@
-// HaruKaze v0.6.17 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.6.18 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -55,7 +55,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.6.17";
+const char *kRuntimeVersion = "0.6.18";
 static quint32 hkFbPartialCopies = 0, hkFbFullCopies = 0;
 
 void logLine(const QString &s);
@@ -160,8 +160,6 @@ const char *kRuntimeVerFile = "/media/flash/userdata/harukaze/runtime.version";
 const char *kRebootFlagPath = "/tmp/hk-reboot.flag";
 const char *kLog            = "/media/flash/userdata/harukaze/launch.log";
 const char *kLogPrev        = "/media/flash/userdata/harukaze/launch.log.1";
-const char *kZeelinkLog     = "/media/flash/userdata/harukaze/zeelink-widget.log";
-const char *kZeelinkLogPrev = "/media/flash/userdata/harukaze/zeelink-widget.log.1";
 const char *kInstallerUser  = "/media/flash/userdata/harukaze/bin/hk-install";
 const char *kInstallerApp   = "/application/harukaze/bin/hk-install";
 
@@ -250,30 +248,6 @@ void logLine(const QString &s)
         f.write(b);
         f.write("\n", 1);
     }
-}
-
-int openZeelinkLog()
-{
-    struct stat st;
-    if (::lstat(kZeelinkLog, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= 1024 * 1024) {
-        if (::rename(kZeelinkLog, kZeelinkLogPrev) != 0) return -1;
-    }
-    const int fd = ::open(kZeelinkLog,
-                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
-    if (fd < 0) return -1;
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        ::close(fd);
-        errno = EINVAL;
-        return -1;
-    }
-    if (fd <= STDERR_FILENO) {
-        const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-        const int saved = errno;
-        ::close(fd);
-        errno = saved;
-        return moved;
-    }
-    return fd;
 }
 
 void cleanupAppIpc(const QString &appId)
@@ -2464,36 +2438,22 @@ private:
             0, 0, 0 };
         size_t envCount = sizeof(envp) / sizeof(envp[0]) - 3;
 
-        int appLog = -1;
         if (app.id == QLatin1String("zeelink-widget")) {
             envp[envCount++] = const_cast<char*>("HK_VIDEO_APERTURE=1");
-            appLog = openZeelinkLog();
-            if (appLog < 0) {
-                logLine(QString::fromLatin1("[HK] Zeelink log open failed errno=%1").arg(errno));
-            } else {
-                envp[envCount++] = const_cast<char*>("ZEELINK_LOG=debug");
-                const char marker[] = "\n[HK] Starting zeelink-widget\n";
-                (void)::write(appLog, marker, sizeof(marker) - 1);
-            }
+            // Keep ZeeLink diagnostics in its own data directory; do not create
+            // a growing zeelink-widget.log in the HaruKaze root.
+            envp[envCount++] = const_cast<char*>("ZEELINK_LOG=debug");
         }
 
         pid_t pid = ::fork();
         if (pid == 0) {
             ::setsid();
-            if (appLog >= 0) {
-                if (::dup2(appLog, STDOUT_FILENO) < 0 || ::dup2(appLog, STDERR_FILENO) < 0) _exit(126);
-            }
             for (int fd = 3; fd < 256; ++fd) ::close(fd);
             if (::chdir(workDir.constData()) != 0) {}
             ::execve(path.constData(), argv, envp);
-            if (appLog >= 0) {
-                const char error[] = "[HK] Zeelink exec failed\n";
-                (void)::write(STDERR_FILENO, error, sizeof(error) - 1);
-            }
             _exit(127);
         }
         const int forkError = errno;
-        if (appLog >= 0) ::close(appLog);
         if (pid > 0) {
             app.running = true;
             app.launched = true;

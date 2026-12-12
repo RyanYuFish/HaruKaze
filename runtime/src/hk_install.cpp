@@ -294,6 +294,28 @@ bool removeDirRecursive(const QString &dirPath)
     return QDir().rmdir(dirPath);
 }
 
+// After apps.json points at the new version, keep only that version directory.
+// Old versions are safe to remove because the manifest commit already succeeded.
+bool pruneOldVersions(const QString &appsDir, const QString &keepVersion)
+{
+    QDir dir(appsDir);
+    if (!dir.exists()) return true;
+    const QFileInfoList list = dir.entryInfoList(
+        QDir::NoDotAndDotDot | QDir::System | QDir::Hidden | QDir::Dirs);
+    bool ok = true;
+    for (int i = 0; i < list.size(); ++i) {
+        const QFileInfo &fi = list.at(i);
+        int ver[3];
+        if (!parseSemVer(fi.fileName(), ver) || fi.fileName() == keepVersion)
+            continue;
+        const bool removed = fi.isSymLink()
+            ? QFile::remove(fi.absoluteFilePath())
+            : removeDirRecursive(fi.absoluteFilePath());
+        if (!removed) ok = false;
+    }
+    return ok;
+}
+
 int doUninstall(const QString &id)
 {
     if (!isValidAppId(id) || id == QLatin1String(kRuntimeId))
@@ -603,6 +625,11 @@ int main(int argc, char **argv)
     if (!atomicWriteJson(jsonPath, rootObj))
         return fail("E_IO: cannot commit apps.json");
 
+    const bool pruned = pruneOldVersions(appsDir, version);
     std::printf("OK %s %s\n", id.toUtf8().constData(), version.toUtf8().constData());
+    std::fflush(stdout);
+    if (!pruned)
+        std::fprintf(stderr, "WARN: old version cleanup incomplete for %s\n",
+                     id.toUtf8().constData());
     return 0;
 }

@@ -1,4 +1,4 @@
-# HaruKaze 框架运行时热更新（0.6.2+，当前 0.6.13）
+# HaruKaze 框架运行时热更新（0.6.2+，当前 0.6.18）
 
 > 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
 > 不是 OTA，不写系统分区、MCU、CAN/485 或车控接口。
@@ -27,6 +27,8 @@ lib/libharukaze.so
 ```
 
 `manifest.json` 使用 `schema=1`、`id="harukaze-runtime"`、`kind="runtime"`、`category="system"`，不含 `exec`；`files[]` 的 size/SHA-256 由构建脚本自动计算。`hkd` 与本包无关，保持原版本。
+
+0.6.18 变化：`hk-install` 在 `apps.json` 原子提交成功后，只保留本次安装的 `apps/<id>/<version>/`，删除同一应用的其他 SemVer 版本目录；清理失败仅记录警告，不回滚已经提交的新版本。Zeelink 启动不再在 HaruKaze 根目录创建 `zeelink-widget.log`，其自身数据目录下的 `diagnostic.log` 不受影响。包：`dist/runtime-update/harukaze-runtime-0.6.18.hkp`，安装后重启仪表。
 
 0.6.13 变化：HKFB 与脏矩形边车改为只读 `mmap`，应用退出或前台切换时立即解除映射并释放缓存图像，避免每帧反复 `open/read/seek` 与常驻 ~1.86 MB 副本；像素布局和 0.6.12 完全一致，旧应用无需改动。包：`dist/runtime-update/harukaze-runtime-0.6.13.hkp`，安装后重启仪表。
 
