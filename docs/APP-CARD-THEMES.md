@@ -1,6 +1,6 @@
 # 自定义应用详情卡
 
-自 HaruKaze runtime 0.6.14 起，普通应用可通过 `manifest.json` 中的数值字段 `User-defined Theme` 选择详情卡。
+自 HaruKaze runtime 0.7.0 起，普通应用可通过 `manifest.json` 中的数值字段 `User-defined Theme` 选择详情卡。
 
 | 字段值 | 显示结果 |
 |---|---|

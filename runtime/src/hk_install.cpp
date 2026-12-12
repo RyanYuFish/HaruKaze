@@ -295,23 +295,22 @@ bool removeDirRecursive(const QString &dirPath)
     return QDir().rmdir(dirPath);
 }
 
-// After apps.json points at the new version, keep only that version directory.
-// Old versions are safe to remove because the manifest commit already succeeded.
+// After apps.json points at the new version, keep only that exact version
+// directory. Remove legacy versions, stale staging dirs, hidden files and
+// symlinks as well: everything else under apps/<id>/ is no longer referenced.
 bool pruneOldVersions(const QString &appsDir, const QString &keepVersion)
 {
     QDir dir(appsDir);
     if (!dir.exists()) return true;
     const QFileInfoList list = dir.entryInfoList(
-        QDir::NoDotAndDotDot | QDir::System | QDir::Hidden | QDir::Dirs);
+        QDir::NoDotAndDotDot | QDir::System | QDir::Hidden | QDir::AllDirs | QDir::Files);
     bool ok = true;
     for (int i = 0; i < list.size(); ++i) {
         const QFileInfo &fi = list.at(i);
-        int ver[3];
-        if (!parseSemVer(fi.fileName(), ver) || fi.fileName() == keepVersion)
-            continue;
-        const bool removed = fi.isSymLink()
-            ? QFile::remove(fi.absoluteFilePath())
-            : removeDirRecursive(fi.absoluteFilePath());
+        if (fi.fileName() == keepVersion) continue;
+        const bool removed = (fi.isDir() && !fi.isSymLink())
+            ? removeDirRecursive(fi.absoluteFilePath())
+            : QFile::remove(fi.absoluteFilePath());
         if (!removed) ok = false;
     }
     return ok;

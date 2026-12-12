@@ -1,4 +1,4 @@
-// HaruKaze v0.6.18 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.7.0 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -57,7 +57,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.6.18";
+const char *kRuntimeVersion = "0.7.0";
 static quint32 hkFbPartialCopies = 0, hkFbFullCopies = 0;
 
 void logLine(const QString &s);

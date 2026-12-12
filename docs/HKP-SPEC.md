@@ -38,7 +38,7 @@
 | `files` | 非空数组；每项 `{path,size,sha256}`，SHA-256 为 64 位小写十六进制 |
 | `icon` | 可选；包内相对路径，推荐 `res/icon.png` |
 
-自运行时 0.6.15 起，应用 ID 支持 ASCII 大写字母，并区分大小写。清单中的入口使用 `bin/` 下的相对路径，目录分隔符为 `/`。
+自运行时 0.7.0 起，应用 ID 支持 ASCII 大写字母，并区分大小写。清单中的入口使用 `bin/` 下的相对路径，目录分隔符为 `/`。
 
 只接受普通文件和必要目录；拒绝绝对路径、`.`/`..`、反斜线、重复/控制字符路径、符号链接、硬链接、设备节点、稀疏文件及特殊权限位。实际解包量、条目数、单文件尺寸均受限；安装器自行设置普通权限与唯一入口执行位。
 
@@ -71,7 +71,7 @@
 
 1. JeeTerm 先检查扩展名 `.hkp`、包大小、tar/manifest、每个 `files[].size/sha256`、目标 ELF 头；再通过 `HKTP/1` 发送文件。
 2. `hkd` 限制 8 MiB 压缩包和 userdata 剩余空间（至少额外保留 8 MiB），流式收包与 SHA-256 校验成功后才 rename 到 inbox。
-3. `hk-install` 在短文件名 YAFFS2 暂存目录完成解析/校验，发布完整版本目录，再通过 `apps.json` 的原子 rename 提交；提交成功后只保留本次版本目录，删除同一 `id` 的其他 SemVer 版本目录。旧版本清理失败只输出警告，不回滚已提交的新版本。
+3. `hk-install` 在短文件名 YAFFS2 暂存目录完成解析/校验，发布完整版本目录，再通过 `apps.json` 的原子 rename 提交；提交成功后只保留本次版本目录，删除同一 `id` 下的其他旧版本目录、残留/隐藏文件及符号链接。旧版本清理失败只输出警告，不回滚已提交的新版本。
 4. 默认拒绝降级；`--force` 仅由受信服务端管理操作调用。GUI 中长按 Set 可发起同版本重装、停止进程、卸载或清理 inbox 文件。
 5. 卸载先从清单移除，再回收版本目录；已启动进程先停止并确认退出。失败时不得删除正在使用的版本。
 6. 框架热更新包使用 `kind="runtime"` / `id="harukaze-runtime"`，只允许 `lib/libharukaze.so`、`bin/hk-install`、`bin/hkd`、`res/icon.png` 四个路径；必须包含 `lib/libharukaze.so`。由 0.6.2+ 的 `hk-install` 原子替换 userdata 运行时文件，写入 `runtime.version` 与 `/tmp/hk-reboot.flag`，拒绝降级和同版本重装（除非 `--force`）。正在运行的 Launcher 仍使用旧映射，须重启仪表后生效。旧安装器不识别该 kind，需先通过可信通道替换 `hk-install`；完整步骤见 [运行时热更新](RUNTIME-UPDATE.md)。
