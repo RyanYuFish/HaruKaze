@@ -1,4 +1,4 @@
-// HaruKaze v0.7.2 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.7.3 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -17,6 +17,7 @@
 #include <QtCore/qfileinfo.h>
 #include <QtCore/qdir.h>
 #include <QtCore/qdatetime.h>
+#include <QtCore/qtimer.h>
 #include <QtCore/qcoreapplication.h>
 #include <QtCore/qelapsedtimer.h>
 #include <QtCore/qpointer.h>
@@ -57,7 +58,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.7.2";
+const char *kRuntimeVersion = "0.7.3";
 static quint32 hkFbPartialCopies = 0, hkFbFullCopies = 0;
 
 void logLine(const QString &s);
@@ -266,8 +267,9 @@ QString appIpcId(const QString &appId)
 }
 
 // Community ZeeLink 0.6.26+ uses an uppercase app id and executable name, but
-// its bundled receiver still resolves "$HK_APP_DIR/bin/zeelink-widget".  Keep
-// a lowercase sibling alias so both the old and new package layouts launch.
+// its launcher resolves the receiver as "$HK_APP_DIR/bin/zeelink-widget" and
+// then requires realpath() + S_ISREG + access(X_OK).  Keep a lowercase sibling
+// that resolves to the same binary so both package layouts launch.
 bool ensureZeeLinkReceiverAlias(const QString &execPath, QString &launchPath, QString &launchArg0)
 {
     const QFileInfo exe(execPath);
@@ -276,28 +278,62 @@ bool ensureZeeLinkReceiverAlias(const QString &execPath, QString &launchPath, QS
     const QString binDir = exe.absolutePath();
     const QString alias = binDir + QLatin1String("/zeelink-widget");
     const QByteArray aliasUtf8 = alias.toUtf8();
-    bool ready = (::access(aliasUtf8.constData(), X_OK) == 0);
-    if (!ready) {
+    const QByteArray target = exe.absoluteFilePath().toUtf8();
+
+    const auto resolvable = [&alias]() -> bool {
+        char resolved[4096];
+        if (!::realpath(alias.toUtf8().constData(), resolved)) return false;
         struct stat st;
-        if (::lstat(aliasUtf8.constData(), &st) == 0 && S_ISLNK(st.st_mode))
+        if (::stat(resolved, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+        return ::access(resolved, X_OK) == 0;
+    };
+
+    if (!resolvable()) {
+        struct stat st;
+        if (::lstat(aliasUtf8.constData(), &st) == 0)
             ::unlink(aliasUtf8.constData());
-        const QByteArray target = exe.fileName().toUtf8();
-        if (::symlink(target.constData(), aliasUtf8.constData()) != 0) {
-            const int symErrno = errno;
-            if (::link(exe.absoluteFilePath().toUtf8().constData(), aliasUtf8.constData()) != 0) {
-                logLine(QString::fromLatin1("[HK] ZeeLink receiver alias failed sym=%1 link=%2")
-                        .arg(symErrno).arg(errno));
-                return false;
+        const QByteArray rel = exe.fileName().toUtf8();
+        int symErr = 0, linkErr = 0, copyErr = 0;
+        if (::symlink(rel.constData(), aliasUtf8.constData()) != 0) {
+            symErr = errno;
+            if (::link(target.constData(), aliasUtf8.constData()) != 0) {
+                linkErr = errno;
+                if (QFile::copy(exe.absoluteFilePath(), alias)) {
+                    ::chmod(aliasUtf8.constData(), 0755);
+                } else {
+                    copyErr = errno;
+                }
             }
         }
-        ready = (::access(aliasUtf8.constData(), X_OK) == 0);
+        if (!resolvable()) {
+            logLine(QString::fromLatin1("[HK] ZeeLink receiver alias failed sym=%1 link=%2 copy=%3")
+                    .arg(symErr).arg(linkErr).arg(copyErr));
+            return false;
+        }
     }
-    if (!ready) return false;
 
     launchPath = alias;
     launchArg0 = alias;
     logLine(QString::fromLatin1("[HK] ZeeLink receiver alias=%1").arg(alias));
     return true;
+}
+
+// ZeeLink keeps a fixed lowercase state namespace (receiver.conf, identity/,
+// diagnostic.log).  Pass it explicitly so an uppercase app id cannot move the
+// data directory in future launcher builds.
+QString zeeLinkStateDir()
+{
+    return QString::fromLatin1("/media/flash/userdata/harukaze/zeelink-widget");
+}
+
+void logZeeLinkState()
+{
+    const QString state = zeeLinkStateDir();
+    ::mkdir(state.toUtf8().constData(), 0700);
+    const QString ident = state + QLatin1String("/identity/identity.pk8");
+    logLine(QString::fromLatin1("[HK] ZeeLink state=%1 identity=%2")
+            .arg(state, QFile::exists(ident) ? QString::fromLatin1("ok")
+                                             : QString::fromLatin1("missing")));
 }
 
 void cleanupAppIpc(const QString &appId)
@@ -699,6 +735,15 @@ public:
 
     void timerEvent(QTimerEvent *event)
     {
+        if (event->timerId() == startupPaintTimer_) {
+            killTimer(startupPaintTimer_);
+            startupPaintTimer_ = 0;
+            if (isVisible()) {
+                fbNeedFullPaint_ = true;
+                update(rect());
+            }
+            return;
+        }
         if (event->timerId() == keyHoldTimer_) {
             const pid_t target = keyTargetPid_;
             stopZeeLinkKeyTimer();
@@ -946,6 +991,11 @@ protected:
         syncTimerRate();
         fbNeedFullPaint_ = true;
         update();
+        // The firmware can show this widget before its first compositor paint.
+        // Requeue a full paint on the next event-loop turn so the opaque widget
+        // cannot leave the safe area black until a key happens to trigger paint.
+        if (startupPaintTimer_) killTimer(startupPaintTimer_);
+        startupPaintTimer_ = startTimer(1, Qt::PreciseTimer);
     }
 
     void paintEvent(QPaintEvent *event)
@@ -2576,15 +2626,19 @@ private:
             const_cast<char*>(envAppDir.constData()),
             const_cast<char*>(envFbPath.constData()),
             const_cast<char*>(envKeyFifo.constData()),
-            0, 0, 0 };
-        size_t envCount = sizeof(envp) / sizeof(envp[0]) - 3;
+            0, 0, 0, 0, 0 };
+        size_t envCount = sizeof(envp) / sizeof(envp[0]) - 5;
 
         if (usesZeeLinkIpc(app.id)) {
+            logZeeLinkState();
+            const QByteArray envState =
+                (QString::fromLatin1("ZEELINK_STATE_DIR=") + zeeLinkStateDir()).toUtf8();
             setZeeLinkVideoPaint(true);
             envp[envCount++] = const_cast<char*>("HK_VIDEO_APERTURE=1");
             // Keep ZeeLink diagnostics in its own data directory; do not create
             // a growing zeelink-widget.log in the HaruKaze root.
             envp[envCount++] = const_cast<char*>("ZEELINK_LOG=debug");
+            envp[envCount++] = const_cast<char*>(envState.constData());
         }
 
         pid_t pid = ::fork();
@@ -2629,6 +2683,7 @@ private:
     QVector<QRect> fbDirtyRects_;
     bool fbDirtyValid_ = false;
     bool fbNeedFullPaint_ = true;
+    int startupPaintTimer_ = 0;
     qint64 lastFullRepaintMs_ = 0;
     QRegion fbPendingDirty_;
     QImage cardTheme_;
