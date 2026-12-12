@@ -1,4 +1,4 @@
-// HaruKaze v0.6.13 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.6.17 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -9,6 +9,7 @@
 //   harukaze_key_enter_long(page, ms)   -> RightLongOperator (+0xec, >=3000 ms native long SET -> App Management / 'L' to fg app)
 //   harukaze_key_back(page)             -> LeftOperator (+0xd0, short BACK -> step out or 'B' to fg app or return 0 to exit)
 //   harukaze_key_back_long(page, ms)    -> LeftLongOperator (+0xe8, >=600 ms native long BACK -> stop fg app, reset & exit)
+#include <QtCore/qbytearray.h>
 #include <QtCore/qstring.h>
 #include <QtCore/qvector.h>
 #include <QtCore/qstringlist.h>
@@ -54,8 +55,82 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.6.13";
+const char *kRuntimeVersion = "0.6.17";
 static quint32 hkFbPartialCopies = 0, hkFbFullCopies = 0;
+
+void logLine(const QString &s);
+
+// --- App-local game-event sound ------------------------------------------------
+// Dino publishes jump/collision events in /tmp/hk-<id>.sfx.  The host plays the
+// Chrome original MP3 shipped inside the Dino HKP via the factory user-space
+// player.  This verifies HaruKaze's local application audio path: no MCUCOM
+// fixed track, no system/userdata audio-library rewrite, no extra daemon.
+static const char *kAppAudioPlayer = "/usr/local/bin/audioplayer";
+static const char *kAppAudioTrack = "FILE_AUDIO_Track";
+static quint32 hkSfxLastSeq = 0;
+static char hkSfxLastId[64] = "";
+
+struct HkSfxShm {
+    quint32 magic, seq, event, reserved;
+};
+static const quint32 kHkSfxMagic = 0x46534b48u;  /* 'HKSF' */
+
+static int readSfxEvent(const char *path, quint32 *seq)
+{
+    const int fd = ::open(path, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    HkSfxShm s;
+    const ssize_t got = ::read(fd, &s, sizeof s);
+    ::close(fd);
+    if (got != (ssize_t)sizeof s || s.magic != kHkSfxMagic || s.seq == 0) return 0;
+    *seq = s.seq;
+    return (int)s.event;
+}
+
+static void playAppSfx(const QString &appDir, int event)
+{
+    const char *rel = 0;
+    if (event == 1) rel = "/res/sounds/button-press.mp3";   // Chrome BUTTON_PRESS
+    else if (event == 2) rel = "/res/sounds/hit.mp3";       // Chrome HIT
+    if (!rel || appDir.isEmpty()) {
+        logLine(QString::fromLatin1("[HK] sfx event=%1 no appDir").arg(event));
+        return;
+    }
+    const QString filePath = appDir + QString::fromLatin1(rel);
+    const QByteArray path = filePath.toLocal8Bit();
+    struct stat st;
+    if (::stat(path.constData(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 64) {
+        logLine(QString::fromLatin1("[HK] sfx event=%1 missing file=%2")
+                .arg(event).arg(filePath));
+        return;
+    }
+
+    // audioplayer blocks until playback finishes.  Double-fork so the timer is
+    // never stalled and the grandchild is reparented instead of becoming our
+    // zombie (waitpid in timerEvent only reaps app pids).
+    const pid_t first = ::fork();
+    if (first < 0) {
+        logLine(QString::fromLatin1("[HK] sfx event=%1 fork errno=%2")
+                .arg(event).arg(errno));
+        return;
+    }
+    if (first == 0) {
+        ::setsid();
+        const pid_t second = ::fork();
+        if (second == 0) {
+            ::setenv("LD_LIBRARY_PATH",
+                     "/usr/local/lib:/usr/local/qt/lib:/lib:/usr/lib:/application/lib", 1);
+            ::execl(kAppAudioPlayer, "audioplayer", kAppAudioTrack,
+                    path.constData(), (char *)0);
+            ::_exit(127);
+        }
+        ::_exit(0);
+    }
+    int childStatus = 0;
+    ::waitpid(first, &childStatus, 0);
+    logLine(QString::fromLatin1("[HK] sfx event=%1 file=%2 player=local")
+            .arg(event).arg(filePath));
+}
 constexpr int kZeeLinkLongPressMs = 2000;
 constexpr int kZeeLinkExitHoldMs = 5000;
 constexpr int kRawExitHoldMs = 5000;
@@ -505,7 +580,8 @@ public:
     {
         setGeometry(0, 0, kScreenW, kScreenH);
         setFocusPolicy(Qt::NoFocus);
-        setAutoFillBackground(true);
+        setAutoFillBackground(false);
+        setAttribute(Qt::WA_OpaquePaintEvent, true);
         brandImg_.loadFromData(kBrandIcon32Png, sizeof(kBrandIcon32Png), "PNG");
         sleddingImg_.loadFromData(kBrandIcon128Png, sizeof(kBrandIcon128Png), "PNG");
         pendingRebootVer_ = queryPendingRebootVersion();
@@ -631,7 +707,6 @@ public:
         }
         bool changed = false;       // non-FB UI/app-list changes -> full repaint
         bool fbChanged = false;
-        QRegion fbRegion;
         for (int i = 0; i < apps_.size(); ++i) {
             if (!apps_[i].running || apps_[i].pid <= 0) continue;
             int st = 0;
@@ -650,6 +725,25 @@ public:
         }
 
         syncTimerRate();
+
+        // Game-event sound: Dino writes jump/collision events to a tiny shared
+        // sidecar.  The host plays the MP3 bundled in the app's own HKP through
+        // the factory local-file player; a stale GUI/MCU sound track is not used.
+        const int sfxIdx = rawKeyForeground();
+        if (sfxIdx >= 0) {
+            const QByteArray sfxApp = apps_[sfxIdx].id.toLocal8Bit();
+            char sfxFile[160];
+            snprintf(sfxFile, sizeof sfxFile, "/tmp/hk-%s.sfx", sfxApp.constData());
+            quint32 sfxSeq = 0;
+            const int sfxEvent = readSfxEvent(sfxFile, &sfxSeq);
+            if (sfxEvent > 0 &&
+                (strncmp(hkSfxLastId, sfxApp.constData(), sizeof hkSfxLastId) != 0 ||
+                 sfxSeq != hkSfxLastSeq)) {
+                snprintf(hkSfxLastId, sizeof hkSfxLastId, "%s", sfxApp.constData());
+                hkSfxLastSeq = sfxSeq;
+                playAppSfx(apps_[sfxIdx].appDir, sfxEvent);
+            }
+        }
 
         bgAccumMs_ += timerIntervalMs_;
         if (isVisible() && bgAccumMs_ >= 1000) {
@@ -710,17 +804,43 @@ public:
         if (fbFrame != fbFrame_) {
             if (fbFrame_ == 0 && fbFrame)
                 logLine(QString::fromLatin1("[HK] hkfb first frame=%1").arg(fbFrame));
+            const bool firstOrJump = (fbFrame_ == 0) || (fbFrame > fbFrame_ + 6) ||
+                                     !fbDirtyValid_ || (rawKeyForeground() < 0);
             fbFrame_ = fbFrame;
             fbChanged = true;
-            if (fbDirtyValid_) {
+            if (firstOrJump) {
+                fbNeedFullPaint_ = true;
+            } else {
                 for (int i = 0; i < fbDirtyRects_.size(); ++i) {
-                    const QRect r = fbDirtyRects_.at(i);
-                    fbRegion += QRect(r.x(), kSafeTop + r.y(), r.width(), r.height());
+                    const QRect &r = fbDirtyRects_.at(i);
+                    fbPendingDirty_ += QRect(r.x(), kSafeTop + r.y(), r.width(), r.height());
                 }
             }
         }
-        if (changed || (fbChanged && fbRegion.isEmpty())) update();
-        else if (fbChanged) update(fbRegion);
+        // A full-viewport raw-key app can still leave a stale backing patch
+        // when the compositor drops or coalesces an early frame.  Repaint the
+        // whole safe viewport once per second so static regions self-heal
+        // without paying a 60 Hz full-blit cost.  Theme flips and the app's
+        // full-frame hold still force immediate full repaints above.
+        bool selfHealFull = false;
+        const qint64 repaintNowMs = QDateTime::currentMSecsSinceEpoch();
+        if (fbMap_ && rawKeyForeground() >= 0 &&
+            fbW_ == kScreenW && fbH_ == kSafeH &&
+            repaintNowMs - lastFullRepaintMs_ >= 1000) {
+            selfHealFull = true;
+            lastFullRepaintMs_ = repaintNowMs;
+        }
+        if (changed || selfHealFull) {
+            fbNeedFullPaint_ = true;
+            update();
+        } else if (fbChanged) {
+            ++profFbUpdates_;
+            if (fbNeedFullPaint_) {
+                update();
+            } else if (!fbPendingDirty_.isEmpty()) {
+                update(fbPendingDirty_);
+            }
+        }
     }
 
 protected:
@@ -757,16 +877,6 @@ protected:
                             rawExitTimer_ = startTimer(kRawExitHoldMs, Qt::PreciseTimer);
                         }
                         sendRawKey(apps_[rawIdx].id, rk->press);
-                        // Reuse the factory menu key tone.  In raw-key mode the
-                        // foreground app consumes the vehicle keys, so the stock
-                        // Qt menu never navigates and mcucommodule emits no
-                        // sendSoundBuf.  Emit the SAME validated 0018 MENU_KEY
-                        // frame the factory launcher logs on cursor moves, so the
-                        // frontend plays the normal key click for every press.
-                        // Press only (not release) -> one tone per input.
-                        logLine(QString::fromLatin1(
-                            "[Launcher]: [QT] [Error] [mcucommodule] line: 668 668 "
-                            "\"sendSoundBuf [ 7e|7|a1|30|30|31|38|71|ef| ]\""));
                     } else if (event->type() == QEvent::KeyRelease) {
                         if (rk->press == 'B') stopRawExitTimer();
                         if (rk->press == 'S') {
@@ -819,15 +929,20 @@ protected:
         refreshTelemetry();
         watchSig_ = computeWatchSignature();
         syncTimerRate();
+        fbNeedFullPaint_ = true;
         update();
     }
 
     void paintEvent(QPaintEvent *event)
     {
+        QElapsedTimer pt;
+        pt.start();
         QPainter p(this);
+        const qint64 tBegin = pt.nsecsElapsed();
 
         bool videoAperture = false;
         if (readForegroundFb(true, &videoAperture)) {
+            const qint64 tRead = pt.nsecsElapsed();
             if (videoAperture) {
                 p.fillRect(0, 0, kScreenW, kSafeTop, Qt::black);
                 p.fillRect(0, kSafeBot, kScreenW, kScreenH - kSafeBot, Qt::black);
@@ -836,10 +951,13 @@ protected:
                 p.fillRect(0, kSafeTop, kScreenW, kSafeH, Qt::transparent);
                 return;
             }
-            if (!fbCache_.isNull()) {
-                const bool opaqueFastBlit = (rawKeyForeground() >= 0) &&
-                    fbCache_.width() == kScreenW && fbCache_.height() == kSafeH;
-                bool fullBlit = !fbDirtyValid_ || !opaqueFastBlit;
+            const bool opaqueFastBlit = fbMap_ && (rawKeyForeground() >= 0) &&
+                fbW_ == kScreenW && fbH_ == kSafeH;
+            const QImage srcImg = opaqueFastBlit
+                ? QImage(fbMap_ + 16, fbW_, fbH_, fbW_ * 4, QImage::Format_RGB32)
+                : fbCache_;
+            if (!srcImg.isNull()) {
+                bool fullBlit = fbNeedFullPaint_ || !fbDirtyValid_ || !opaqueFastBlit;
                 if (!fullBlit && event && !event->region().isEmpty() &&
                     event->region().boundingRect().contains(rect())) fullBlit = true;
                 if (fullBlit) {
@@ -850,14 +968,13 @@ protected:
                     } else {
                         p.fillRect(0, kSafeTop, kScreenW, kSafeH, Qt::black);
                     }
-                    p.drawImage(0, kSafeTop, fbCache_);
+                    p.drawImage(0, kSafeTop, srcImg);
+                    fbNeedFullPaint_ = false;
+                    fbPendingDirty_ = QRegion();
                 } else {
-                    // Paint EXACTLY the region the compositor scheduled.  readForegroundFb()
-                    // above may have advanced the sidecar to a NEWER frame than the one whose
-                    // rects produced event->region(); drawing fbDirtyRects_ (the newer rects)
-                    // while Qt clips to the older scheduled region leaves stale pixels behind
-                    // as black blocks.  fbCache_ already holds all pixels inside the scheduled
-                    // region, so blitting that region is both correct and still incremental.
+                    // Paint the exact region Qt scheduled (union of all coalesced
+                    // dirty rects since the last paint) directly from zero-copy
+                    // RGB32 mmap, then subtract it from fbPendingDirty_.
                     const QRegion scheduled = event ? event->region() : QRegion();
                     if (!scheduled.isEmpty()) {
                         const QRect br = scheduled.boundingRect();
@@ -871,8 +988,9 @@ protected:
                         for (int i = 0; i < fbDirtyRects_.size(); ++i) {
                             const QRect r = fbDirtyRects_.at(i);
                             p.drawImage(QRect(r.x(), kSafeTop + r.y(), r.width(), r.height()),
-                                        fbCache_, r);
+                                        srcImg, r);
                         }
+                        fbPendingDirty_ = QRegion();
                     } else {
                         const QRegion safe(0, kSafeTop, kScreenW, kSafeH);
                         const QVector<QRect> sq = scheduled.intersected(safe).rects();
@@ -880,9 +998,30 @@ protected:
                             const QRect &wr = sq.at(i);
                             const QRect src(wr.x(), wr.y() - kSafeTop,
                                             wr.width(), wr.height());
-                            p.drawImage(wr, fbCache_, src);
+                            p.drawImage(wr, srcImg, src);
                         }
+                        fbPendingDirty_ -= scheduled;
                     }
+                }
+                const qint64 tDraw = pt.nsecsElapsed();
+                if (!profWindow_.isValid()) profWindow_.start();
+                ++profPaints_;
+                profBeginNs_ += tBegin;
+                profReadNs_ += (tRead - tBegin);
+                profDrawNs_ += (tDraw - tRead);
+                if (profPaints_ >= 60) {
+                    const qint64 winMs = profWindow_.restart();
+                    logLine(QString::fromLatin1("[HK] prof paints=%1 upd=%2 ms=%3 begin_us=%4 read_us=%5 draw_us=%6 full=%7")
+                            .arg(profPaints_).arg(profFbUpdates_).arg(winMs)
+                            .arg(profBeginNs_ / (profPaints_ * 1000))
+                            .arg(profReadNs_ / (profPaints_ * 1000))
+                            .arg(profDrawNs_ / (profPaints_ * 1000))
+                            .arg(int(fullBlit)));
+                    profPaints_ = 0;
+                    profFbUpdates_ = 0;
+                    profBeginNs_ = 0;
+                    profReadNs_ = 0;
+                    profDrawNs_ = 0;
                 }
                 return;
             }
@@ -1109,8 +1248,12 @@ private:
         unmapDirty();
         fbFrame_ = 0;
         fbCacheFrame_ = 0;
+        fbW_ = 0;
+        fbH_ = 0;
         fbDirtyValid_ = false;
         fbDirtyRects_.clear();
+        fbNeedFullPaint_ = true;
+        fbPendingDirty_ = QRegion();
         fbCache_ = QImage();
     }
 
@@ -2115,6 +2258,8 @@ private:
             unmapFb();
             return 0;
         }
+        fbW_ = int(w);
+        fbH_ = int(h);
         const quint32 frame = rawFrame ? rawFrame : 1;
         if (!videoAperture || !(frame & kFbVideoFlag))
             loadDirtySidecar(fbId_, pid, frame);
@@ -2123,6 +2268,11 @@ private:
             if (fbMapSize_ != 16 + want) return 0;
             *videoAperture = true;
             fbCacheFrame_ = 0;
+            return frame;
+        }
+        if (loadPixels && (rawKeyForeground() >= 0) && w == kScreenW && h == kSafeH) {
+            // Zero-copy RGB32 blit directly from fbMap_ + 16 in paintEvent.
+            fbCacheFrame_ = frame;
             return frame;
         }
         if (loadPixels && (fbCacheFrame_ != frame || fbCache_.width() != int(w) || fbCache_.height() != int(h))) {
@@ -2232,7 +2382,11 @@ private:
     bool forwardToForegroundApp(KeyOp op)
     {
         const int rawIdx = rawKeyForeground();
-        if (rawIdx >= 0) return true;
+        if (rawIdx >= 0) {
+            // Real-vehicle thunk path: raw-key app consumes the vehicle key.
+            // Sound is triggered by the app's game-event sidecar, not by keys.
+            return true;
+        }
         if (op == OpSet && rawSetReleasePending_) {
             const qint64 age = QDateTime::currentMSecsSinceEpoch() - rawSetReleaseAtMs_;
             rawSetReleasePending_ = false;
@@ -2367,8 +2521,13 @@ private:
     size_t dirtyMapSize_ = 0;
     QString dirtyMapId_;
     pid_t dirtyMapPid_ = -1;
+    int fbW_ = 0;
+    int fbH_ = 0;
     QVector<QRect> fbDirtyRects_;
     bool fbDirtyValid_ = false;
+    bool fbNeedFullPaint_ = true;
+    qint64 lastFullRepaintMs_ = 0;
+    QRegion fbPendingDirty_;
     FocusZone zone_;
     QStringList catIds_, catNames_;
     QList<AppItem> apps_;
@@ -2388,6 +2547,12 @@ private:
     const ZeeLinkKey *heldKey_ = nullptr;
     int rawExitTimer_ = 0;
     pid_t rawExitPid_ = -1;
+    QElapsedTimer profWindow_;
+    int profPaints_ = 0;
+    int profFbUpdates_ = 0;
+    qint64 profBeginNs_ = 0;
+    qint64 profReadNs_ = 0;
+    qint64 profDrawNs_ = 0;
 };
 
 QPointer<HaruKazeView> g_view;
