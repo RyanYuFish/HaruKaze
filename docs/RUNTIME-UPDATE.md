@@ -1,4 +1,4 @@
-# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.0）
+# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.1）
 
 > 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
 > 不是 OTA，不写系统分区、MCU、CAN/485 或车控接口。
@@ -27,6 +27,8 @@ lib/libharukaze.so
 ```
 
 `manifest.json` 使用 `schema=1`、`id="harukaze-runtime"`、`kind="runtime"`、`category="system"`，不含 `exec`；`files[]` 的 size/SHA-256 由构建脚本自动计算。`hkd` 与本包无关，保持原版本。
+
+0.7.1 变化：修复社区 `ZeeLink` 0.6.26+ 启动即退出。该包使用大写 `id=ZeeLink`、`exec=bin/ZeeLink`，但内部 receiver 仍按 `$HK_APP_DIR/bin/zeelink-widget` 解析；运行时启动前在该目录补小写 `zeelink-widget` 符号链接（失败时尝试硬链接），并以别名作为 `argv[0]` 与工作路径。日志出现 `[HK] ZeeLink receiver alias=...` 即生效。包：`dist/runtime-update/harukaze-runtime-0.7.1.hkp`，安装后重启仪表。
 
 0.7.0 变化：普通应用支持 `manifest.json` 的 `User-defined Theme=1` 与包内 `res/card.png` 详情卡（388×456、≤2 MiB、SHA-256 校验）；应用 ID 允许 ASCII 大写字母并区分大小写。`hk-install` 在 `apps.json` 原子提交成功后，只保留本次安装的 `apps/<id>/<version>/`，删除同一应用下其他旧版本目录、残留/隐藏文件及符号链接；清理失败仅记录警告，不回滚已经提交的新版本。包：`dist/runtime-update/harukaze-runtime-0.7.0.hkp`，安装后重启仪表。
 

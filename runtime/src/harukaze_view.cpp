@@ -1,4 +1,4 @@
-// HaruKaze v0.7.0 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.7.1 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -57,7 +57,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.7.0";
+const char *kRuntimeVersion = "0.7.1";
 static quint32 hkFbPartialCopies = 0, hkFbFullCopies = 0;
 
 void logLine(const QString &s);
@@ -263,6 +263,41 @@ bool usesZeeLinkIpc(const QString &appId)
 QString appIpcId(const QString &appId)
 {
     return usesZeeLinkIpc(appId) ? QString::fromLatin1("zeelink-widget") : appId;
+}
+
+// Community ZeeLink 0.6.26+ uses an uppercase app id and executable name, but
+// its bundled receiver still resolves "$HK_APP_DIR/bin/zeelink-widget".  Keep
+// a lowercase sibling alias so both the old and new package layouts launch.
+bool ensureZeeLinkReceiverAlias(const QString &execPath, QString &launchPath, QString &launchArg0)
+{
+    const QFileInfo exe(execPath);
+    if (exe.fileName() == QLatin1String("zeelink-widget")) return false;
+
+    const QString binDir = exe.absolutePath();
+    const QString alias = binDir + QLatin1String("/zeelink-widget");
+    const QByteArray aliasUtf8 = alias.toUtf8();
+    bool ready = (::access(aliasUtf8.constData(), X_OK) == 0);
+    if (!ready) {
+        struct stat st;
+        if (::lstat(aliasUtf8.constData(), &st) == 0 && S_ISLNK(st.st_mode))
+            ::unlink(aliasUtf8.constData());
+        const QByteArray target = exe.fileName().toUtf8();
+        if (::symlink(target.constData(), aliasUtf8.constData()) != 0) {
+            const int symErrno = errno;
+            if (::link(exe.absoluteFilePath().toUtf8().constData(), aliasUtf8.constData()) != 0) {
+                logLine(QString::fromLatin1("[HK] ZeeLink receiver alias failed sym=%1 link=%2")
+                        .arg(symErrno).arg(errno));
+                return false;
+            }
+        }
+        ready = (::access(aliasUtf8.constData(), X_OK) == 0);
+    }
+    if (!ready) return false;
+
+    launchPath = alias;
+    launchArg0 = alias;
+    logLine(QString::fromLatin1("[HK] ZeeLink receiver alias=%1").arg(alias));
+    return true;
 }
 
 void cleanupAppIpc(const QString &appId)
@@ -2499,8 +2534,13 @@ private:
         cleanupAppIpc(app.id);
         resetFbCache();
 
-        const QByteArray path = app.execPath.toUtf8();
-        const QByteArray workDir = QFileInfo(app.execPath).absolutePath().toUtf8();
+        QString launchPath = app.execPath;
+        QString launchArg0 = app.execPath;
+        if (usesZeeLinkIpc(app.id))
+            ensureZeeLinkReceiverAlias(app.execPath, launchPath, launchArg0);
+
+        const QByteArray path = launchPath.toUtf8();
+        const QByteArray workDir = QFileInfo(launchPath).absolutePath().toUtf8();
         const QString ipcId = appIpcId(app.id);
         const QByteArray envAppId = (QString::fromLatin1("HK_APP_ID=") + ipcId).toUtf8();
         const QByteArray envAppDir = (QString::fromLatin1("HK_APP_DIR=") + app.appDir).toUtf8();
@@ -2508,7 +2548,7 @@ private:
         const QByteArray envKeyFifo = QString::fromLatin1("HK_KEY_FIFO=/tmp/hk-%1.key").arg(ipcId).toLatin1();
 
         char arg0[512];
-        ::snprintf(arg0, sizeof(arg0), "%s", path.constData());
+        ::snprintf(arg0, sizeof(arg0), "%s", launchArg0.toUtf8().constData());
         char *argv[2] = { arg0, 0 };
 
         // Firmware GUI environment (init.gui.rc / init.environ.rc) + HaruKaze HKFB context.
