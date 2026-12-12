@@ -78,7 +78,8 @@ bool isValidAppId(const QString &id)
     if (b.size() != id.size()) return false;
     for (int i = 0; i < b.size(); ++i) {
         const char c = b[i];
-        const bool alnum = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+        const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                           (c >= '0' && c <= '9');
         if (i == 0 && !alnum) return false;
         if (!alnum && c != '-') return false;
     }
