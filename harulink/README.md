@@ -5,7 +5,7 @@ HaruLink 是 HaruKaze 公开发布用的 Android 调试客户端。只保留车�
 | 项 | 值 |
 |---|---|
 | 包名 | `io.harukaze.link` |
-| 版本 | `1.2.0` / versionCode `3` |
+| 版本 | `1.2.1` / versionCode `4` |
 | 通道 | Wi‑Fi Direct + TCP `10088` / HKTP/1 |
 | 构建产物 | `app/build/outputs/apk/release/app-release.apk`（已签名） |
 | 依赖 | Android framework + `java.*`；无第三方库 |
@@ -17,6 +17,7 @@ HaruLink 是 HaruKaze 公开发布用的 Android 调试客户端。只保留车�
 - 未导入公钥时，使用旧车机包内置的默认公钥；新整合应导出并使用自己的配对密钥。
 - 所有查询、HKP 安装/卸载、文件读写均只走 10088；没有 SSH/终端通道。
 - 查询 `hkd` 状态、userdata 空间、inbox 与已安装应用。
+- 支持 ASCII 大写应用 ID 与大写开头的 `.hkp` 文件名（例如 `ZeeLink`），与 0.7.0 安装器一致。
 - 图形化文件管理器：目录列表、进入/上级/刷新、绝对路径输入、下载选中文件、上传文件到当前目录。
 
 ## 密钥与认证（通俗说明）

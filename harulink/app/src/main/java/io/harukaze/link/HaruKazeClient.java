@@ -387,7 +387,7 @@ public final class HaruKazeClient {
         String exec = jsonString(mjson, "exec");
         String description = jsonString(mjson, "description");
 
-        if (!id.matches("^[a-z0-9][a-z0-9-]{1,31}$")) {
+        if (!id.matches("^[A-Za-z0-9][A-Za-z0-9-]{1,31}$")) {
             throw new IOException("manifest.json id 不合法：" + id);
         }
         if (!version.matches("^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$")) {
@@ -600,7 +600,7 @@ public final class HaruKazeClient {
 
     /** 通过专有端口 10088 远程卸载已安装的 HaruKaze 应用。 */
     public static String uninstallApp(String host, int port, String appId, Signer signer, Log log) throws IOException {
-        if (appId == null || !appId.matches("^[a-z0-9][a-z0-9-]{1,31}$")) {
+        if (appId == null || !appId.matches("^[A-Za-z0-9][A-Za-z0-9-]{1,31}$")) {
             throw new IOException("无效的应用 ID：" + appId);
         }
         try (Socket s = openAuthenticatedSocket(host, port, signer)) {
@@ -902,7 +902,7 @@ public final class HaruKazeClient {
             String base = displayName.trim();
             int slash = Math.max(base.lastIndexOf('/'), base.lastIndexOf(':'));
             if (slash >= 0) base = base.substring(slash + 1);
-            if (base.matches("^[a-z0-9][a-zA-Z0-9._-]{0,59}\\.hkp$") && !base.contains("..")) {
+            if (base.matches("^[A-Za-z0-9][a-zA-Z0-9._-]{0,59}\\.hkp$") && !base.contains("..")) {
                 return base;
             }
         }

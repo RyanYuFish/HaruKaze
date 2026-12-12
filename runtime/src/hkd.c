@@ -329,7 +329,8 @@ static int valid_hkp_filename(const char *s) {
     size_t len = strlen(s);
     if (len < 5 || len > 64) return 0;
     if (strcmp(s + len - 4, ".hkp") != 0) return 0;
-    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= '0' && s[0] <= '9'))) return 0;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z') ||
+          (s[0] >= '0' && s[0] <= '9'))) return 0;
     if (strstr(s, "..") != NULL) return 0;
     for (size_t i = 0; i < len; ++i) {
         char c = s[i];
@@ -343,10 +344,12 @@ static int valid_hkp_filename(const char *s) {
 static int valid_app_id(const char *s) {
     size_t len = strlen(s);
     if (len < 2 || len > 32) return 0;
-    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= '0' && s[0] <= '9'))) return 0;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z') ||
+          (s[0] >= '0' && s[0] <= '9'))) return 0;
     for (size_t i = 0; i < len; ++i) {
         char c = s[i];
-        int ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '-';
         if (!ok) return 0;
     }
     return 1;
