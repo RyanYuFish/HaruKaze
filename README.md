@@ -9,7 +9,7 @@ HaruKaze 是面向嵌入式仪表环境的**用户态应用运行时与 `.hkp` �
 > - 静态检查与仿真通过不等于实车验证。实车风险由使用者自行承担。
 > - 公开仓库不含私钥、个人设备信息、固件镜像、开发中的 HKP 或二进制产物。
 
-当前源码运行时版本：`v0.7.7`（AE7 摇杆左右原始按键、全视口快速 blit、按应用 opt-in 的 60 Hz HKFB 轮询、HKFB 脏矩形增量合成与只读映射/及时释放；普通应用详情卡、ASCII 大写 ID；应用更新后清理旧版本目录及残留文件，停止在 HaruKaze 根目录写 `zeelink-widget.log`；ZeeLink 大写包名兼容小写 receiver 别名；AE5i ZeeLink 视频孔径恢复旧背景设置；ZeeLink 启动前按 realpath+stat+X_OK 校验并自修复小写 receiver 别名，不再覆盖 ZEELINK_STATE_DIR 并记录 MFi 身份/配置/蓝牙前置条件缺失、把 ZeeLink 标准输出写入有界 zeelink-run.log；进入页首帧同步+分阶段重绘，消除不透明视图安全区黑屏）。
+当前源码运行时版本：`v0.7.10`。除既有 HKFB、按键路由和 ZeeLink 生命周期支持外，ZeeLink 在没有发布有效首帧时以“未进入画面”显示，避免把退出码 0 误报为“已完成”。启动前收紧 ZeeLink 的 receiver.conf 权限。诊断输出仍写入应用专有目录下的有界 `zeelink-run.log`。
 
 ## 能力
 
