@@ -1,4 +1,4 @@
-# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.3）
+# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.4）
 
 > 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
 > 不是 OTA，不写系统分区、MCU、CAN/485 或车控接口。
@@ -27,6 +27,8 @@ lib/libharukaze.so
 ```
 
 `manifest.json` 使用 `schema=1`、`id="harukaze-runtime"`、`kind="runtime"`、`category="system"`，不含 `exec`；`files[]` 的 size/SHA-256 由构建脚本自动计算。`hkd` 与本包无关，保持原版本。
+
+0.7.4 变化：修复 0.7.3 引入的 `ZEELINK_STATE_DIR` 生命周期缺陷。该变量原为 ZeeLink 启动块内的局部 `QByteArray`，块结束时即释放，而 `envp` 仍持有其指针，`fork/execve` 在块之后执行，子进程环境可能读到已释放内存。现改为在函数作用域声明，存活至 `execve` 之后。除该修复外与 0.7.3 行为一致。包：`dist/runtime-update/harukaze-runtime-0.7.4.hkp`，安装后重启仪表。
 
 0.7.3 变化：社区 `ZeeLink` 0.6.26 包只带 `bin/ZeeLink`，其启动器按 `$HK_APP_DIR/bin/zeelink-widget` 解析 receiver，并强制 `realpath()`、普通文件与 `access(X_OK)` 三项检查。运行时启动前按同一判据校验该别名，缺失时依次尝试 symlink、hardlink、复制可执行文件；同时显式传入 `ZEELINK_STATE_DIR=/media/flash/userdata/harukaze/zeelink-widget`，并在日志输出 `[HK] ZeeLink state=... identity=ok|missing`，便于区分「未带 MFi 身份」和「蓝牙未配对」。另修正首次显示时的整屏补绘。包：`dist/runtime-update/harukaze-runtime-0.7.3.hkp`，安装后重启仪表。
 
