@@ -2629,9 +2629,12 @@ private:
             0, 0, 0, 0, 0 };
         size_t envCount = sizeof(envp) / sizeof(envp[0]) - 5;
 
+        // Declared outside the ZeeLink block: envp keeps a pointer into this
+        // buffer, and fork/execve below run after that block has closed.
+        QByteArray envState;
         if (usesZeeLinkIpc(app.id)) {
             logZeeLinkState();
-            const QByteArray envState =
+            envState =
                 (QString::fromLatin1("ZEELINK_STATE_DIR=") + zeeLinkStateDir()).toUtf8();
             setZeeLinkVideoPaint(true);
             envp[envCount++] = const_cast<char*>("HK_VIDEO_APERTURE=1");
