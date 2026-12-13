@@ -1,4 +1,4 @@
-# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.6）
+# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.7）
 
 > 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
 > 不是 OTA，不写系统分区、MCU、CAN/485 或车控接口。
@@ -27,6 +27,8 @@ lib/libharukaze.so
 ```
 
 `manifest.json` 使用 `schema=1`、`id="harukaze-runtime"`、`kind="runtime"`、`category="system"`，不含 `exec`；`files[]` 的 size/SHA-256 由构建脚本自动计算。`hkd` 与本包无关，保持原版本。
+
+0.7.7 变化：修复 SH 实车日志中「大写 `ZeeLink` 启动后立即 `status=0`、无 `hkfb first frame`」的问题。反编译确认：启动器只要 `argv[0]` 含 `/` 就把 `argv[0]` 当 receiver 可执行文件解析，`$HK_APP_DIR/bin/zeelink-widget` 仅是 argv[0] 无斜杠时的回退。0.7.1–0.7.6 把别名路径同时当作 exec 路径与 `argv[0]`，进程身份与参考运行时不同。现改为始终用真实 `bin/ZeeLink` 与其绝对路径作 `argv[0]` 启动，别名只作为回退文件保留。包：`dist/runtime-update/harukaze-runtime-0.7.7.hkp`，安装后重启仪表。
 
 0.7.6 变化：解决 AE5i 上 ZeeLink 停在 `BLUETOOTH_REQUIRED` 且无法定位原因的问题。① 不再注入 `ZEELINK_STATE_DIR`：该值本来就等于 `HK_ROOT/zeelink-widget`，去掉后启动环境与社区参考运行时一致，排除环境差异。② 把 ZeeLink 的 stdout/stderr 重新落到 `zeelink-widget/zeelink-run.log`（超过 256 KiB 轮转为 `.1`），应用自己的失败原因（`Failed: …`、SDP/RFCOMM 文本）由此可见；0.6.18 起该输出被丢弃，只剩 `diagnostic.log` 的事件码。③ 触发时记录 `[HK] ZeeLink state=… identity=… conf=… btlib=… binder=… nvmbt=…`，可一眼区分身份/配置/蓝牙库/`/dev/binder`/`btlib.ini` 哪一项缺失。包：`dist/runtime-update/harukaze-runtime-0.7.6.hkp`，安装后重启仪表。
 

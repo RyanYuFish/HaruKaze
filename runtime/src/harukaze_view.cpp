@@ -1,4 +1,4 @@
-// HaruKaze v0.7.6 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.7.7 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -58,7 +58,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.7.6";
+const char *kRuntimeVersion = "0.7.7";
 static quint32 hkFbPartialCopies = 0, hkFbFullCopies = 0;
 
 void logLine(const QString &s);
@@ -276,7 +276,7 @@ QString appIpcId(const QString &appId)
 // its launcher resolves the receiver as "$HK_APP_DIR/bin/zeelink-widget" and
 // then requires realpath() + S_ISREG + access(X_OK).  Keep a lowercase sibling
 // that resolves to the same binary so both package layouts launch.
-bool ensureZeeLinkReceiverAlias(const QString &execPath, QString &launchPath, QString &launchArg0)
+bool ensureZeeLinkReceiverAlias(const QString &execPath)
 {
     const QFileInfo exe(execPath);
     if (exe.fileName() == QLatin1String("zeelink-widget")) return false;
@@ -318,8 +318,9 @@ bool ensureZeeLinkReceiverAlias(const QString &execPath, QString &launchPath, QS
         }
     }
 
-    launchPath = alias;
-    launchArg0 = alias;
+    // Do not exec through the alias: the launcher treats a slash-bearing
+    // argv[0] as the receiver executable, so the real path keeps the process
+    // identity identical to the reference runtimes.
     logLine(QString::fromLatin1("[HK] ZeeLink receiver alias=%1").arg(alias));
     return true;
 }
@@ -2650,10 +2651,10 @@ private:
         cleanupAppIpc(app.id);
         resetFbCache();
 
-        QString launchPath = app.execPath;
-        QString launchArg0 = app.execPath;
+        const QString launchPath = app.execPath;
+        const QString launchArg0 = app.execPath;
         if (usesZeeLinkIpc(app.id))
-            ensureZeeLinkReceiverAlias(app.execPath, launchPath, launchArg0);
+            ensureZeeLinkReceiverAlias(app.execPath);
 
         const QByteArray path = launchPath.toUtf8();
         const QByteArray workDir = QFileInfo(launchPath).absolutePath().toUtf8();
