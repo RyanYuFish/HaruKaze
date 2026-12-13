@@ -1,4 +1,4 @@
-// HaruKaze v0.7.4 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.7.6 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -58,7 +58,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.7.4";
+const char *kRuntimeVersion = "0.7.6";
 static quint32 hkFbPartialCopies = 0, hkFbFullCopies = 0;
 
 void logLine(const QString &s);
@@ -138,6 +138,12 @@ constexpr int kZeeLinkLongPressMs = 2000;
 constexpr int kZeeLinkExitHoldMs = 5000;
 constexpr int kRawExitHoldMs = 5000;
 constexpr int kRawSetCallbackWindowMs = 250;
+// WA_OpaquePaintEvent widgets are never background-erased by Qt.  On the AE5i
+// firmware the compositor can grab the page before the first queued paint is
+// delivered, leaving the safe area black until a key triggers another paint.
+// Repaint synchronously on show and across the first-frame window.
+constexpr int kStartupRepaintMs = 40;
+constexpr int kStartupRepaintCount = 8;
 struct ZeeLinkKey { int qtKey; char tap; char hold; int holdMs; };
 constexpr ZeeLinkKey kZeeLinkKeys[] = {
     {0x1100227, 'u', 'U', kZeeLinkLongPressMs},
@@ -319,8 +325,9 @@ bool ensureZeeLinkReceiverAlias(const QString &execPath, QString &launchPath, QS
 }
 
 // ZeeLink keeps a fixed lowercase state namespace (receiver.conf, identity/,
-// diagnostic.log).  Pass it explicitly so an uppercase app id cannot move the
-// data directory in future launcher builds.
+// diagnostic.log).  HK_ROOT already makes the app resolve the same path; we do
+// not override ZEELINK_STATE_DIR so the launch environment stays identical to
+// the reference runtimes.
 QString zeeLinkStateDir()
 {
     return QString::fromLatin1("/media/flash/userdata/harukaze/zeelink-widget");
@@ -331,9 +338,45 @@ void logZeeLinkState()
     const QString state = zeeLinkStateDir();
     ::mkdir(state.toUtf8().constData(), 0700);
     const QString ident = state + QLatin1String("/identity/identity.pk8");
-    logLine(QString::fromLatin1("[HK] ZeeLink state=%1 identity=%2")
-            .arg(state, QFile::exists(ident) ? QString::fromLatin1("ok")
-                                             : QString::fromLatin1("missing")));
+    const QString conf = state + QLatin1String("/receiver.conf");
+    logLine(QString::fromLatin1("[HK] ZeeLink state=%1 identity=%2 conf=%3 btlib=%4 binder=%5 nvmbt=%6")
+            .arg(state,
+                 QFile::exists(ident) ? QString::fromLatin1("ok") : QString::fromLatin1("missing"),
+                 QFile::exists(conf) ? QString::fromLatin1("ok") : QString::fromLatin1("default"),
+                 QFile::exists(QString::fromLatin1("/usr/local/lib/libspbluetooth.so"))
+                     ? QString::fromLatin1("ok") : QString::fromLatin1("missing"),
+                 QFile::exists(QString::fromLatin1("/dev/binder"))
+                     ? QString::fromLatin1("ok") : QString::fromLatin1("missing"),
+                 QFile::exists(QString::fromLatin1("/media/flash/nvm/btlib.ini"))
+                     ? QString::fromLatin1("ok") : QString::fromLatin1("missing")));
+}
+
+// ZeeLink prints the reason for a preflight stop (BLUETOOTH_REQUIRED and
+// friends) to stdout, not to diagnostic.log.  Keep that text in a bounded
+// sidecar: one 256 KiB backup, then truncate.
+int openZeeLinkRunLog()
+{
+    const QString state = zeeLinkStateDir();
+    ::mkdir(state.toUtf8().constData(), 0700);
+    const QString path = state + QLatin1String("/zeelink-run.log");
+    const QByteArray p = path.toUtf8();
+    struct stat st;
+    if (::stat(p.constData(), &st) == 0 && st.st_size > 256 * 1024) {
+        const QByteArray prev = (path + QLatin1String(".1")).toUtf8();
+        ::unlink(prev.constData());
+        ::rename(p.constData(), prev.constData());
+    }
+    const int fd = ::open(p.constData(),
+                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    if (fd <= STDERR_FILENO) {
+        const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        const int saved = errno;
+        ::close(fd);
+        errno = saved;
+        return moved;
+    }
+    return fd;
 }
 
 void cleanupAppIpc(const QString &appId)
@@ -736,12 +779,18 @@ public:
     void timerEvent(QTimerEvent *event)
     {
         if (event->timerId() == startupPaintTimer_) {
-            killTimer(startupPaintTimer_);
-            startupPaintTimer_ = 0;
             if (isVisible()) {
                 fbNeedFullPaint_ = true;
-                update(rect());
+                // Synchronous repaint: an async update() can be coalesced or
+                // delivered after the compositor's first frame grab.  Paint
+                // straight through so the opaque safe area is never shown black.
+                repaint(rect());
+                if (++startupPaintStage_ < kStartupRepaintCount) {
+                    return;  // keep the staged timer running
+                }
             }
+            killTimer(startupPaintTimer_);
+            startupPaintTimer_ = 0;
             return;
         }
         if (event->timerId() == keyHoldTimer_) {
@@ -990,12 +1039,17 @@ protected:
         watchSig_ = computeWatchSignature();
         syncTimerRate();
         fbNeedFullPaint_ = true;
-        update();
-        // The firmware can show this widget before its first compositor paint.
-        // Requeue a full paint on the next event-loop turn so the opaque widget
-        // cannot leave the safe area black until a key happens to trigger paint.
+        // Paint synchronously before returning from show(): the AE5i compositor
+        // may grab this page's frame immediately after show(), and an opaque
+        // widget (WA_OpaquePaintEvent, no auto-fill) has nothing to show until
+        // paintEvent actually runs.  update() only queues, which lost the race.
+        repaint(rect());
+        // A few more staged synchronous paints cover the compositor's subsequent
+        // grabs/first anim frame (where the early paint can be discarded/reset).
+        // Stops on its own; no key press required.
+        startupPaintStage_ = 0;
         if (startupPaintTimer_) killTimer(startupPaintTimer_);
-        startupPaintTimer_ = startTimer(1, Qt::PreciseTimer);
+        startupPaintTimer_ = startTimer(kStartupRepaintMs, Qt::PreciseTimer);
     }
 
     void paintEvent(QPaintEvent *event)
@@ -2629,30 +2683,31 @@ private:
             0, 0, 0, 0, 0 };
         size_t envCount = sizeof(envp) / sizeof(envp[0]) - 5;
 
-        // Declared outside the ZeeLink block: envp keeps a pointer into this
-        // buffer, and fork/execve below run after that block has closed.
-        QByteArray envState;
+        int runLog = -1;
         if (usesZeeLinkIpc(app.id)) {
             logZeeLinkState();
-            envState =
-                (QString::fromLatin1("ZEELINK_STATE_DIR=") + zeeLinkStateDir()).toUtf8();
             setZeeLinkVideoPaint(true);
             envp[envCount++] = const_cast<char*>("HK_VIDEO_APERTURE=1");
             // Keep ZeeLink diagnostics in its own data directory; do not create
             // a growing zeelink-widget.log in the HaruKaze root.
             envp[envCount++] = const_cast<char*>("ZEELINK_LOG=debug");
-            envp[envCount++] = const_cast<char*>(envState.constData());
+            runLog = openZeeLinkRunLog();
         }
 
         pid_t pid = ::fork();
         if (pid == 0) {
             ::setsid();
+            if (runLog >= 0) {
+                if (::dup2(runLog, STDOUT_FILENO) < 0 || ::dup2(runLog, STDERR_FILENO) < 0)
+                    _exit(126);
+            }
             for (int fd = 3; fd < 256; ++fd) ::close(fd);
             if (::chdir(workDir.constData()) != 0) {}
             ::execve(path.constData(), argv, envp);
             _exit(127);
         }
         const int forkError = errno;
+        if (runLog >= 0) ::close(runLog);
         if (pid > 0) {
             app.running = true;
             app.launched = true;
@@ -2687,6 +2742,7 @@ private:
     bool fbDirtyValid_ = false;
     bool fbNeedFullPaint_ = true;
     int startupPaintTimer_ = 0;
+    int startupPaintStage_ = 0;
     qint64 lastFullRepaintMs_ = 0;
     QRegion fbPendingDirty_;
     QImage cardTheme_;

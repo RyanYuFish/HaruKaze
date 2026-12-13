@@ -1,4 +1,4 @@
-# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.4）
+# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.6）
 
 > 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
 > 不是 OTA，不写系统分区、MCU、CAN/485 或车控接口。
@@ -27,6 +27,10 @@ lib/libharukaze.so
 ```
 
 `manifest.json` 使用 `schema=1`、`id="harukaze-runtime"`、`kind="runtime"`、`category="system"`，不含 `exec`；`files[]` 的 size/SHA-256 由构建脚本自动计算。`hkd` 与本包无关，保持原版本。
+
+0.7.6 变化：解决 AE5i 上 ZeeLink 停在 `BLUETOOTH_REQUIRED` 且无法定位原因的问题。① 不再注入 `ZEELINK_STATE_DIR`：该值本来就等于 `HK_ROOT/zeelink-widget`，去掉后启动环境与社区参考运行时一致，排除环境差异。② 把 ZeeLink 的 stdout/stderr 重新落到 `zeelink-widget/zeelink-run.log`（超过 256 KiB 轮转为 `.1`），应用自己的失败原因（`Failed: …`、SDP/RFCOMM 文本）由此可见；0.6.18 起该输出被丢弃，只剩 `diagnostic.log` 的事件码。③ 触发时记录 `[HK] ZeeLink state=… identity=… conf=… btlib=… binder=… nvmbt=…`，可一眼区分身份/配置/蓝牙库/`/dev/binder`/`btlib.ini` 哪一项缺失。包：`dist/runtime-update/harukaze-runtime-0.7.6.hkp`，安装后重启仪表。
+
+0.7.5 变化：修复进入 HaruKaze 页首帧安全区黑屏。0.7.3 在 `showEvent` 中只用单次异步 `update()` 补绘，AE5i 固件合成器仍可能在首个 paint 事件投递前抓取该页帧；主视图自 0.6.17 起为 `WA_OpaquePaintEvent` + 关闭 auto-fill，Qt 不擦背景，首帧即呈黑色，要按一次键触发重绘才恢复。现改为：`showEvent` 内同步 `repaint(rect())` 立即画满，再用 40 ms × 8 的分阶段同步重绘覆盖合成器后续抓取窗口，自动停止、无需按键；绘制仍走原有零拷贝/整块安全区路径，不改变稳态性能。包：`dist/runtime-update/harukaze-runtime-0.7.5.hkp`，安装后重启仪表。
 
 0.7.4 变化：修复 0.7.3 引入的 `ZEELINK_STATE_DIR` 生命周期缺陷。该变量原为 ZeeLink 启动块内的局部 `QByteArray`，块结束时即释放，而 `envp` 仍持有其指针，`fork/execve` 在块之后执行，子进程环境可能读到已释放内存。现改为在函数作用域声明，存活至 `execve` 之后。除该修复外与 0.7.3 行为一致。包：`dist/runtime-update/harukaze-runtime-0.7.4.hkp`，安装后重启仪表。
 
