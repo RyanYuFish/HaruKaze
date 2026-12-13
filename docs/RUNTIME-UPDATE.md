@@ -1,4 +1,4 @@
-# HaruKaze 框架运行时热更新（0.6.2+，当前 0.6.18）
+# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.3）
 
 > 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
 > 不是 OTA，不写系统分区、MCU、CAN/485 或车控接口。
@@ -27,6 +27,14 @@ lib/libharukaze.so
 ```
 
 `manifest.json` 使用 `schema=1`、`id="harukaze-runtime"`、`kind="runtime"`、`category="system"`，不含 `exec`；`files[]` 的 size/SHA-256 由构建脚本自动计算。`hkd` 与本包无关，保持原版本。
+
+0.7.3 变化：社区 `ZeeLink` 0.6.26 包只带 `bin/ZeeLink`，其启动器按 `$HK_APP_DIR/bin/zeelink-widget` 解析 receiver，并强制 `realpath()`、普通文件与 `access(X_OK)` 三项检查。运行时启动前按同一判据校验该别名，缺失时依次尝试 symlink、hardlink、复制可执行文件；同时显式传入 `ZEELINK_STATE_DIR=/media/flash/userdata/harukaze/zeelink-widget`，并在日志输出 `[HK] ZeeLink state=... identity=ok|missing`，便于区分「未带 MFi 身份」和「蓝牙未配对」。另修正首次显示时的整屏补绘。包：`dist/runtime-update/harukaze-runtime-0.7.3.hkp`，安装后重启仪表。
+
+0.7.2 变化：修复 AE5i 上旧 `zeelink-widget` 的 CarPlay 视频孔径不显示。0.6.17 起主视图使用不透明零拷贝绘制；运行时只在 ZeeLink 前台期间恢复 `setAutoFillBackground(true)` 并关闭 `WA_OpaquePaintEvent`，退出或启动失败后恢复原设置，避免影响 Dino/Doom 等应用。包：`dist/runtime-update/harukaze-runtime-0.7.2.hkp`，安装后重启仪表。
+
+0.7.1 变化：修复社区 `ZeeLink` 0.6.26+ 启动即退出。该包使用大写 `id=ZeeLink`、`exec=bin/ZeeLink`，但内部 receiver 仍按 `$HK_APP_DIR/bin/zeelink-widget` 解析；运行时启动前在该目录补小写 `zeelink-widget` 符号链接（失败时尝试硬链接），并以别名作为 `argv[0]` 与工作路径。日志出现 `[HK] ZeeLink receiver alias=...` 即生效。包：`dist/runtime-update/harukaze-runtime-0.7.1.hkp`，安装后重启仪表。
+
+0.7.0 变化：普通应用支持 `manifest.json` 的 `User-defined Theme=1` 与包内 `res/card.png` 详情卡（388×456、≤2 MiB、SHA-256 校验）；应用 ID 允许 ASCII 大写字母并区分大小写。`hk-install` 在 `apps.json` 原子提交成功后，只保留本次安装的 `apps/<id>/<version>/`，删除同一应用下其他旧版本目录、残留/隐藏文件及符号链接；清理失败仅记录警告，不回滚已经提交的新版本。包：`dist/runtime-update/harukaze-runtime-0.7.0.hkp`，安装后重启仪表。
 
 0.6.18 变化：`hk-install` 在 `apps.json` 原子提交成功后，只保留本次安装的 `apps/<id>/<version>/`，删除同一应用的其他 SemVer 版本目录；清理失败仅记录警告，不回滚已经提交的新版本。Zeelink 启动不再在 HaruKaze 根目录创建 `zeelink-widget.log`，其自身数据目录下的 `diagnostic.log` 不受影响。包：`dist/runtime-update/harukaze-runtime-0.6.18.hkp`，安装后重启仪表。
 

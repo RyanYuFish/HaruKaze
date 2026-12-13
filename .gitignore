@@ -5,6 +5,9 @@ apps/*
 # 干净 v1.0 发布分支：排除早期开发 HKP/二进制归档
 archive/v0.x/harukaze-v1/
 
+# 研究记录与取证材料：仅本地保留，禁止提交
+docs/research/
+
 # 构建产物、镜像与安装包
 dist/
 build/

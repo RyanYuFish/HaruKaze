@@ -230,7 +230,7 @@ public final class MainActivity extends Activity {
         logText.setTextIsSelectable(true);
         logText.setBackgroundColor(Color.rgb(245, 245, 245));
         logText.setPadding(dp(8), dp(8), dp(8), dp(8));
-        log("HaruLink 1.2.0 · 仅 10088；支持导入公钥/私钥。");
+        log("HaruLink 1.2.1 · 仅 10088；支持导入公钥/私钥。");
         log("步骤：扫描车辆 → 连接车机 → 按固件导出的密钥导入公钥/私钥 → 查询/安装/文件管理。");
         root.addView(fullWidth(logText));
         updateP2pButtons();
