@@ -45,7 +45,9 @@ if [ -f "$SRC/payload.tar.xz" ]; then
 fi
 
 if [ -f "$SRC/libharukaze.so" ]; then
-  if cmp -s "$SRC/libharukaze.so" "$R/libharukaze.so"; then
+  # Seed-once: never overwrite an existing userdata runtime, so a hot-updated
+  # runtime (hk-install kind=runtime) survives reboots exactly as on the car.
+  if [ -f "$R/libharukaze.so" ]; then
     log "plugin present $R/libharukaze.so"
   else
     cp "$SRC/libharukaze.so" "$R/libharukaze.so.tmp" && mv -f "$R/libharukaze.so.tmp" "$R/libharukaze.so"
@@ -55,7 +57,7 @@ fi
 
 for b in hk-install hkd hk-netcheck; do
   [ -f "$SRC/bin/$b" ] || continue
-  if ! cmp -s "$SRC/bin/$b" "$R/bin/$b"; then
+  if [ ! -f "$R/bin/$b" ]; then
     cp "$SRC/bin/$b" "$R/bin/$b.tmp" && chmod 0755 "$R/bin/$b.tmp" && mv -f "$R/bin/$b.tmp" "$R/bin/$b"
     log "bin -> $R/bin/$b"
   fi

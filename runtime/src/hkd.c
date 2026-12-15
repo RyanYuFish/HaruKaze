@@ -1,26 +1,9 @@
-/* hkd — HaruKaze dedicated-port P2P package transport daemon (TCP 10088, HKTP/1).
- *
- * Designed specifically for the AE5i / SP8368-U vehicle cluster platform:
- *   1. Avoids SSH port 22 completely (no dropbear dependency, no root shell surface, no SSH key exposure),
- *      and avoids occupied vehicle ports 5555 (adbd), 10086 (cfmoto_P2p_server), 10920-10922 (EasyConnect),
- *      and 10950 (OTAModule). Uses dedicated P2P tool port 10088 (0x2768).
- *   2. Combines cfmoto_P2p_server (10086)'s ~25 KB pure-libc standalone daemon footprint with the AE5i/AE7
- *      platform-native 10-byte binary frame protocol (apis::socket_l / docs/108):
- *        [0]    = 0x48 ('H' magic; distinct from 0x01 OTA frames so HKP and U-Boot OTA never cross-talk)
- *        [1]    = chan (0x00 = DATA, 0x01 = CTRL phone->car, 0x02 = RSP car->phone)
- *        [2..5] = cmd (u32 big-endian)
- *        [6..9] = len (u32 big-endian, exact payload length 0..65536)
- *        [10..] = payload (64 KiB DATA chunks or UTF-8 JSON control/ACK frames)
- *      This eliminates 10086's unframed recv() sticky-packet filename corruption & 5s artificial delays
- *      while adding step-by-step code="1" gated ACKs and end-to-end SHA-256 verification.
- *   3. Strictly restricts peer IPs to local Wi-Fi Direct P2P / private LAN / loopback subnets,
- *      writes only to userdata/harukaze/inbox/<pkg>.hkp via YAFFS2-safe short staging names (tmp/up.part),
- *      and invokes hk-install directly via fork() + execve() (zero /bin/sh execution).
+/* hkd — HaruKaze dedicated-port P2P package transport daemon (TCP 10088, HKTP/1)
+ *       + lightweight out-of-process supervisor for hk-shell (/tmp/hk-ctl.fifo).
  */
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include "tweetnacl_ed25519.h"
-
-#include <time.h>
+#include "hk_bridge_shm.h"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -29,17 +12,20 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #define HKD_DEFAULT_PORT      10088
@@ -79,12 +65,15 @@
 static char g_root[256] = "/media/flash/userdata/harukaze";
 static char g_installer_override[256] = "";
 static char g_pubkey_file[256] = "/media/flash/nvm/harukaze/authorized_ed25519.pub";
-/* Vehicle owner Ed25519 public key (same key as v24.x dropbear authorized_keys / JeeTerm). */
 static const uint8_t kOwnerPubKey[32] = {
     0x00, 0x3b, 0x70, 0x31, 0x58, 0xb6, 0x12, 0x9c, 0xea, 0xca, 0x1c, 0xa4, 0x2d, 0xde, 0x61, 0x6e,
     0xb9, 0xb5, 0xee, 0xf7, 0x3b, 0x2e, 0xcf, 0x6a, 0xf6, 0x67, 0xac, 0x5b, 0x02, 0xd7, 0x75, 0x8d
 };
 static int g_port = HKD_DEFAULT_PORT;
+static int g_ctl_fd = -1;
+static int g_sfd = -1;
+static char **g_argv = NULL;
+static pid_t g_shell_pid = -1;
 static uint8_t g_rx_payload[HKTP_MAX_FRAME_LEN + 1];
 static uint8_t g_tx_payload[HKTP_MAX_FRAME_LEN];
 
@@ -154,6 +143,139 @@ static void hkd_log(const char *fmt, ...) {
     }
 }
 
+static void resolve_installer(char *out, size_t cap) {
+    if (g_installer_override[0] != '\0') {
+        snprintf(out, cap, "%s", g_installer_override);
+        return;
+    }
+    snprintf(out, cap, "%s/bin/hk-install", g_root);
+    if (access(out, X_OK) == 0) return;
+    snprintf(out, cap, "/application/harukaze/bin/hk-install");
+}
+
+static void reap_children(void) {
+    int st = 0;
+    pid_t pid;
+    while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
+        if (pid == g_shell_pid) {
+            g_shell_pid = -1;
+        }
+    }
+}
+
+static pid_t read_shell_pid(void) {
+    reap_children();
+    if (g_shell_pid > 0 && kill(g_shell_pid, 0) == 0) return g_shell_pid;
+    FILE *fp = fopen(HK_SHELL_PID_PATH, "rb");
+    if (!fp) return -1;
+    int p = -1;
+    if (fscanf(fp, "%d", &p) == 1 && p > 1 && kill((pid_t)p, 0) == 0) {
+        fclose(fp);
+        g_shell_pid = (pid_t)p;
+        return g_shell_pid;
+    }
+    fclose(fp);
+    return -1;
+}
+
+static int g_prewarm_next = 0;
+
+static void ensure_shell_running(int send_wake_sig) {
+    pid_t alive = read_shell_pid();
+    if (alive > 0) {
+        if (send_wake_sig) kill(alive, SIGUSR1);
+        return;
+    }
+
+    char shell_bin[320];
+    int standalone = 0;
+    snprintf(shell_bin, sizeof(shell_bin), "%s/bin/hk-shell", g_root);
+    if (access(shell_bin, X_OK) == 0) {
+        standalone = 1;
+    } else {
+        resolve_installer(shell_bin, sizeof(shell_bin));
+        if (access(shell_bin, X_OK) != 0) return;
+    }
+
+    char env_root[320];
+    snprintf(env_root, sizeof(env_root), "HARUKAZE_ROOT=%s", g_root);
+    char env_prewarm[24];
+    snprintf(env_prewarm, sizeof(env_prewarm), "HK_PREWARM=%d", g_prewarm_next ? 1 : 0);
+    g_prewarm_next = 0;
+    char *envp[] = {
+        "PATH=/usr/local/bin:/bin:/sbin:/usr/bin:/usr/sbin:/application/bin",
+        "LD_LIBRARY_PATH=/usr/local/lib:/usr/local/qt/lib:/lib:/usr/lib:/application/lib",
+        "HOME=/tmp",
+        "QT_QPA_PLATFORM=offscreen",
+        "QT_QPA_PLATFORM_PLUGIN_PATH=/usr/local/qt/plugins",
+        "QT_QPA_FONTDIR=/application/fonts",
+        env_prewarm,
+        env_root,
+        NULL
+    };
+    char *argv_standalone[] = { shell_bin, NULL };
+    char *argv_multicall[]  = { shell_bin, "--shell", NULL };
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        /* Run UI shell at nice +5 so NAND/PNG/gzip work never starves Launcher CAN/MCUCOM */
+        setpriority(PRIO_PROCESS, 0, 5);
+        hk_close_fds_from(3);
+        execve(shell_bin, standalone ? argv_standalone : argv_multicall, envp);
+        _exit(127);
+    }
+    if (pid > 0) {
+        g_shell_pid = pid;
+        hkd_log("spawned hk-shell pid=%d bin=%s", (int)pid, shell_bin);
+    }
+}
+
+static void setup_ctl_fifo(void) {
+    struct stat st;
+    if (lstat(HK_CTL_FIFO_PATH, &st) == 0 && !S_ISFIFO(st.st_mode)) {
+        unlink(HK_CTL_FIFO_PATH);
+    }
+    mkfifo(HK_CTL_FIFO_PATH, 0600);
+    chmod(HK_CTL_FIFO_PATH, 0600);
+    g_ctl_fd = open(HK_CTL_FIFO_PATH, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+}
+
+static void drain_ctl_fifo(void) {
+    if (g_ctl_fd < 0) return;
+    char buf[32];
+    ssize_t n;
+    int want_start = 0, want_kill_fg = 0, want_hide = 0, want_restart = 0;
+    while ((n = read(g_ctl_fd, buf, sizeof(buf))) > 0) {
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i] == 'S') want_start = 1;
+            else if (buf[i] == 'K') want_kill_fg = 1;
+            else if (buf[i] == 'H') want_hide = 1;
+            else if (buf[i] == 'R') want_restart = 1;
+        }
+    }
+    if (want_kill_fg) {
+        pid_t p = read_shell_pid();
+        if (p > 0) kill(p, SIGUSR2);
+    }
+    if (want_restart) {
+        hkd_log("hot restart requested via ctl fifo");
+        if (g_sfd >= 0) { close(g_sfd); g_sfd = -1; }
+        if (g_ctl_fd >= 0) { close(g_ctl_fd); g_ctl_fd = -1; }
+        if (g_argv && g_argv[0]) {
+            execv("/proc/self/exe", g_argv);
+            hkd_log("hot restart execv failed errno=%d", errno);
+        }
+        return;
+    }
+    if (want_start) {
+        ensure_shell_running(1);
+    } else if (want_hide) {
+        pid_t p = read_shell_pid();
+        if (p > 0) kill(p, SIGHUP);
+    }
+}
+
 static void reset_upload(UploadSession *s) {
     if (s->out_fd >= 0) {
         close(s->out_fd);
@@ -172,7 +294,6 @@ static void reset_upload(UploadSession *s) {
 }
 
 static int is_allowed_p2p_peer(uint32_t host_order_ip) {
-    /* Allow loopback 127.0.0.0/8, Wi-Fi Direct / LAN 192.168.0.0/16, 172.16.0.0/12, 10.0.0.0/8, link-local 169.254/16 */
     if ((host_order_ip & 0xFF000000U) == 0x7F000000U) return 1;
     if ((host_order_ip & 0xFFFF0000U) == 0xC0A80000U) return 1;
     if ((host_order_ip & 0xFFF00000U) == 0xAC100000U) return 1;
@@ -397,7 +518,6 @@ static int valid_file_relative_path(const char *rel, int for_write) {
     return path_root_allowed(buf, for_write);
 }
 
-/** Resolve a whitelisted relative path under g_root, rejecting symlinks at every level. */
 static int resolve_file_path(const char *rel, int for_write, char *out, size_t cap) {
     if (!valid_file_relative_path(rel, for_write)) return -1;
     char cursor[HKD_MAX_REL_PATH + 1];
@@ -436,7 +556,6 @@ static int resolve_file_path(const char *rel, int for_write, char *out, size_t c
     return 0;
 }
 
-/** Directory form of the file whitelist: empty means HaruKaze root. */
 static int valid_file_rel_dir(const char *rel) {
     if (rel == NULL || rel[0] == '\0') return 1;
     size_t len = strlen(rel);
@@ -454,7 +573,7 @@ static int valid_file_rel_dir(const char *rel) {
     char buf[HKD_MAX_REL_PATH + 1];
     memcpy(buf, rel, len + 1);
     char *slash = strchr(buf, '/');
-    if (slash == NULL) return 1;          /* top-level entries are enumerated by the UI */
+    if (slash == NULL) return 1;
     *slash = '\0';
     if (buf[0] == '\0' || buf[0] == '.') return 0;
     return path_root_allowed(buf, 0);
@@ -512,7 +631,6 @@ static int cmp_hkd_list_entry(const void *a, const void *b) {
     return strcmp(x->name, y->name);
 }
 
-/** Read-only graphical file-browser support over the same 10088 HKTP/1 channel. */
 static int handle_file_list(int fd, const char *json) {
     char rel[HKD_MAX_REL_PATH + 1] = {0};
     if (find_json_value(json, "path") != NULL &&
@@ -587,16 +705,6 @@ static void reset_file_upload(FileSession *s) {
     s->received_size = 0;
 }
 
-static void resolve_installer(char *out, size_t cap) {
-    if (g_installer_override[0] != '\0') {
-        snprintf(out, cap, "%s", g_installer_override);
-        return;
-    }
-    snprintf(out, cap, "%s/bin/hk-install", g_root);
-    if (access(out, X_OK) == 0) return;
-    snprintf(out, cap, "/application/harukaze/bin/hk-install");
-}
-
 static int run_installer(const char *arg1, const char *arg2, char *out_msg, size_t out_cap) {
     char bin[320];
     resolve_installer(bin, sizeof(bin));
@@ -619,10 +727,12 @@ static int run_installer(const char *arg1, const char *arg2, char *out_msg, size
 
     pid_t pid = fork();
     if (pid == 0) {
+        setpriority(PRIO_PROCESS, 0, 5);
         close(pipefd[0]);
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
         close(pipefd[1]);
+        hk_close_fds_from(3);
         execve(bin, argv, envp);
         _exit(127);
     }
@@ -703,7 +813,7 @@ static int handle_status(int fd) {
 
     return send_rsp_json(
         fd, CMD_STATUS,
-        "{\"code\":\"1\",\"protocol\":\"HKTP/1\",\"version\":\"1.1\",\"port\":%d,"
+        "{\"code\":\"1\",\"protocol\":\"HKTP/1\",\"version\":\"1.2\",\"port\":%d,"
         "\"total_bytes\":%llu,\"used_bytes\":%llu,\"avail_bytes\":%llu,"
         "\"inbox\":%s,\"registry\":%s}",
         g_port,
@@ -754,7 +864,6 @@ static int handle_start(int fd, UploadSession *s, const char *json) {
     mkdir(tmp_dir, 0755);
     mkdir(inbox_dir, 0755);
 
-    /* Short basename ("up.part" = 7 chars) respects AE5i YAFFS2 <16-char rename limit. */
     snprintf(s->part_path, sizeof(s->part_path), "%s/up.part", tmp_dir);
     unlink(s->part_path);
     s->out_fd = open(s->part_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -853,6 +962,8 @@ static int handle_end(int fd, UploadSession *s) {
     if (!do_inst) {
         get_disk_stats(&total, &used, &avail);
         hkd_log("staged %s (%llu B)", fn_copy, (unsigned long long)fsize);
+        pid_t sp = read_shell_pid();
+        if (sp > 0) kill(sp, SIGUSR1);
         return send_rsp_json(fd, CMD_END,
                              "{\"code\":\"1\",\"staged\":true,\"installed\":false,"
                              "\"file\":\"%s\",\"size\":%llu,\"avail_bytes\":%llu}",
@@ -865,6 +976,8 @@ static int handle_end(int fd, UploadSession *s) {
     json_escape(msg, esc, sizeof(esc));
     get_disk_stats(&total, &used, &avail);
     hkd_log("install %s (%llu B) rc=%d out=%s", fn_copy, (unsigned long long)fsize, rc, esc);
+    pid_t sp = read_shell_pid();
+    if (sp > 0) kill(sp, SIGUSR1);
     if (rc == 0) {
         return send_rsp_json(fd, CMD_END,
                              "{\"code\":\"1\",\"installed\":true,\"file\":\"%s\",\"size\":%llu,"
@@ -888,6 +1001,8 @@ static int handle_uninstall(int fd, const char *json) {
     uint64_t total = 0, used = 0, avail = 0;
     get_disk_stats(&total, &used, &avail);
     hkd_log("uninstall %s rc=%d out=%s", app_id, rc, esc);
+    pid_t sp = read_shell_pid();
+    if (sp > 0) kill(sp, SIGUSR1);
     if (rc == 0) {
         return send_rsp_json(fd, CMD_UNINSTALL,
                              "{\"code\":\"1\",\"uninstalled\":\"%s\",\"detail\":\"%s\",\"avail_bytes\":%llu}",
@@ -973,6 +1088,7 @@ static int handle_ctl(int fd, uint32_t cmd, const char *json) {
     fprintf(fp, "%s %s\n", cmd == CMD_LAUNCH ? "launch" : "stop", app_id);
     fclose(fp);
     rename(tmp, dst);
+    ensure_shell_running(1);
     hkd_log("ctl %s %s queued", cmd == CMD_LAUNCH ? "launch" : "stop", app_id);
     return send_rsp_json(fd, cmd, "{\"code\":\"1\",\"queued\":true,\"appId\":\"%s\"}", app_id);
 }
@@ -1076,10 +1192,7 @@ static int handle_file_put_start(int fd, FileSession *s, const char *json) {
     mkdir(tmp_dir, 0755);
     snprintf(s->part_path, sizeof(s->part_path), "%s/fp.part", tmp_dir);
     unlink(s->part_path);
-    int flags = O_WRONLY | O_CREAT | O_TRUNC;
-#ifdef O_NOFOLLOW
-    flags |= O_NOFOLLOW;
-#endif
+    int flags = O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW;
     snprintf(s->rel_path, sizeof(s->rel_path), "%s", rel);
     s->out_fd = open(s->part_path, flags, 0644);
     if (s->out_fd < 0) {
@@ -1173,7 +1286,6 @@ static void serve_client(int cfd, const char *peer_ip) {
     memset(&fsess, 0, sizeof(fsess));
     fsess.out_fd = -1;
 
-    /* Challenge: every connection gets a fresh 32-byte nonce. */
     uint8_t nonce[32];
     char nonce_hex[65];
     int authed = 0;
@@ -1196,6 +1308,7 @@ static void serve_client(int cfd, const char *peer_ip) {
     write_state(peer_ip, "connected", 0, "");
 
     for (;;) {
+        drain_ctl_fifo();
         uint8_t hdr[10];
         if (recv_exact(cfd, hdr, sizeof(hdr)) != 0) break;
 
@@ -1255,7 +1368,7 @@ static void serve_client(int cfd, const char *peer_ip) {
                 }
             }
         } else if (chan == HKTP_CHAN_DATA && cmd == CMD_PROGRESS) {
-            rc = 0; /* Compatible with docs/108 cmd6 progress frame */
+            rc = 0;
         } else if (chan == HKTP_CHAN_CTRL) {
             if (cmd == CMD_RESET) {
                 reset_upload(&sess);
@@ -1265,7 +1378,7 @@ static void serve_client(int cfd, const char *peer_ip) {
                 if (authed) {
                     rc = handle_status(cfd);
                 } else {
-                    rc = send_rsp_json(cfd, CMD_STATUS, "{\"code\":\"1\",\"protocol\":\"HKTP/1\",\"version\":\"1.1\",\"port\":%d,\"authed\":false}", g_port);
+                    rc = send_rsp_json(cfd, CMD_STATUS, "{\"code\":\"1\",\"protocol\":\"HKTP/1\",\"version\":\"1.2\",\"port\":%d,\"authed\":false}", g_port);
                 }
             } else if (cmd == CMD_LOG) {
                 rc = handle_log(cfd, (const char *)g_rx_payload);
@@ -1325,6 +1438,7 @@ static void serve_client(int cfd, const char *peer_ip) {
 
 int main(int argc, char **argv) {
     const char *bind_ip = "0.0.0.0";
+    g_argv = argv;
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             g_port = atoi(argv[++i]);
@@ -1345,13 +1459,16 @@ int main(int argc, char **argv) {
     }
 
     signal(SIGPIPE, SIG_IGN);
+    setup_ctl_fifo();
 
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sfd < 0) {
         perror("socket");
         return 1;
     }
+    g_sfd = sfd;
     int yes = 1;
+    fcntl(sfd, F_SETFD, FD_CLOEXEC);
     setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
     struct sockaddr_in addr;
@@ -1373,18 +1490,58 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    hkd_log("listening on %s:%d protocol=HKTP/1 root=%s", bind_ip, g_port, g_root);
+    hkd_log("listening on %s:%d protocol=HKTP/1 root=%s ctl_fifo=%d",
+            bind_ip, g_port, g_root, g_ctl_fd);
+
+    struct timespec boot_ts;
+    clock_gettime(CLOCK_MONOTONIC, &boot_ts);
+    int prewarm_done = 0;
 
     for (;;) {
-        struct sockaddr_in peer;
-        socklen_t plen = sizeof(peer);
-        int cfd = accept(sfd, (struct sockaddr *)&peer, &plen);
-        if (cfd < 0) {
+        reap_children();
+        if (!prewarm_done) {
+            struct timespec now_ts;
+            clock_gettime(CLOCK_MONOTONIC, &now_ts);
+            if (now_ts.tv_sec - boot_ts.tv_sec >= 8) {
+                prewarm_done = 1; /* once, after the vehicle power-on peak */
+                if (read_shell_pid() < 0) {
+                    g_prewarm_next = 1;
+                    ensure_shell_running(0);
+                    hkd_log("idle prewarm hk-shell");
+                }
+            }
+        }
+        struct pollfd pfds[2];
+        int nfds = 0;
+        pfds[nfds].fd = sfd;
+        pfds[nfds].events = POLLIN;
+        pfds[nfds].revents = 0;
+        nfds++;
+        if (g_ctl_fd >= 0) {
+            pfds[nfds].fd = g_ctl_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            nfds++;
+        }
+
+        int pr = poll(pfds, (nfds_t)nfds, 1000);
+        if (pr < 0) {
             if (errno == EINTR) continue;
             struct timespec ts = { 0, 100000000L };
             nanosleep(&ts, NULL);
             continue;
         }
+        if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+            drain_ctl_fifo();
+        }
+        if (!(pfds[0].revents & POLLIN)) continue;
+
+        struct sockaddr_in peer;
+        socklen_t plen = sizeof(peer);
+        int cfd = accept(sfd, (struct sockaddr *)&peer, &plen);
+        if (cfd < 0) continue;
+        fcntl(cfd, F_SETFD, FD_CLOEXEC);
+
         char ip[64] = "unknown";
         inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
         uint32_t host_ip = ntohl(peer.sin_addr.s_addr);

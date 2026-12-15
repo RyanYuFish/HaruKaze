@@ -780,6 +780,15 @@ public:
         if (!isVisible()) return false;
         if (runningZeeLinkIndex() >= 0) return true;
         if (rawKeyForeground() >= 0) return true;
+        // Purser: long BACK is reserved by the vehicle (reverse gear).
+        // Ignore the host force-exit; use Settings > Exit Purser instead.
+        for (const AppItem& app : apps_) {
+            if (app.running && (app.id.contains("purser", Qt::CaseInsensitive) ||
+                                app.execPath.contains("purser", Qt::CaseInsensitive))) {
+                logLine(QString::fromLatin1("[HK] op=back_long -> ignored (purser)"));
+                return true;
+            }
+        }
         for (int i = 0; i < apps_.size(); ++i) {
             if (apps_[i].running && apps_[i].pid > 0) {
                 terminateApp(apps_[i], false);

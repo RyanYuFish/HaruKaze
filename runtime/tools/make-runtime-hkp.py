@@ -1,21 +1,10 @@
 #!/usr/bin/env python3
 """Build the HaruKaze framework hot-update .hkp (kind=runtime, schema 1).
 
-This package is NOT a normal app. It is installed only by hk-install >= 0.6.2:
-  - replaces /media/flash/userdata/harukaze/bin/hk-install
-  - replaces /media/flash/userdata/harukaze/libharukaze.so
-  - writes runtime.version and /tmp/hk-reboot.flag
-A dashboard restart is required for the new libharukaze.so to be loaded.
-
-Usage:
-  make-runtime-hkp.py [--artifact-dir DIR] [--out-dir DIR] [--version X.Y.Z]
-
-  --artifact-dir  directory containing freshly built hk-install and libharukaze.so
-                  (default: HaruKaze/dist/koharu-e2e)
-  --out-dir       destination for the .hkp; kept separate from the simulation
-                  disk artifact dir so the e2e inbox stays unchanged
-                  (default: HaruKaze/dist/runtime-update)
-  --version       defaults to kRuntimeVersion in runtime/src/harukaze_view.cpp
+Compatible with existing on-vehicle hk-install >= 0.6.2 whitelist:
+  - bin/hk-install  (includes --shell out-of-process UI & lifecycle host)
+  - bin/hkd         (dedicated port 10088 daemon + hk-shell supervisor)
+  - lib/libharukaze.so (ultra-thin zero-blocking Launcher bridge)
 """
 import argparse
 import gzip
@@ -27,17 +16,17 @@ import re
 import tarfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-VIEW = os.path.join(ROOT, "runtime", "src", "harukaze_view.cpp")
+SHELL_SRC = os.path.join(ROOT, "runtime", "src", "hk_shell.cpp")
 DEFAULT_ARTIFACTS = os.path.join(ROOT, "dist", "koharu-e2e")
 DEFAULT_OUT = os.path.join(ROOT, "dist", "runtime-update")
 RUNTIME_ID = "harukaze-runtime"
 
 
 def source_version():
-    text = open(VIEW, "r", encoding="utf-8").read()
+    text = open(SHELL_SRC, "r", encoding="utf-8").read()
     m = re.search(r'kRuntimeVersion\s*=\s*"([0-9]+\.[0-9]+\.[0-9]+)"', text)
     if not m:
-        raise SystemExit("E_VERSION: kRuntimeVersion not found in harukaze_view.cpp")
+        raise SystemExit("E_VERSION: kRuntimeVersion not found in hk_shell.cpp")
     return m.group(1)
 
 
@@ -60,6 +49,7 @@ def main():
 
     payloads = [
         ("bin/hk-install", os.path.join(artifacts, "hk-install"), 0o755),
+        ("bin/hkd", os.path.join(artifacts, "hkd"), 0o755),
         ("lib/libharukaze.so", os.path.join(artifacts, "libharukaze.so"), 0o644),
     ]
     files = []
@@ -80,7 +70,7 @@ def main():
         "version": version,
         "category": "system",
         "kind": "runtime",
-        "description": "HaruKaze 框架热更新 v%s；安装后重启仪表生效。" % version,
+        "description": "HaruKaze 独立进程隔离架构 v%s；支持在线热更新。" % version,
         "files": files,
     }
     mbytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
