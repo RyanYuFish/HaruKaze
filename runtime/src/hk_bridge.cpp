@@ -6,6 +6,7 @@
 // C++11, no Q_OBJECT / moc / signals-slots, zero zlib/QJson/NAND I/O inside Launcher.
 #include "harukaze_plugin.h"
 #include "hk_bridge_shm.h"
+#include "hk_vehicle_collector.h"
 
 #include <QtCore/qbytearray.h>
 #include <QtCore/qcoreapplication.h>
@@ -35,6 +36,14 @@
 #include <cstring>
 
 namespace {
+
+// Library-load auto-start: bind the 10 Hz vehicle collector to QCoreApplication
+// as early as possible (safe no-op if QApplication is not constructed yet or
+// dlopen happens off the GUI thread; harukaze_create_widget() re-checks).
+__attribute__((constructor)) static void hkVehicleAutoStart()
+{
+    hk_veh::ensureStarted();
+}
 
 enum {
     kScreenW = 1024,
@@ -1029,6 +1038,7 @@ extern "C" int harukaze_key_right(void *page)              { return routeOp(page
 
 extern "C" void *harukaze_create_widget(void *parent_widget)
 {
+    hk_veh::ensureStarted();
     QWidget *parent = static_cast<QWidget *>(parent_widget);
     if (!g_bridge) {
         g_bridge = new HkBridgeWidget(parent);

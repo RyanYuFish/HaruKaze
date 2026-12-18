@@ -20,12 +20,12 @@ mkdir -p "$OUT"
 echo "[1/7] libharukaze.so (ultra-thin zero-blocking Launcher bridge)"
 $ZIG c++ $COMMON -fPIC -shared -DQT_WIDGETS_LIB -DQT_GUI_LIB -DQT_CORE_LIB \
   "${incs[@]}" "$HERE/../src/hk_bridge.cpp" \
-  -L"$QTLIB" -L"$SPLIB" -lQt5Widgets -lQt5Gui -lQt5Core -Wl,--gc-sections,--strip-all -o "$OUT/libharukaze.so"
+  -L"$QTLIB" -L"$SPLIB" -lQt5Widgets -lQt5Gui -lQt5Core -lpthread -ldl -lm -Wl,--gc-sections,--strip-all -o "$OUT/libharukaze.so"
 
 echo "[2/7] hk-entry"
 $ZIG c++ $COMMON -fPIC -DQT_WIDGETS_LIB -DQT_GUI_LIB -DQT_CORE_LIB "${incs[@]}" \
   "$HERE/../src/hk_entry.cpp" "$HERE/../src/hk_bridge.cpp" \
-  -L"$QTLIB" -L"$SPLIB" -lQt5Widgets -lQt5Gui -lQt5Core -Wl,--gc-sections,--strip-all -o "$OUT/hk-entry"
+  -L"$QTLIB" -L"$SPLIB" -lQt5Widgets -lQt5Gui -lQt5Core -lpthread -ldl -lm -Wl,--gc-sections,--strip-all -o "$OUT/hk-entry"
 
 echo "[3/7] hk-install (multi-call installer + out-of-process hk-shell host)"
 $ZIG c++ $COMMON -DQT_GUI_LIB -DQT_CORE_LIB "${incs[@]}" \
