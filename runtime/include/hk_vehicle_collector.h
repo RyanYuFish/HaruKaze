@@ -3,21 +3,25 @@
 
 #include "hk_vehicle_shm.h"
 #include "hk_bridge_shm.h"
+#include "hk_charge_guard.h"
 
 #include <QtCore/qcoreapplication.h>
 #include <QtCore/qobject.h>
 #include <QtCore/qthread.h>
 
+#include <dirent.h>
 #include <dlfcn.h>
+#include <math.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <fcntl.h>
-#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace hk_veh {
@@ -26,6 +30,11 @@ typedef void     (*FnSret)(void *sret, void *self);
 typedef int      (*FnScalarInt)(void *self);
 typedef uint8_t  (*FnScalarU8)(void *self);
 typedef uint32_t (*FnScalarU32)(void *self);
+
+static const char *kImuSysfsSensor =
+    "/sys/devices/virtual/misc/qmi8658/qmi8610/sensordata";
+static const char *kImuSysfsInit =
+    "/sys/devices/virtual/misc/qmi8658/qmi8610/init_imu";
 
 class Collector : public QObject
 {
@@ -36,17 +45,25 @@ public:
         memset(&cal_, 0, sizeof(cal_));
         hk_ecu_cal_apply_preset(&cal_, HK_CAL_APT_DUAL);
         lastResetTripSeq_ = cal_.reset_trip_seq;
+        hk_guard_default(&guard_);
+        memset(&imuShared_, 0, sizeof(imuShared_));
         initShm();
         resolveSymbols();
         pthread_mutex_init(&mtx_, nullptr);
         pthread_cond_init(&cv_, nullptr);
         threadStarted_ = (pthread_create(&writerThread_, nullptr, &Collector::writerMain, this) == 0);
+        imuStarted_ = (pthread_create(&imuThread_, nullptr, &Collector::imuMain, this) == 0);
         timerId_ = startTimer(100); // 10 Hz steady sampling on Launcher main thread
     }
 
     ~Collector() override
     {
         if (timerId_) killTimer(timerId_);
+        imuStop_ = 1;
+        if (imuStarted_) {
+            pthread_join(imuThread_, nullptr);
+            imuStarted_ = false;
+        }
         if (threadStarted_) {
             pthread_mutex_lock(&mtx_);
             stop_ = true;
@@ -71,7 +88,7 @@ protected:
     void timerEvent(QTimerEvent *) override
     {
         if (!shm_) return;
-        // 500 ms hot reload of the shared calibration block from tmpfs (zero NAND I/O).
+        // 500 ms hot reload of shared configuration mirrors from tmpfs (zero NAND I/O).
         if ((++tickCount_ % 5u) == 0u) {
             HkEcuCalConfig latest = cal_;
             if (hk_ecu_cal_load_shm(&latest)) {
@@ -81,6 +98,19 @@ protected:
                     resetTripAccumulation();
                 }
             }
+            HkGuardConfig g = guard_;
+            if (hk_guard_load_shm(&g)) {
+                guard_ = g;
+                hk_guard::setEnabled(g.charge_guard_enable != 0);
+                if (!guardLoaded_) {
+                    guardLoaded_ = true;
+                    lastFlushSeq_ = g.flush_txt_seq;
+                } else if (g.flush_txt_seq != lastFlushSeq_) {
+                    lastFlushSeq_ = g.flush_txt_seq;
+                    flushTxtRequested_ = true;
+                }
+            }
+            if (!hk_guard::isInstalled()) hk_guard::ensureInstalled();
         }
         if (!symsReady_ && (++resolveRetry_ % 10u) == 0u) {
             resolveSymbols();
@@ -121,12 +151,6 @@ protected:
         lastSampleMs_ = nowMs;
 
         // --- Decode primary fields (verified against SW.1.01.15 libmcucommodule.so rx handlers) ---
-        // mcucom_rx_vehicle_info1_handle @0x36cb0 (payload 20 B -> this+0x0c..0x24):
-        //   i32[0] = [0..3]  WHEEL_SPD (0.1 km/h units)
-        //   i32[1] = [4..7]  INSTANT_ELEC_CONSUME: display W = raw*0.1 - 30000 (zero 300000)
-        //   i32[2] = [8..11] A-path power raw (100*num/den+300000, same zero/scale)
-        //   i32[4] = [12..15] ENGINE_RPM
-        //   i32[5]/[6] = water temp vector {status, value}: raw -48 C, fault raw -1/-2 -> {1,0}/{2,0}
         const int32_t speedRaw = vi1.i32[0];
         const float rawSpeedKmh = (speedRaw > 0 && speedRaw < 30000)
                                 ? static_cast<float>(speedRaw) * 0.1f : 0.0f;
@@ -135,17 +159,10 @@ protected:
         const int32_t rpm      = vi1.i32[4];
         const int16_t ctrlTempC = (vi1.i32[5] == 0) ? static_cast<int16_t>(vi1.i32[6]) : 0;
 
-        // mcucom_rx_vehicle_info2_handle @0x376a8:
-        //   [0..3] remaind_fuel, [4] gear (1=P, 3=D), [5] auto_hold,
-        //   [8..11] remind_milage (km), [12..15] batt_12v (mV), [16..19] ambTemp
         int32_t rangeRaw = 0, batt12vMv = 0;
         memcpy(&rangeRaw,  &vi2.u8[8],  4);
         memcpy(&batt12vMv, &vi2.u8[12], 4);
 
-        // mcucom_rx_indicator_lamp_handle@0x? bit layout (docs/EMULATION §41/§44):
-        //   byte4 bit7..6 = EV_READY, byte4 bit5..4 = sideStand,
-        //   byte5 bit7..6 = CruiseControl, byte7 bit1..0 = downhill (H gear),
-        //   byte8 bit5..4 = charging, byte8 bit7..6 = electricity_connect
         const uint8_t lampB4  = reinterpret_cast<const uint8_t *>(lamp.u32)[4];
         const uint8_t lampB5  = reinterpret_cast<const uint8_t *>(lamp.u32)[5];
         const uint8_t lampB7  = reinterpret_cast<const uint8_t *>(lamp.u32)[7];
@@ -155,19 +172,24 @@ protected:
         const bool isReady   = ((lampB4 & 0xC0u) != 0u);
         const bool isReverse = ((lampB12 & 0x0Cu) != 0u);
         const bool isHold    = ((lampB7 & 0x03u) != 0u) || (vi2.u8[5] != 0u);
-        const bool isCharging = (lampB8 & 0x30u) != 0u;
         uint8_t gear = 0; // 0=P, 1=H, 2=D, 3=R
         if (isReverse) gear = 3;
         else if (isHold) gear = 1;
         else if (vi2.u8[4] == 3 || cfride != 0 || isReady) gear = 2;
-        const float powerW = hk_ecu_cal_compute_power_w(&cal_, rawPowerW, gear, speedKmh, isCharging);
+        const bool ridingOrReady = isReady || cfride != 0 || gear != 0 || rawSpeedKmh > 0.5f;
+        if (ridingOrReady) lastRidingMs_ = nowMs;
+        const bool suppressCharge = ridingOrReady || (lastRidingMs_ != 0 && nowMs - lastRidingMs_ < 2000ULL);
+        const bool isCharging = !suppressCharge && gear == 0 && (lampB8 & 0x50u) != 0;
+        float powerW = hk_ecu_cal_compute_power_w(&cal_, rawPowerW, gear, speedKmh, isCharging);
 
-        // mcucom_rx_vehicle_info3_handle @0x37318 (20 B -> this+0x40..0x53):
-        //   [0] driving_mode (Qt enum), [1] drive_mode (0 Assist/1 Eco/2 Street/3 Sport),
-        //   [2] battery %, [3] motor_temp (display = raw - 40), [4..5] angle,
-        //   [6..7] power_num, [8] power_100, [9..10] battery_temp (display = (raw-400)/10),
-        //   [11..12] power_batt_voltage (0.1 V), [13..14] power_batt_current (raw*0.1 - 1000 A),
-        //   [15..16] charging_time (min)
+        // Dynamic GOT guard: intercept false charge-page signals while riding and
+        // kick the factory ChargeWidget back on the Launcher main thread.
+        hk_guard::observeLampByte(lampB8);
+        hk_guard::onTick(self, suppressCharge);
+        imuSpeedKmh_ = speedKmh;
+        imuRidingFlag_ = ridingOrReady ? 1u : 0u;
+
+        // mcucom_rx_vehicle_info3_handle @0x37318 (20 B -> this+0x40..0x53)
         const uint8_t rideMode  = static_cast<uint8_t>(vi3.u8[0] & 0x03u);
         int16_t socPct = 0;
         if (vi3.u8[2] > 0 && vi3.u8[2] <= 100) socPct = static_cast<int16_t>(vi3.u8[2]);
@@ -189,7 +211,43 @@ protected:
             rawCurrA = static_cast<float>(rawCurr10) * 0.1f - 1000.0f;
         }
         bool currEst = false;
-        const float packCurrA = hk_ecu_cal_compute_current_a(&cal_, rawCurrA, powerW, packVoltV, &currEst);
+        float packCurrA = hk_ecu_cal_compute_current_a(&cal_, rawCurrA, powerW, packVoltV, &currEst);
+        if (suppressCharge) {
+            // While riding/ready, ignore the unsigned vi3 meter amplitude and
+            // derive bus current strictly from controller power / voltage.
+            packCurrA = packVoltV > 20.0f ? powerW / packVoltV : 0.0f;
+            currEst = (fabsf(powerW) > 15.0f);
+        } else if (isCharging && fabsf(rawCurrA) >= 0.2f) {
+            packCurrA = -fabsf(rawCurrA);
+            currEst = false;
+            if (powerW == 0.0f) powerW = packVoltV * packCurrA;
+        }
+
+        // Temperature sentinel filter (valid_mask bit0..2) + raw_tire decode (bit3..4)
+        uint32_t validMask = 0;
+        if (motorRaw != 0xFFu && motorTemp > -38 && motorTemp < 215) validMask |= 1u;
+        if (vi1.i32[5] == 0 && ctrlTempC > -38 && ctrlTempC < 215) validMask |= 2u;
+        if (rawBattTemp != 0xFFFFu && packTempC > -38 && packTempC < 215) validMask |= 4u;
+        uint16_t frontKpa = 0, rearKpa = 0;
+        int16_t frontC = 0, rearC = 0;
+        if (tire.u32[1] >= 30 && tire.u32[1] <= 450) {
+            frontKpa = static_cast<uint16_t>(tire.u32[1]);
+            frontC = static_cast<int16_t>(static_cast<int32_t>(tire.u32[0]) - 40);
+            validMask |= 8u;
+        }
+        if (tire.u32[3] >= 30 && tire.u32[3] <= 450) {
+            rearKpa = static_cast<uint16_t>(tire.u32[3]);
+            rearC = static_cast<int16_t>(static_cast<int32_t>(tire.u32[2]) - 40);
+            validMask |= 16u;
+        }
+
+        uint32_t imuOnline = 0, imuCalibrated = 0;
+        int32_t imuRaw[6] = {0, 0, 0, 0, 0, 0};
+        float imuRoll = 0.0f, imuPitch = 0.0f, imuLon = 0.0f, imuLat = 0.0f, imuMaxLean = 0.0f;
+        copyImuSnapshot(imuOnline, imuCalibrated, imuRaw, imuRoll, imuPitch,
+                        imuLon, imuLat, imuMaxLean);
+        if (imuOnline) validMask |= 32u;
+        if (imuOnline && imuCalibrated) validMask |= 64u;
 
         uint32_t flags = HK_VFLAG_VALID;
         if (pwrOn != 0) flags |= HK_VFLAG_KL15_ON;
@@ -200,27 +258,40 @@ protected:
         if ((lampB5 & 0xC0u) || accStat) flags |= HK_VFLAG_CRUISE;
         if (isHold)     flags |= HK_VFLAG_AUTO_HOLD;
         if (lampB4 & 0x30u) flags |= HK_VFLAG_SIDE_STAND;
-        if (isCharging)   flags |= HK_VFLAG_CHARGING;
-        if (powerW < -10.0f) flags |= HK_VFLAG_REGEN_ACTIVE;
+        if (isCharging) flags |= HK_VFLAG_CHARGING;
+        if (powerW < -10.0f && !isCharging) flags |= HK_VFLAG_REGEN_ACTIVE;
         if (currEst)    flags |= HK_VFLAG_CURR_ESTIMATED;
-        flags |= HK_VFLAG_ECU_CAL_APPLIED;
+        flags |= HK_VFLAG_ECU_CAL_APPLIED | HK_VFLAG_TEMP_VALID_MASK |
+                 HK_VFLAG_CHARGE_GUARD_V2;
+        if (validMask & 24u) flags |= HK_VFLAG_TIRE_VALID;
+        if (imuOnline) flags |= HK_VFLAG_IMU_ONLINE;
+        if (imuCalibrated) flags |= HK_VFLAG_IMU_CALIBRATED;
 
-        // --- Continuous session integration ---
+        // --- Continuous session integration (charging never pollutes positive energy/peaks) ---
         if (dtSec > 0.0) {
             if (speedKmh > 0.1f) {
                 tripDistKm_ += static_cast<double>(speedKmh) * (dtSec / 3600.0);
                 movingSec_  += dtSec;
             }
-            if (powerW > 0.0f) {
+            if (powerW > 0.0f && !isCharging) {
                 tripEnergyWh_ += static_cast<double>(powerW) * (dtSec / 3600.0);
-            } else if (powerW < 0.0f) {
+            } else if (powerW < 0.0f && !isCharging) {
                 regenEnergyWh_ += static_cast<double>(-powerW) * (dtSec / 3600.0);
             }
         }
         if (speedKmh > maxSpeedKmh_) maxSpeedKmh_ = speedKmh;
         const float powerKw = powerW * 0.001f;
-        if (powerKw > maxPowerKw_) maxPowerKw_ = powerKw;
-        if (packCurrA > maxBusCurrA_) maxBusCurrA_ = packCurrA;
+        if (!isCharging && powerKw > maxPowerKw_) maxPowerKw_ = powerKw;
+        if (!isCharging && packCurrA > maxBusCurrA_) maxBusCurrA_ = packCurrA;
+
+        const uint32_t guardHits = hk_guard::suppressedHits();
+        if (guardHits != lastLoggedGuardHits_) {
+            lastLoggedGuardHits_ = guardHits;
+            if (guardHits > 0u) {
+                std::fprintf(stderr, "[HK-GUARD] hits=%u\n", guardHits);
+                std::fflush(stderr);
+            }
+        }
 
         // --- Seqlock write into /tmp/hk-vehicle.shm ---
         const uint32_t nextSeq = (shm_->seq + 1u) | 1u;
@@ -239,13 +310,17 @@ protected:
         shm_->speed_kmh       = speedKmh;
         shm_->power_w         = powerW;
         shm_->rpm             = rpm;
-        shm_->throttle_raw    = 0; // AE5i 1.01.15 vi1 has no throttle field
-        shm_->motor_temp_c    = motorTemp;
-        shm_->ctrl_temp_c     = ctrlTempC;
+        shm_->throttle_raw    = 0;
+        shm_->motor_temp_c    = (validMask & 1u) ? motorTemp : 0;
+        shm_->ctrl_temp_c     = (validMask & 2u) ? ctrlTempC : 0;
 
         shm_->pack_voltage_v  = packVoltV;
         shm_->pack_current_a  = packCurrA;
-        shm_->pack_temp_c     = static_cast<int16_t>(lrintf(packTempC));
+        shm_->pack_temp_c     = (validMask & 4u) ? static_cast<int16_t>(lrintf(packTempC)) : 0;
+        shm_->front_tire_kpa  = frontKpa;
+        shm_->front_tire_c    = frontC;
+        shm_->rear_tire_kpa   = rearKpa;
+        shm_->rear_tire_c     = rearC;
         shm_->soc_pct         = socPct;
         shm_->est_range_km    = static_cast<float>(rangeRaw);
         shm_->odo_km          = static_cast<float>(tripTot.i32[0]) * 0.1f;
@@ -271,6 +346,16 @@ protected:
             if (shm_->ring_count < HK_VEHICLE_RING_LEN) ++shm_->ring_count;
         }
 
+        shm_->valid_mask       = validMask;
+        shm_->imu_roll_deg     = imuRoll;
+        shm_->imu_pitch_deg    = imuPitch;
+        shm_->imu_lon_g        = imuLon;
+        shm_->imu_lat_g        = imuLat;
+        shm_->imu_max_lean_deg = imuMaxLean;
+        memcpy(shm_->imu_raw, imuRaw, sizeof(shm_->imu_raw));
+        memcpy(&shm_->pos_angle_raw, &vi3.u8[4], sizeof(shm_->pos_angle_raw));
+        shm_->charge_guard_hits = guardHits > 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(guardHits);
+
         memcpy(shm_->raw_vi1,      vi1.i32,     sizeof(shm_->raw_vi1));
         memcpy(shm_->raw_vi2,      vi2.u8,      sizeof(shm_->raw_vi2));
         memcpy(shm_->raw_vi3,      vi3.u8,      sizeof(shm_->raw_vi3));
@@ -289,13 +374,403 @@ protected:
         __sync_synchronize();
         shm_->seq = nextSeq + 1u;
 
+        if (flushTxtRequested_) {
+            flushTxtRequested_ = false;
+            queueTxtSnapshot();
+        }
+
         // yaffs2 text snapshot is written by a low-priority background thread, NEVER from
-        // this Launcher GUI thread. Gate: first valid sample, or >=2 s since last write AND a
-        // substantive change (avoids wearing NAND while parked).
-        maybePostTextSnapshot(nowMs, speedKmh, powerW, packVoltV, gear, rideMode, socPct, flags);
+        // this Launcher GUI thread.
+        maybePostTextSnapshot(nowMs, speedKmh, powerW, packVoltV, gear, rideMode, socPct, flags, guardHits);
     }
 
 private:
+    struct ImuShared {
+        volatile uint32_t seq;
+        volatile uint32_t online;
+        volatile uint32_t calibrated;
+        volatile int32_t  raw[6];
+        volatile float    roll;
+        volatile float    pitch;
+        volatile float    lon;
+        volatile float    lat;
+        volatile float    max_lean;
+    };
+
+    static bool hostIsAe7()
+    {
+        char buf[512];
+        const char *paths[] = { "/proc/sys/kernel/hostname", "/init.environ.rc" };
+        for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+            const int fd = ::open(paths[i], O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+            ::close(fd);
+            if (n <= 0) continue;
+            buf[n] = '\0';
+            for (ssize_t k = 0; k < n; ++k) {
+                if (buf[k] >= 'a' && buf[k] <= 'z') buf[k] = static_cast<char>(buf[k] - 32);
+            }
+            if (strstr(buf, "FB70") || strstr(buf, "AE7")) return true;
+        }
+        return false;
+    }
+
+    static void findLeafRecursive(const char *dir, const char *leaf,
+                                  char *out, size_t cap, int depth)
+    {
+        if (!out || cap == 0 || out[0] || depth <= 0) return;
+        DIR *d = ::opendir(dir);
+        if (!d) return;
+        struct dirent *e;
+        while ((e = ::readdir(d)) != nullptr) {
+            if (e->d_name[0] == '.') continue;
+            char p[256];
+            std::snprintf(p, sizeof(p), "%s/%s", dir, e->d_name);
+            struct stat st;
+            if (::stat(p, &st) != 0) continue;
+            if (S_ISREG(st.st_mode)) {
+                if (std::strcmp(e->d_name, leaf) == 0) {
+                    std::snprintf(out, cap, "%s", p);
+                    break;
+                }
+            } else if (S_ISDIR(st.st_mode)) {
+                findLeafRecursive(p, leaf, out, cap, depth - 1);
+                if (out[0]) break;
+            }
+        }
+        ::closedir(d);
+    }
+
+    static void locateImuPaths(char *sensor, size_t scap, char *initPath, size_t icap)
+    {
+        if (sensor && scap) {
+            sensor[0] = '\0';
+            const char *cands[] = {
+                kImuSysfsSensor,
+                "/sys/devices/virtual/misc/qmi8658/sensordata",
+                "/sys/class/misc/qmi8658/qmi8610/sensordata"
+            };
+            for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); ++i) {
+                struct stat st;
+                if (::stat(cands[i], &st) == 0 && S_ISREG(st.st_mode)) {
+                    std::snprintf(sensor, scap, "%s", cands[i]);
+                    break;
+                }
+            }
+            if (!sensor[0]) findLeafRecursive("/sys/devices/virtual/misc", "sensordata", sensor, scap, 4);
+        }
+        if (initPath && icap) {
+            initPath[0] = '\0';
+            const char *cands[] = {
+                kImuSysfsInit,
+                "/sys/devices/virtual/misc/qmi8658/init_imu",
+                "/sys/class/misc/qmi8658/qmi8610/init_imu"
+            };
+            for (size_t i = 0; i < sizeof(cands) / sizeof(cands[0]); ++i) {
+                struct stat st;
+                if (::stat(cands[i], &st) == 0 && S_ISREG(st.st_mode)) {
+                    std::snprintf(initPath, icap, "%s", cands[i]);
+                    break;
+                }
+            }
+            if (!initPath[0]) findLeafRecursive("/sys/devices/virtual/misc", "init_imu", initPath, icap, 4);
+        }
+    }
+
+    static bool readImuRaw(const char *path, int32_t out[6])
+    {
+        if (!path || !path[0] || !out) return false;
+        const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        char buf[160];
+        const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+        ::close(fd);
+        if (n <= 0) return false;
+        buf[n] = '\0';
+        int v[6] = {0, 0, 0, 0, 0, 0};
+        if (std::sscanf(buf, "%d %d %d %d %d %d", &v[0], &v[1], &v[2],
+                        &v[3], &v[4], &v[5]) != 6) return false;
+        for (int i = 0; i < 6; ++i) out[i] = static_cast<int32_t>(v[i]);
+        return true;
+    }
+
+    static void sleepMs(long ms)
+    {
+        struct timespec ts;
+        ts.tv_sec = ms / 1000;
+        ts.tv_nsec = (ms % 1000) * 1000000L;
+        ::nanosleep(&ts, nullptr);
+    }
+
+    static void rodriguesAlignToZ(const double u[3], float R[9])
+    {
+        const double s = std::sqrt(u[0] * u[0] + u[1] * u[1]);
+        if (s < 1e-6) {
+            if (u[2] >= 0.0) {
+                R[0]=1; R[1]=0; R[2]=0; R[3]=0; R[4]=1; R[5]=0; R[6]=0; R[7]=0; R[8]=1;
+            } else {
+                R[0]=1; R[1]=0; R[2]=0; R[3]=0; R[4]=-1; R[5]=0; R[6]=0; R[7]=0; R[8]=-1;
+            }
+            return;
+        }
+        const double kx = u[1] / s, ky = -u[0] / s, kz = 0.0;
+        const double K[3][3] = {
+            { 0.0, -kz,  ky },
+            { kz, 0.0, -kx },
+            {-ky,  kx, 0.0 }
+        };
+        const double c = u[2] > 1.0 ? 1.0 : (u[2] < -1.0 ? -1.0 : u[2]);
+        const double fac = (1.0 - c) / (s * s);
+        for (int i = 0; i < 3; ++i) {
+            for (int j = 0; j < 3; ++j) {
+                double k2 = 0.0;
+                for (int l = 0; l < 3; ++l) k2 += K[i][l] * K[l][j];
+                const double v = (i == j ? 1.0 : 0.0) + K[i][j] + k2 * fac;
+                R[i * 3 + j] = static_cast<float>(v);
+            }
+        }
+    }
+
+    void publishImu(bool online, bool calibrated, const int32_t raw[6],
+                    float roll, float pitch, float lon, float lat, float maxLean)
+    {
+        const uint32_t s0 = imuShared_.seq;
+        imuShared_.seq = (s0 + 1u) | 1u;
+        __sync_synchronize();
+        imuShared_.online = online ? 1u : 0u;
+        imuShared_.calibrated = calibrated ? 1u : 0u;
+        for (int i = 0; i < 6; ++i) imuShared_.raw[i] = raw ? raw[i] : 0;
+        imuShared_.roll = roll;
+        imuShared_.pitch = pitch;
+        imuShared_.lon = lon;
+        imuShared_.lat = lat;
+        imuShared_.max_lean = maxLean;
+        __sync_synchronize();
+        imuShared_.seq = (s0 + 2u) & ~1u;
+    }
+
+    void copyImuSnapshot(uint32_t &online, uint32_t &calibrated, int32_t raw[6],
+                         float &roll, float &pitch, float &lon, float &lat, float &maxLean)
+    {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const uint32_t s1 = imuShared_.seq;
+            if (s1 == 0u) return;
+            if (s1 & 1u) continue;
+            __sync_synchronize();
+            online = imuShared_.online;
+            calibrated = imuShared_.calibrated;
+            for (int i = 0; i < 6; ++i) raw[i] = imuShared_.raw[i];
+            roll = imuShared_.roll;
+            pitch = imuShared_.pitch;
+            lon = imuShared_.lon;
+            lat = imuShared_.lat;
+            maxLean = imuShared_.max_lean;
+            __sync_synchronize();
+            if (imuShared_.seq == s1) return;
+        }
+    }
+
+    static void *imuMain(void *arg)
+    {
+        Collector *self = static_cast<Collector *>(arg);
+        sigset_t mask;
+        sigfillset(&mask);
+        pthread_sigmask(SIG_BLOCK, &mask, nullptr);
+        ::setpriority(PRIO_PROCESS, 0, 10);
+        self->imuLoop();
+        return nullptr;
+    }
+
+    void imuLoop()
+    {
+        char sensorPath[256] = {0};
+        char initPath[256] = {0};
+        locateImuPaths(sensorPath, sizeof(sensorPath), initPath, sizeof(initPath));
+        if (initPath[0]) {
+            const int fd = ::open(initPath, O_RDONLY | O_CLOEXEC);
+            if (fd >= 0) {
+                char tmp[256];
+                const ssize_t n = ::read(fd, tmp, sizeof(tmp));
+                (void)n;
+                ::close(fd);
+            }
+        }
+        HkImuCalConfig cal;
+        hk_imu_cal_load_nand(&cal);
+        uint32_t lastReq = cal.calibrate_req_seq;
+        bool calibrated = cal.calibrated != 0u;
+        float roll = 0.0f, pitch = 0.0f, lon = 0.0f, lat = 0.0f, maxLean = 0.0f;
+        float fx = 0.0f, fy = 0.0f, fz = 1.0f;
+        bool haveFilter = false;
+        uint32_t pathRetry = 0;
+        bool loggedOffline = false;
+        bool loggedCal = false;
+
+        while (!imuStop_) {
+            if (!sensorPath[0] && (++pathRetry % 100u) == 0u) {
+                locateImuPaths(sensorPath, sizeof(sensorPath), initPath, sizeof(initPath));
+                if (initPath[0]) {
+                    const int fd = ::open(initPath, O_RDONLY | O_CLOEXEC);
+                    if (fd >= 0) {
+                        char tmp[64];
+                        const ssize_t n = ::read(fd, tmp, sizeof(tmp));
+                        (void)n;
+                        ::close(fd);
+                    }
+                }
+            }
+
+            HkImuCalConfig shmCal;
+            if (hk_imu_cal_load_shm(&shmCal)) {
+                cal = shmCal;
+                calibrated = cal.calibrated != 0u;
+            }
+
+            if (cal.calibrate_req_seq != lastReq) {
+                lastReq = cal.calibrate_req_seq;
+                double sum[6] = {0, 0, 0, 0, 0, 0};
+                int32_t lastRaw[6] = {0, 0, 0, 0, 0, 0};
+                int count = 0;
+                for (int frame = 0; frame < 30 && !imuStop_; ++frame) {
+                    int32_t raw[6];
+                    if (sensorPath[0] && readImuRaw(sensorPath, raw)) {
+                        bool allZero = true;
+                        for (int k = 0; k < 6; ++k) {
+                            if (raw[k] != 0) { allZero = false; break; }
+                        }
+                        if (!allZero) {
+                            for (int k = 0; k < 6; ++k) sum[k] += raw[k];
+                            for (int k = 0; k < 6; ++k) lastRaw[k] = raw[k];
+                            ++count;
+                        }
+                    }
+                    if (frame != 29) sleepMs(48); // ~20 Hz, complete inside 1.5 s window
+                }
+                if (count > 0) {
+                    double mean[6];
+                    for (int k = 0; k < 6; ++k) mean[k] = sum[k] / count;
+                    const double G0 = std::sqrt(mean[0] * mean[0] + mean[1] * mean[1] +
+                                                mean[2] * mean[2]);
+                    if (G0 >= 10.0) {
+                        double u[3] = {mean[0] / G0, mean[1] / G0, mean[2] / G0};
+                        float R[9];
+                        rodriguesAlignToZ(u, R);
+                        cal.magic = HK_IMUCAL_MAGIC;
+                        cal.calibrated = 1u;
+                        cal.calibrate_req_seq = lastReq;
+                        cal.acc_norm_1g = static_cast<float>(G0);
+                        cal.mount_roll_deg = static_cast<float>(std::atan2(u[1], u[2]) * 180.0 / M_PI);
+                        cal.mount_pitch_deg = static_cast<float>(
+                            std::atan2(-u[0], std::sqrt(u[1] * u[1] + u[2] * u[2])) * 180.0 / M_PI);
+                        for (int k = 0; k < 3; ++k) cal.gyro_bias[k] = static_cast<float>(mean[3 + k]);
+                        for (int k = 0; k < 9; ++k) cal.rot[k] = R[k];
+                        hk_imu_cal_save_all(&cal);
+                        calibrated = true;
+                        roll = pitch = lon = lat = 0.0f;
+                        maxLean = 0.0f;
+                        haveFilter = false;
+                        publishImu(true, true, lastRaw, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                        if (!loggedCal) {
+                            loggedCal = true;
+                            std::fprintf(stderr, "[HK-IMU] calibrated G0=%.1f pitch=%.2f roll=%.2f\n",
+                                         G0, (double)cal.mount_pitch_deg, (double)cal.mount_roll_deg);
+                            std::fflush(stderr);
+                        }
+                    } else {
+                        std::fprintf(stderr, "[HK-IMU] calibration rejected G0=%.2f\n", G0);
+                        std::fflush(stderr);
+                    }
+                }
+                continue;
+            }
+
+            int32_t raw[6] = {0, 0, 0, 0, 0, 0};
+            bool ok = sensorPath[0] && readImuRaw(sensorPath, raw);
+            bool allZero = true;
+            for (int k = 0; k < 6; ++k) {
+                if (raw[k] != 0) { allZero = false; break; }
+            }
+            if (!ok || allZero) {
+                if (!loggedOffline && imuRidingFlag_ != 0u) {
+                    loggedOffline = true;
+                }
+                publishImu(false, calibrated, raw, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
+                sleepMs(50);
+                continue;
+            }
+
+            if (!calibrated) {
+                publishImu(true, false, raw, 0.0f, 0.0f, 0.0f, 0.0f, maxLean);
+                sleepMs(50);
+                continue;
+            }
+
+            float G = cal.acc_norm_1g;
+            if (!(G >= 10.0f)) {
+                G = std::sqrt(static_cast<float>(raw[0] * raw[0] + raw[1] * raw[1] + raw[2] * raw[2]));
+                if (G < 10.0f) G = 1.0f;
+            }
+            const float ax = static_cast<float>(raw[0]);
+            const float ay = static_cast<float>(raw[1]);
+            const float az = static_cast<float>(raw[2]);
+            const float gxv = static_cast<float>(raw[3]) - cal.gyro_bias[0];
+            const float gyv = static_cast<float>(raw[4]) - cal.gyro_bias[1];
+            const float gzv = static_cast<float>(raw[5]) - cal.gyro_bias[2];
+            const float R[9] = {
+                cal.rot[0], cal.rot[1], cal.rot[2],
+                cal.rot[3], cal.rot[4], cal.rot[5],
+                cal.rot[6], cal.rot[7], cal.rot[8]
+            };
+            float bx = (R[0] * ax + R[1] * ay + R[2] * az) / G;
+            float by = (R[3] * ax + R[4] * ay + R[5] * az) / G;
+            float bz = (R[6] * ax + R[7] * ay + R[8] * az) / G;
+            const float dt = 0.05f;
+            if (!haveFilter) {
+                fx = bx; fy = by; fz = bz;
+                haveFilter = true;
+            } else {
+                const float alpha = std::min(1.0f, dt * 5.0f);
+                fx += (bx - fx) * alpha;
+                fy += (by - fy) * alpha;
+                fz += (bz - fz) * alpha;
+            }
+            lon = fx;
+            lat = fy;
+            const float denom = std::sqrt(fy * fy + fz * fz);
+            const float rollAcc = std::atan2(fy, fz) * 180.0f / 3.14159265358979323846f;
+            const float pitchAcc = std::atan2(-fx, denom) * 180.0f / 3.14159265358979323846f;
+
+            const float gyroScale = (G >= 200.0f) ? (1.0f / 64.0f) : 57.29578f;
+            const float rvx = (R[0] * gxv + R[1] * gyv + R[2] * gzv) * gyroScale;
+            const float rvy = (R[3] * gxv + R[4] * gyv + R[5] * gzv) * gyroScale;
+            const float speed = imuSpeedKmh_;
+            if (speed < 3.0f) {
+                const float k = std::min(1.0f, dt * 5.0f);
+                roll += (rollAcc - roll) * k;
+                pitch += (pitchAcc - pitch) * k;
+            } else {
+                float gr = rvx > 300.0f ? 300.0f : (rvx < -300.0f ? -300.0f : rvx);
+                float gp = rvy > 300.0f ? 300.0f : (rvy < -300.0f ? -300.0f : rvy);
+                roll += gr * dt;
+                pitch += gp * dt;
+                const float k = std::min(1.0f, dt * 1.5f);
+                roll += (rollAcc - roll) * k;
+                pitch += (pitchAcc - pitch) * k;
+            }
+            if (roll > 90.0f) roll = 90.0f;
+            if (roll < -90.0f) roll = -90.0f;
+            if (pitch > 90.0f) pitch = 90.0f;
+            if (pitch < -90.0f) pitch = -90.0f;
+            if (imuRidingFlag_ != 0u) {
+                const float a = std::fabs(roll);
+                if (a > maxLean) maxLean = a;
+            }
+            publishImu(true, true, raw, roll, pitch, lon, lat, maxLean);
+            sleepMs(50);
+        }
+    }
+
     void initShm()
     {
         const int fd = ::open(HK_VEHICLE_SHM_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
@@ -358,12 +833,30 @@ private:
         symsReady_ = (mInstancePtr_ != nullptr && fnVi1_ != nullptr && fnBatt_ != nullptr);
     }
 
+    void queueTxtSnapshot()
+    {
+        if (!threadStarted_ || !shm_) return;
+        HkVehicleShm local;
+        if (!hk_vehicle_read_snapshot(shm_, &local)) {
+            if (shm_->seq == 0u) return;
+            memcpy(&local, shm_, sizeof(HkVehicleShm));
+        }
+        pthread_mutex_lock(&mtx_);
+        pending_ = local;
+        pendingValid_ = true;
+        pthread_cond_signal(&cv_);
+        pthread_mutex_unlock(&mtx_);
+    }
+
     void maybePostTextSnapshot(uint64_t nowMs, float spd, float pwr, float volt,
-                               uint8_t gear, uint8_t ride, int16_t soc, uint32_t flags)
+                               uint8_t gear, uint8_t ride, int16_t soc, uint32_t flags,
+                               uint32_t guardHits)
     {
         if (!threadStarted_ || !shm_) return;
         bool post = false;
         if (!firstTxtWritten_) {
+            post = true;
+        } else if (guardHits != lastGuardHitsTxt_) {
             post = true;
         } else if (nowMs - lastTxtMs_ >= 2000ULL) {
             post = (gear != lastGear_) || (ride != lastRide_) || (soc != lastSoc_) ||
@@ -376,12 +869,8 @@ private:
         lastTxtMs_ = nowMs;
         lastGear_ = gear; lastRide_ = ride; lastSoc_ = soc; lastFlags_ = flags;
         lastSpd_ = spd; lastPwr_ = pwr; lastVolt_ = volt;
-
-        pthread_mutex_lock(&mtx_);
-        memcpy(&pending_, shm_, sizeof(HkVehicleShm)); // seqlock write already completed
-        pendingValid_ = true;
-        pthread_cond_signal(&cv_);
-        pthread_mutex_unlock(&mtx_);
+        lastGuardHitsTxt_ = guardHits;
+        queueTxtSnapshot();
     }
 
     static void *writerMain(void *arg)
@@ -391,12 +880,13 @@ private:
         sigfillset(&mask);
         pthread_sigmask(SIG_BLOCK, &mask, nullptr); // signals only reach Launcher's main thread
         ::setpriority(PRIO_PROCESS, 0, 10);
-        // Load persisted ECU calibration once from NAND on this low-priority worker,
-        // never from the Launcher GUI thread.
+        // Load persisted switches and ECU calibration once from NAND on this
+        // low-priority worker, never from Launcher's GUI thread.
+        HkGuardConfig initGuard;
+        hk_guard_load_nand(&initGuard);
         HkEcuCalConfig initCal;
         memset(&initCal, 0, sizeof(initCal));
-        hk_ecu_cal_load_nand(&initCal);
-        hk_ecu_cal_write_shm(&initCal);
+        hk_ecu_cal_load_nand(&initCal, hostIsAe7() ? HK_CAL_STOCK_1X : HK_CAL_APT_DUAL);
         HkVehicleShm local;
         for (;;) {
             pthread_mutex_lock(&self->mtx_);
@@ -422,9 +912,12 @@ private:
     }
 
     pthread_t writerThread_;
+    pthread_t imuThread_;
     pthread_mutex_t mtx_;
     pthread_cond_t cv_;
     bool threadStarted_ = false;
+    bool imuStarted_ = false;
+    volatile sig_atomic_t imuStop_ = 0;
     bool stop_ = false;
     bool pendingValid_ = false;
     HkVehicleShm pending_;
@@ -433,6 +926,7 @@ private:
     uint8_t lastGear_ = 0, lastRide_ = 0;
     int16_t lastSoc_ = 0;
     uint32_t lastFlags_ = 0;
+    uint32_t lastGuardHitsTxt_ = 0;
     float lastSpd_ = 0.f, lastPwr_ = 0.f, lastVolt_ = 0.f;
 
     HkVehicleShm *shm_ = nullptr;
@@ -451,10 +945,16 @@ private:
     FnScalarU32 fnBatType_ = nullptr;
 
     HkEcuCalConfig cal_;
+    HkGuardConfig guard_;
+    bool guardLoaded_ = false;
+    uint32_t lastFlushSeq_ = 0;
+    bool flushTxtRequested_ = false;
     uint32_t lastResetTripSeq_ = 0;
     uint32_t tickCount_ = 0;
     uint64_t lastSampleMs_ = 0;
+    uint64_t lastRidingMs_ = 0;
     uint32_t sampleCount_ = 0;
+    uint32_t lastLoggedGuardHits_ = 0;
     float  maxSpeedKmh_ = 0.0f;
     float  maxPowerKw_  = 0.0f;
     float  maxBusCurrA_ = 0.0f;
@@ -462,6 +962,10 @@ private:
     double tripEnergyWh_ = 0.0;
     double regenEnergyWh_= 0.0;
     double movingSec_    = 0.0;
+
+    ImuShared imuShared_;
+    volatile float imuSpeedKmh_ = 0.0f;
+    volatile uint32_t imuRidingFlag_ = 0u;
 };
 
 static Collector *g_collector = nullptr;

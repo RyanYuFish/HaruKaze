@@ -1,11 +1,13 @@
-// HaruKaze v0.8.0 — Out-of-process UI & lifecycle host (`hk-install --shell`).
+// HaruKaze v0.8.7 — Out-of-process UI & lifecycle host (`hk-install --shell`).
 // Runs detached from Launcher at nice +5, renders 1024x456 into /tmp/hk-shell.fb
 // with DirtyShm incremental updates, manages apps/inbox/ZeeLink/SFX, and updates
 // /tmp/hk-bridge.shm lock-free for the ultra-thin Launcher bridge.
 #include "hk_shell_entry.h"
 #include "hk_bridge_shm.h"
+#include "hk_vehicle_shm.h"
 #include "brand_icon.h"
 #include "app_card_theme.h"
+#include "hk_shell_ui_v086.h"
 
 #include <QtCore/qbytearray.h>
 #include <QtCore/qcoreapplication.h>
@@ -54,7 +56,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.8.4";
+const char *kRuntimeVersion = "0.8.8";
 constexpr int kExitZeeLinkNoFrame = -1000;
 
 static const char *kAppAudioPlayer = "/usr/local/bin/audioplayer";
@@ -399,8 +401,9 @@ QString categoryDisplayName(const QString &id)
     if (id == QLatin1String("connect")) return QString::fromUtf8("连接");
     if (id == QLatin1String("device"))  return QString::fromUtf8("外设");
     if (id == QLatin1String("tools"))   return QString::fromUtf8("工具");
-    if (id == QLatin1String("system"))  return QString::fromUtf8("系统");
-    if (id == QLatin1String("inbox"))   return QString::fromUtf8("应用安装");
+    if (id == QLatin1String("system"))   return QString::fromUtf8("系统");
+    if (id == QLatin1String("inbox"))    return QString::fromUtf8("应用安装");
+    if (id == QLatin1String("settings")) return QString::fromUtf8("设置");
     return id;
 }
 
@@ -587,6 +590,34 @@ QString resolveInstallerBinary()
     if (QFile::exists(QString::fromLatin1(kInstallerUser)))
         return QString::fromLatin1(kInstallerUser);
     return QString::fromLatin1(kInstallerApp);
+}
+
+bool hkReadVehicleShmStatic(HkVehicleShm &out)
+{
+    std::memset(&out, 0, sizeof(out));
+    const int fd = ::open(HK_VEHICLE_SHM_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat st;
+    if (::fstat(fd, &st) != 0 || st.st_size < 0 ||
+        static_cast<size_t>(st.st_size) < offsetof(HkVehicleShm, valid_mask)) {
+        ::close(fd);
+        return false;
+    }
+    const size_t want = std::min(static_cast<size_t>(st.st_size), sizeof(out));
+    const ssize_t got = ::read(fd, &out, want);
+    ::close(fd);
+    return got == static_cast<ssize_t>(want) &&
+           out.magic == HK_VEHICLE_SHM_MAGIC && out.version == HK_VEHICLE_SHM_VER;
+}
+
+void hkReadGuardShm(HkGuardConfig &cfg)
+{
+    if (!hk_guard_load_shm(&cfg)) hk_guard_default(&cfg);
+}
+
+void hkReadImuCalShm(HkImuCalConfig &cal)
+{
+    if (!hk_imu_cal_load_shm(&cal)) hk_imu_cal_default(&cal);
 }
 
 class HkShellHost : public QObject
@@ -939,6 +970,33 @@ private:
 
     bool handleMenuKey(char ch)
     {
+        const bool inSettings = (catIds_.value(cat_) == QLatin1String("settings"));
+        if (inSettings && zone_ == ZoneList) {
+            if (ch == 'U') {
+                row_ = (row_ + 5 - 1) % 5;
+                notice_.clear();
+                return true;
+            }
+            if (ch == 'D') {
+                row_ = (row_ + 1) % 5;
+                notice_.clear();
+                return true;
+            }
+            if (ch == 'S' || ch == 'L') {
+                triggerSettingsRow(row_, 0);
+                return true;
+            }
+            if (ch == '<') {
+                if (row_ >= 1 && row_ <= 3) triggerSettingsRow(row_, -1);
+                else zone_ = ZoneCategory;
+                return true;
+            }
+            if (ch == '>') {
+                if (row_ >= 1 && row_ <= 3) triggerSettingsRow(row_, +1);
+                else triggerSettingsRow(row_, 0);
+                return true;
+            }
+        }
         if (ch == 'B' || ch == '<') {
             if (zone_ == ZoneManage) {
                 zone_ = ZoneList;
@@ -963,6 +1021,80 @@ private:
         return true;
     }
 
+    void triggerSettingsRow(int row, int dir /* 0=toggle/exec, -1=left, +1=right */)
+    {
+        noticeIsWarn_ = false;
+        noticeOk_ = true;
+        if (row == 0) {
+            if (dir != 0) return; // left/right must not start IMU calibration
+            HkImuCalConfig cal;
+            if (!hk_imu_cal_load_shm(&cal)) {
+                if (!hk_imu_cal_load_nand(&cal)) hk_imu_cal_default(&cal);
+            }
+            ++cal.calibrate_req_seq;
+            hk_imu_cal_write_shm(&cal);
+            imuCalPollLeft_ = 3;
+            if (!imuCalTimerId_) imuCalTimerId_ = startTimer(500);
+            HkVehicleShm vh;
+            const bool online = hkReadVehicleShmStatic(vh) &&
+                                ((vh.flags & HK_VFLAG_IMU_ONLINE) != 0u);
+            notice_ = online ? QString::fromUtf8("正在采集 1.5 秒水平零点，请保持车身静止...")
+                             : QString::fromUtf8("已发送标定请求（当前未检测到 IMU 数据流）");
+            noticeIsWarn_ = !online;
+            noticeOk_ = online;
+        } else if (row == 1) {
+            HkGuardConfig cfg;
+            hkReadGuardShm(cfg);
+            cfg.imu_turn_reset_enable = cfg.imu_turn_reset_enable ? 0u : 1u;
+            ++cfg.flush_txt_seq;
+            hk_guard_save_all(&cfg);
+            notice_ = cfg.imu_turn_reset_enable
+                ? QString::fromUtf8("已开启 IMU 转向灯回正")
+                : QString::fromUtf8("已关闭 IMU 转向灯回正");
+        } else if (row == 2) {
+            HkGuardConfig cfg;
+            hkReadGuardShm(cfg);
+            cfg.charge_guard_enable = cfg.charge_guard_enable ? 0u : 1u;
+            ++cfg.flush_txt_seq;
+            hk_guard_save_all(&cfg);
+            notice_ = cfg.charge_guard_enable
+                ? QString::fromUtf8("已开启行驶充电动画保护")
+                : QString::fromUtf8("已关闭行驶充电动画保护");
+        } else if (row == 3) {
+            HkGuardConfig cfg;
+            hkReadGuardShm(cfg);
+            cfg.wallpaper_enable = cfg.wallpaper_enable ? 0u : 1u;
+            ++cfg.flush_txt_seq;
+            hk_guard_save_all(&cfg);
+            const bool active = glass_.sync(QString::fromLatin1(kHaruKazeRoot),
+                                            cfg.wallpaper_enable != 0u);
+            if (!cfg.wallpaper_enable) {
+                notice_ = QString::fromUtf8("已关闭自定义壁纸，恢复纯黑高对比背景");
+            } else if (active) {
+                notice_ = QString::fromUtf8("已启用自定义壁纸与 Material You 毛玻璃");
+            } else {
+                notice_ = QString::fromUtf8("已开启开关：请放置 harukaze/wallpaper.jpg 或 .png");
+                noticeIsWarn_ = true;
+                noticeOk_ = false;
+            }
+        } else if (row == 4) {
+            if (dir != 0) return;
+            HkVehicleShm vh;
+            const bool vok = hkReadVehicleShmStatic(vh);
+            if (vok && hk_vehicle_write_txt_atomic(&vh)) {
+                notice_ = QString::fromUtf8("已导出快照至 harukaze/hk-vehicle.txt");
+            } else {
+                HkGuardConfig cfg;
+                hkReadGuardShm(cfg);
+                ++cfg.flush_txt_seq;
+                hk_guard_save_all(&cfg);
+                notice_ = QString::fromUtf8("已请求刷新 harukaze/hk-vehicle.txt");
+                noticeIsWarn_ = !vok;
+                noticeOk_ = vok;
+            }
+        }
+    }
+
     void timerEvent(QTimerEvent *event) override
     {
         const int tid = event->timerId();
@@ -979,6 +1111,33 @@ private:
                 ::kill(-pid, SIGKILL);
                 ::kill(pid, SIGKILL);
             }
+            return;
+        }
+        if (imuCalTimerId_ && tid == imuCalTimerId_) {
+            if (!hiddenIdle_) {
+                HkImuCalConfig cal;
+                hkReadImuCalShm(cal);
+                if (imuCalPollLeft_ <= 1) {
+                    killTimer(imuCalTimerId_);
+                    imuCalTimerId_ = 0;
+                    imuCalPollLeft_ = 0;
+                    noticeOk_ = cal.calibrated != 0;
+                    notice_ = cal.calibrated ? QString::fromUtf8("IMU 水平零点校准完成")
+                                             : QString::fromUtf8("IMU 标定已请求，等待传感器数据");
+                    noticeIsWarn_ = !noticeOk_;
+                } else {
+                    --imuCalPollLeft_;
+                    notice_ = QString::fromUtf8("IMU 标定采集中...");
+                }
+                if (activeForegroundAppIndex() < 0) renderShellFrame(true);
+            } else if (imuCalPollLeft_ <= 1) {
+                killTimer(imuCalTimerId_);
+                imuCalTimerId_ = 0;
+                imuCalPollLeft_ = 0;
+            } else {
+                --imuCalPollLeft_;
+            }
+            publishBridgeState();
             return;
         }
         if (tid != tickTimerId_) return;
@@ -1057,8 +1216,11 @@ private:
 
         // Background telemetry & hot-reload watch (every ~1s)
         // No NAND / inbox / state polling while a child app owns the screen.
+        const QString activeCat = catIds_.value(cat_);
+        const bool systemCategoryActive = (activeCat == QLatin1String("system") ||
+                                           activeCat == QLatin1String("settings"));
         if (fgIdx < 0) bgAccumMs_ += kIdleTickMs;
-        if (fgIdx < 0 && bgAccumMs_ >= 1000) {
+        if (fgIdx < 0 && bgAccumMs_ >= 1000 && !systemCategoryActive) {
             bgAccumMs_ = 0;
             ++telemetryTick_;
 
@@ -1140,7 +1302,11 @@ private:
         QPainter p(&backBuf_);
         p.setRenderHint(QPainter::Antialiasing, true);
         p.setRenderHint(QPainter::SmoothPixmapTransform, true);
-        p.fillRect(0, 0, kScreenW, kSafeH, QColor(0, 0, 0));
+
+        HkGuardConfig renderGuard;
+        hkReadGuardShm(renderGuard);
+        glass_.sync(QString::fromLatin1(kHaruKazeRoot), renderGuard.wallpaper_enable != 0u);
+        glass_.paintBackdrop(p, backBuf_);
 
         const QString fontFamily = QString::fromUtf8("Alibaba PuHuiTi");
         // Pixel sizes: independent of the QPA screen DPI (offscreen vs directfb).
@@ -1151,12 +1317,8 @@ private:
         const QFont hintFont  = makePxFont(fontFamily, 12);
         const QColor sakura(235, 128, 158);
 
-        // 1. Left Rail (x = 0..216, y = 0..456 in viewport coordinates)
-        p.setPen(QColor(72, 74, 82));
-        p.drawLine(0, 0, kListEnd, 0);
-        p.drawLine(0, kSafeH - 1, kListEnd, kSafeH - 1);
-        p.drawLine(kRailW, 0, kRailW, kSafeH);
-
+        // 1. Left Rail (x = 0..216) — no divider lines; zones separate by
+        // background tone and capsule whitespace only.
         p.drawImage(QRect(12, 8, 32, 32), brandImg_);
         p.setPen(Qt::white);
         p.setFont(midFont);
@@ -1176,137 +1338,123 @@ private:
         const int firstCategory = qMax(0, cat_ - 5);
         for (int i = firstCategory; i < catIds_.size() && i < firstCategory + 6; ++i) {
             const int itemTop = 71 + (i - firstCategory) * 54;
-            const QRect box(8, itemTop, kRailW - 16, 46);
+            const QRect catRect(12, itemTop, 192, 44);
             const QString cid = catIds_.at(i);
-            const int cnt = itemCountForCat(cid);
             const bool isCur = (i == cat_);
 
-            if (isCur && zone_ == ZoneCategory) {
-                QPainterPath bp;
-                bp.addRoundedRect(QRectF(box), 6.0, 6.0);
-                p.fillPath(bp, QColor(255, 255, 255));
-                p.fillRect(QRect(box.left(), box.top() + 8, 4, box.height() - 16), sakura);
-                p.setPen(QColor(0, 0, 0));
-            } else if (isCur) {
-                QPainterPath bp;
-                bp.addRoundedRect(QRectF(box), 6.0, 6.0);
-                p.fillPath(bp, QColor(40, 42, 50));
-                p.fillRect(QRect(box.left(), box.top() + 8, 4, box.height() - 16), sakura);
-                p.setPen(QColor(255, 255, 255));
-            } else {
-                p.setPen(QColor(152, 154, 162));
+            if (isCur) {
+                glass_.paintFocusCapsule(p, catRect, /*primaryFocus=*/(zone_ == ZoneCategory), 22.0);
             }
 
             p.setFont(midFont);
-            const QString label = fmMid.elidedText(catNames_.at(i), Qt::ElideRight, box.width() - 56);
-            p.drawText(QRect(box.left() + 14, box.top(), box.width() - 54, box.height()),
+            p.setPen(glass_.itemTitleColor(isCur, zone_ == ZoneCategory));
+            const QString label = fmMid.elidedText(catNames_.at(i), Qt::ElideRight,
+                                                   catRect.width() - (cid == QLatin1String("settings") ? 24 : 56));
+            p.drawText(QRect(catRect.left() + 14, catRect.top(),
+                             catRect.width() - (cid == QLatin1String("settings") ? 26 : 54), catRect.height()),
                        Qt::AlignLeft | Qt::AlignVCenter, label);
 
-            p.setFont(smallFont);
-            if (isCur && zone_ == ZoneCategory) p.setPen(QColor(90, 90, 96));
-            else if (isCur) p.setPen(QColor(190, 192, 200));
-            else p.setPen(QColor(105, 108, 116));
-            p.drawText(QRect(box.right() - 40, box.top(), 30, box.height()),
-                       Qt::AlignRight | Qt::AlignVCenter, QString::number(cnt));
+            // The built-in "settings" tab stays clean: no numeric badge.
+            if (cid != QLatin1String("settings")) {
+                p.setFont(smallFont);
+                p.setPen(glass_.itemSubColor(isCur, zone_ == ZoneCategory));
+                p.drawText(QRect(catRect.right() - 40, catRect.top(), 30, catRect.height()),
+                           Qt::AlignRight | Qt::AlignVCenter, QString::number(itemCountForCat(cid)));
+            }
         }
 
-        // 2. Middle List (x = 216..616)
+        // 2. Middle List — Android TV style: no table header, no number column.
         const QString curCat = catIds_.value(cat_);
         const bool isInbox = (curCat == QLatin1String("inbox"));
+        const bool isSettings = (curCat == QLatin1String("settings"));
         const int totalVis = itemCountForCat(curCat);
         const bool inboxOverviewMode = isInbox && (zone_ == ZoneCategory || inbox_.isEmpty());
 
-        p.setFont(smallFont);
-        p.setPen(QColor(148, 150, 158));
-        p.drawText(QRect(kRailW + 22, 6, 36, 26), Qt::AlignLeft | Qt::AlignVCenter, QString::fromLatin1("#"));
-        p.drawText(QRect(kRailW + 64, 6, 210, 26), Qt::AlignLeft | Qt::AlignVCenter,
-                   isInbox ? QString::fromUtf8("安装包 (inbox)") : QString::fromUtf8("应用列表"));
-        p.drawText(QRect(kListEnd - 124, 6, 112, 26), Qt::AlignRight | Qt::AlignVCenter,
-                   (!inboxOverviewMode && totalVis > kMaxVisibleRows)
-                       ? QString::fromLatin1("%1/%2").arg(row_ + 1).arg(totalVis)
-                       : QString::fromUtf8("状态"));
-
-        if (totalVis == 0) {
-            p.setFont(midFont);
-            p.setPen(QColor(138, 140, 148));
-            p.drawText(QRect(kRailW + 24, 56, kListEnd - kRailW - 36, 44),
-                       Qt::AlignLeft | Qt::AlignVCenter,
-                       isInbox ? QString::fromUtf8("（收件箱暂无 .hkp 安装包）")
-                               : QString::fromUtf8("（该分类暂无已安装应用）"));
+        HkGuardConfig sysGuard;
+        HkImuCalConfig sysImu;
+        HkVehicleShm vehSnap;
+        const bool hasVehSnap = hkReadVehicleShmStatic(vehSnap);
+        if (isSettings) {
+            hkReadGuardShm(sysGuard);
+            hkReadImuCalShm(sysImu);
+            // Settings page is fully owned by the Android-TV list renderer.
+            hk_ui086::paintAndroidTvSettingsList(
+                p, fontFamily, row_,
+                /*listHasFocus=*/(zone_ == ZoneList),
+                /*showSelection=*/(zone_ != ZoneCategory),
+                /*imuCalibrating=*/(imuCalPollLeft_ > 0),
+                sysGuard, sysImu,
+                hasVehSnap ? &vehSnap : nullptr,
+                glass_);
         } else {
-            int firstRow = 0;
-            if (!inboxOverviewMode && totalVis > kMaxVisibleRows) {
-                firstRow = row_ - (kMaxVisibleRows / 2);
-                if (firstRow < 0) firstRow = 0;
-                if (firstRow > totalVis - kMaxVisibleRows) firstRow = totalVis - kMaxVisibleRows;
-            }
-            const int endRow = qMin(totalVis, firstRow + kMaxVisibleRows);
+            // Clean category title at x=236, y=14, 22px bold (no # / state header).
+            p.setFont(titleFont);
+            p.setPen(QColor(244, 247, 252));
+            p.drawText(QRect(236, 14, 360, 32), Qt::AlignLeft | Qt::AlignVCenter,
+                       categoryDisplayName(curCat));
 
-            QList<int> catAppIndices;
-            if (!isInbox) {
-                for (int i = 0; i < apps_.size(); ++i)
-                    if (apps_[i].category == curCat) catAppIndices.append(i);
-            }
-
-            for (int visIdx = firstRow; visIdx < endRow; ++visIdx) {
-                const int slot = visIdx - firstRow;
-                const int rowTop = 38 + slot * 54;
-                const QRect rowBox(kRailW + 12, rowTop, kListEnd - (kRailW + 12), 46);
-                const bool sel = (!inboxOverviewMode) && (visIdx == row_);
-                const bool activeFocus = sel && (zone_ == ZoneList || zone_ == ZoneManage);
-
-                if (activeFocus) {
-                    QPainterPath rp;
-                    rp.addRoundedRect(QRectF(rowBox), 6.0, 6.0);
-                    p.fillPath(rp, QColor(255, 255, 255));
-                    p.fillRect(QRect(rowBox.left(), rowBox.top() + 8, 4, rowBox.height() - 16), sakura);
-                    p.setPen(QColor(0, 0, 0));
-                } else if (sel) {
-                    QPainterPath rp;
-                    rp.addRoundedRect(QRectF(rowBox), 6.0, 6.0);
-                    p.fillPath(rp, QColor(32, 34, 42));
-                    p.setPen(QColor(84, 88, 98));
-                    p.drawPath(rp);
-                    p.setPen(QColor(255, 255, 255));
-                } else {
-                    p.setPen(QColor(240, 240, 244));
-                }
-
-                QString rowName, stText;
-                if (isInbox) {
-                    const InboxPkg &pkg = inbox_.at(visIdx);
-                    rowName = pkg.name;
-                    stText = inboxStatusLabel(pkg);
-                } else {
-                    const AppItem &app = apps_.at(catAppIndices.at(visIdx));
-                    rowName = app.name;
-                    if (app.running) stText = QString::fromUtf8("运行中");
-                    else if (app.launched) {
-                        stText = (app.exitStatus == kExitZeeLinkNoFrame)
-                            ? QString::fromUtf8("未进入画面")
-                            : (app.exitedOk ? QString::fromUtf8("已完成")
-                                            : QString::fromUtf8("异常(%1)").arg(app.exitStatus));
-                    }
-                }
-
+            if (totalVis == 0) {
                 p.setFont(midFont);
-                p.drawText(QRect(kRailW + 24, rowTop, 36, 46),
-                           Qt::AlignLeft | Qt::AlignVCenter, QString::number(visIdx + 1));
-                p.drawText(QRect(kRailW + 64, rowTop, 218, 46),
-                           Qt::AlignLeft | Qt::AlignVCenter, fmMid.elidedText(rowName, Qt::ElideRight, 214));
+                p.setPen(QColor(138, 140, 148));
+                p.drawText(QRect(236, 60, kListEnd - 236 - 20, 44),
+                           Qt::AlignLeft | Qt::AlignVCenter,
+                           isInbox ? QString::fromUtf8("（收件箱暂无 .hkp 安装包）")
+                                   : QString::fromUtf8("（该分类暂无已安装应用）"));
+            } else {
+                int firstRow = 0;
+                if (!inboxOverviewMode && totalVis > kMaxVisibleRows) {
+                    firstRow = row_ - (kMaxVisibleRows / 2);
+                    if (firstRow < 0) firstRow = 0;
+                    if (firstRow > totalVis - kMaxVisibleRows) firstRow = totalVis - kMaxVisibleRows;
+                }
+                const int endRow = qMin(totalVis, firstRow + kMaxVisibleRows);
 
-                if (!stText.isEmpty()) {
-                    p.setFont(smallFont);
-                    if (!activeFocus) {
-                        if (stText == QString::fromUtf8("降级版本") || stText == QString::fromUtf8("框架降级"))
-                            p.setPen(QColor(255, 168, 76));
-                        else if (stText == QString::fromUtf8("待重启") || stText == QString::fromUtf8("框架更新"))
-                            p.setPen(QColor(255, 204, 77));
-                        else
-                            p.setPen(QColor(170, 174, 184));
+                QList<int> catAppIndices;
+                if (!isInbox) {
+                    for (int i = 0; i < apps_.size(); ++i)
+                        if (apps_[i].category == curCat) catAppIndices.append(i);
+                }
+
+                for (int visIdx = firstRow; visIdx < endRow; ++visIdx) {
+                    const int slot = visIdx - firstRow;
+                    const int rowTop = 56 + slot * 54;
+                    const QRect rowBox(228, rowTop, kListEnd - 228 - 12, 46);
+                    const bool sel = (!inboxOverviewMode) && (visIdx == row_);
+                    const bool activeFocus = sel && (zone_ == ZoneList || zone_ == ZoneManage);
+
+                    if (sel) {
+                        glass_.paintFocusCapsule(p, rowBox, activeFocus, 14.0);
                     }
-                    p.drawText(QRect(kListEnd - 120, rowTop, 108, 46),
-                               Qt::AlignRight | Qt::AlignVCenter, stText);
+
+                    QString rowName, stText;
+                    if (isInbox) {
+                        const InboxPkg &pkg = inbox_.at(visIdx);
+                        rowName = pkg.name;
+                        stText = inboxStatusLabel(pkg);
+                    } else {
+                        const AppItem &app = apps_.at(catAppIndices.at(visIdx));
+                        rowName = app.name;
+                        if (app.running) stText = QString::fromUtf8("运行中");
+                        else if (app.launched) {
+                            stText = (app.exitStatus == kExitZeeLinkNoFrame)
+                                ? QString::fromUtf8("未进入画面")
+                                : (app.exitedOk ? QString::fromUtf8("已完成")
+                                                : QString::fromUtf8("异常(%1)").arg(app.exitStatus));
+                        }
+                    }
+
+                    p.setFont(midFont);
+                    p.setPen(glass_.itemTitleColor(sel, activeFocus));
+                    p.drawText(QRect(rowBox.left() + 20, rowTop, rowBox.width() - 140, 46),
+                               Qt::AlignLeft | Qt::AlignVCenter,
+                               fmMid.elidedText(rowName, Qt::ElideRight, rowBox.width() - 144));
+
+                    if (!stText.isEmpty()) {
+                        p.setFont(smallFont);
+                        p.setPen(glass_.itemSubColor(sel, activeFocus));
+                        p.drawText(QRect(rowBox.right() - 128, rowTop, 118, 46),
+                                   Qt::AlignRight | Qt::AlignVCenter, stText);
+                    }
                 }
             }
         }
@@ -1315,18 +1463,36 @@ private:
         const QRect cardRect(kCardX, 0, kCardW, kSafeH);
         if (inboxOverviewMode && zone_ != ZoneManage) {
             paintInboxOverviewCard(p, cardRect, titleFont, bodyFont, hintFont);
+        } else if (isSettings && zone_ != ZoneManage) {
+            hk_ui086::paintSettingsDetailCard(
+                p, fontFamily, kRuntimeVersion, row_,
+                /*imuCalibrating=*/(imuCalPollLeft_ > 0),
+                sysGuard, sysImu,
+                hasVehSnap ? &vehSnap : nullptr,
+                glass_);
         } else if (zone_ != ZoneManage && paintApplicationTheme(p, cardRect, isInbox, bodyFont)) {
             // Custom app card theme rendered
         } else {
-            QPainterPath cardPath;
-            cardPath.addRoundedRect(QRectF(cardRect), 10.0, 10.0);
-            p.fillPath(cardPath, QColor(255, 255, 255));
+            glass_.paintSurfaceCard(p, QRect(624, 0, 388, 456), 24.0);
             if (zone_ == ZoneManage) {
                 paintManageCard(p, titleFont, midFont, bodyFont, hintFont, sakura);
             } else {
                 paintDetailCard(p, isInbox, titleFont, bodyFont, hintFont, sakura);
             }
         }
+
+        // Global footer: factory-style guide on the left, isolated notice on
+        // the right. No card paints its own bottom strip any more.
+        QString footerNotice = notice_;
+        bool footerWarn = noticeIsWarn_ || !noticeOk_;
+        if (footerNotice.isEmpty() && !pendingRebootVer_.isEmpty()) {
+            footerNotice = QString::fromUtf8("框架已更新至 v%1，请重启仪表应用更改").arg(pendingRebootVer_);
+            footerWarn = true;
+        }
+        hk_ui086::paintGlobalFooterBar(
+            p, fontFamily,
+            hk_ui086::buildFactoryGuideText(static_cast<int>(zone_), curCat),
+            footerNotice, footerWarn, glass_);
         p.end();
 
         // Publish: odd write-seq -> single memcpy -> frame counter -> even write-seq
@@ -1362,11 +1528,8 @@ private:
     void paintInboxOverviewCard(QPainter &p, const QRect &cardRect,
                                 const QFont &titleFont, const QFont &bodyFont, const QFont &hintFont)
     {
-        QPainterPath cardPath;
-        cardPath.addRoundedRect(QRectF(cardRect).adjusted(1.0, 1.0, -1.0, -1.0), 10.0, 10.0);
-        p.fillPath(cardPath, QColor(0, 0, 0));
-        p.setPen(QPen(QColor(255, 255, 255), 2.0));
-        p.drawPath(cardPath);
+        Q_UNUSED(cardRect);
+        glass_.paintSurfaceCard(p, QRect(624, 0, 388, 456), 24.0);
 
         const QRect logoRect(kCardX + (kCardW - 112) / 2, 18, 112, 112);
         if (!sleddingImg_.isNull()) p.drawImage(logoRect, sleddingImg_);
@@ -1451,34 +1614,6 @@ private:
                    Qt::AlignLeft | Qt::AlignVCenter,
                    QString::fromUtf8("专有通道：%1:%2（避开 SSH 22）").arg(p2pIp_).arg(int(kHkdPort)));
 
-        const QString effNotice = !notice_.isEmpty() ? notice_
-            : (!pendingRebootVer_.isEmpty()
-               ? QString::fromUtf8("框架更新 v%1 已就绪，请重启仪表应用更改").arg(pendingRebootVer_)
-               : QString());
-        if (!effNotice.isEmpty()) {
-            const bool isPendingHint = notice_.isEmpty() && !pendingRebootVer_.isEmpty();
-            const QRect banner(kCardX + 20, kSafeH - 70, kCardW - 40, 26);
-            QPainterPath bp;
-            bp.addRoundedRect(QRectF(banner), 6.0, 6.0);
-            if (isPendingHint) {
-                p.fillPath(bp, QColor(68, 50, 14));
-                p.setPen(QColor(255, 214, 102));
-            } else {
-                p.fillPath(bp, noticeOk_ ? QColor(20, 62, 42) : QColor(72, 24, 32));
-                p.setPen(noticeOk_ ? QColor(124, 242, 172) : QColor(255, 146, 158));
-            }
-            p.setFont(hintFont);
-            p.drawText(QRect(banner.left() + 10, banner.top(), banner.width() - 20, banner.height()),
-                       Qt::AlignHCenter | Qt::AlignVCenter,
-                       QFontMetrics(hintFont).elidedText(effNotice, Qt::ElideRight, banner.width() - 20));
-        }
-
-        p.setFont(hintFont);
-        p.setPen(QColor(232, 234, 240));
-        p.drawText(QRect(kCardX + 18, kSafeH - 34, kCardW - 36, 24),
-                   Qt::AlignLeft | Qt::AlignVCenter,
-                   inbox_.isEmpty() ? QString::fromUtf8("等待无线推送 .hkp  Back返回仪表")
-                                    : QString::fromUtf8("按下Set选择收件箱安装包  Back返回仪表"));
     }
 
     void paintAppIcon(QPainter &p, const QRect &iconRect, double radius,
@@ -1549,8 +1684,16 @@ private:
             cardTheme_ = AppCardTheme::decode(data, *asset);
         }
         if (cardTheme_.isNull()) return false;
-        p.fillRect(rect, QColor(17, 10, 14));
-        p.drawImage(rect, cardTheme_);
+        const QRect surface(626, 12, 382, 396);
+        p.save();
+        p.setRenderHint(QPainter::Antialiasing, true);
+        QPainterPath clipPath;
+        clipPath.addRoundedRect(QRectF(surface), 24.0, 24.0);
+        p.setClipPath(clipPath);
+        p.fillRect(surface, QColor(17, 10, 14));
+        p.drawImage(surface, cardTheme_, QRect(0, 0, cardTheme_.width(),
+                    qMin(cardTheme_.height(), surface.height())));
+        p.restore();
         const QString dgTheme = (isInbox && notice_.isEmpty()) ? inboxDowngradeNote(row_) : QString();
         if (!dgTheme.isEmpty()) {
             const QRect banner(rect.left() + 10, rect.bottom() - 64, rect.width() - 20, 25);
@@ -1560,14 +1703,6 @@ private:
             const QRect label = banner.adjusted(8, 0, -8, 0);
             p.drawText(label, Qt::AlignLeft | Qt::AlignVCenter,
                        QFontMetrics(bodyFont).elidedText(dgTheme, Qt::ElideRight, label.width()));
-        } else if (!notice_.isEmpty() && !noticeOk_) {
-            const QRect banner(rect.left() + 10, rect.bottom() - 64, rect.width() - 20, 25);
-            p.fillRect(banner, QColor(42, 12, 20, 245));
-            p.setFont(bodyFont);
-            p.setPen(QColor(255, 193, 201));
-            const QRect label = banner.adjusted(8, 0, -8, 0);
-            p.drawText(label, Qt::AlignLeft | Qt::AlignVCenter,
-                       QFontMetrics(bodyFont).elidedText(notice_, Qt::ElideRight, label.width()));
         }
         return true;
     }
@@ -1586,13 +1721,13 @@ private:
                          pkg.name, sakura);
 
             p.setFont(titleFont);
-            p.setPen(QColor(0, 0, 0));
+            p.setPen(QColor(244, 247, 252));
             p.drawText(QRect(kCardX + 16, 202, kCardW - 32, 38),
                        Qt::AlignHCenter | Qt::AlignVCenter,
                        fmTitle.elidedText(pkg.name, Qt::ElideRight, kCardW - 32));
 
             p.setFont(bodyFont);
-            p.setPen(QColor(34, 34, 34));
+            p.setPen(QColor(180, 192, 212));
             const QString desc = !pkg.description.isEmpty() ? pkg.description
                 : (isRuntime ? QString::fromUtf8("HaruKaze 运行时框架更新包（当前运行 v%1）").arg(QLatin1String(kRuntimeVersion))
                              : QString::fromUtf8("待安装应用包：%1").arg(pkg.fileName));
@@ -1610,7 +1745,7 @@ private:
                        QFontMetrics(bodyFont).elidedText(verLine, Qt::ElideRight, kCardW - 40));
 
             p.setFont(hintFont);
-            p.setPen(QColor(110, 112, 120));
+            p.setPen(QColor(160, 172, 192));
             p.drawText(QRect(kCardX + 20, 330, kCardW - 40, 22), Qt::AlignHCenter | Qt::AlignVCenter,
                        QFontMetrics(hintFont).elidedText(pkg.fileName, Qt::ElideMiddle, kCardW - 40));
         } else if (!isInbox && selectedApp() >= 0) {
@@ -1618,13 +1753,13 @@ private:
             paintAppIcon(p, iconRect, 28.0, app.iconImg, app.name, sakura);
 
             p.setFont(titleFont);
-            p.setPen(QColor(0, 0, 0));
+            p.setPen(QColor(244, 247, 252));
             p.drawText(QRect(kCardX + 16, 202, kCardW - 32, 38),
                        Qt::AlignHCenter | Qt::AlignVCenter,
                        fmTitle.elidedText(app.name, Qt::ElideRight, kCardW - 32));
 
             p.setFont(bodyFont);
-            p.setPen(QColor(34, 34, 34));
+            p.setPen(QColor(180, 192, 212));
             p.drawText(QRect(kCardX + 24, 248, kCardW - 48, 52),
                        Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
                        app.description.isEmpty() ? QString::fromUtf8("暂无应用说明") : app.description);
@@ -1637,56 +1772,16 @@ private:
         } else {
             paintAppIcon(p, iconRect, 28.0, QImage(), QString::fromLatin1("H"), sakura);
             p.setFont(titleFont);
-            p.setPen(QColor(0, 0, 0));
+            p.setPen(QColor(244, 247, 252));
             p.drawText(QRect(kCardX + 16, 202, kCardW - 32, 38), Qt::AlignHCenter | Qt::AlignVCenter,
                        QString::fromLatin1("HaruKaze v") + QLatin1String(kRuntimeVersion));
             p.setFont(bodyFont);
-            p.setPen(QColor(100, 100, 106));
+            p.setPen(QColor(180, 192, 212));
             p.drawText(QRect(kCardX + 24, 252, kCardW - 48, 52),
                        Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
                        QString::fromUtf8("当前分类暂无已安装应用，可前往「应用安装」推送或安装 .hkp 包。"));
         }
 
-        const QString dgNote = (isInbox && notice_.isEmpty()) ? inboxDowngradeNote(row_) : QString();
-        const QString effNotice = !notice_.isEmpty() ? notice_
-            : (!dgNote.isEmpty() ? dgNote
-               : (!pendingRebootVer_.isEmpty()
-                  ? QString::fromUtf8("框架已更新至 v%1，请重启仪表应用更改").arg(pendingRebootVer_)
-                  : QString()));
-        if (!effNotice.isEmpty()) {
-            const bool isDowngradeWarn = !dgNote.isEmpty();
-            const bool isPendingHint = notice_.isEmpty() && dgNote.isEmpty() && !pendingRebootVer_.isEmpty();
-            const QRect banner(kCardX + 20, kSafeH - 72, kCardW - 40, 28);
-            QPainterPath bp;
-            bp.addRoundedRect(QRectF(banner), 6.0, 6.0);
-            if (isDowngradeWarn) {
-                p.fillPath(bp, QColor(255, 232, 204));
-                p.setPen(QColor(176, 60, 12));
-            } else if (isPendingHint) {
-                p.fillPath(bp, QColor(254, 243, 199));
-                p.setPen(QColor(146, 64, 14));
-            } else {
-                p.fillPath(bp, noticeOk_ ? QColor(232, 247, 238) : QColor(253, 236, 238));
-                p.setPen(noticeOk_ ? QColor(16, 118, 60) : QColor(196, 36, 48));
-            }
-            p.setFont(hintFont);
-            p.drawText(QRect(banner.left() + 10, banner.top(), banner.width() - 20, banner.height()),
-                       Qt::AlignHCenter | Qt::AlignVCenter,
-                       QFontMetrics(hintFont).elidedText(effNotice, Qt::ElideRight, banner.width() - 20));
-        }
-
-        p.setFont(hintFont);
-        p.setPen(QColor(24, 24, 28));
-        QString footer;
-        if (zone_ == ZoneCategory) {
-            footer = QString::fromUtf8("按下Set进入列表  Back返回仪表");
-        } else if (isInbox) {
-            footer = QString::fromUtf8("按下Set打开操作菜单  Back返回分类");
-        } else {
-            footer = QString::fromUtf8("按下Set进入  长按Set管理");
-        }
-        p.drawText(QRect(kCardX + 18, kSafeH - 34, kCardW - 36, 24), Qt::AlignLeft | Qt::AlignVCenter,
-                   QFontMetrics(hintFont).elidedText(footer, Qt::ElideRight, kCardW - 36));
     }
 
     void paintManageCard(QPainter &p, const QFont &titleFont, const QFont &midFont,
@@ -1718,16 +1813,13 @@ private:
 
         paintAppIcon(p, QRect(kCardX + 24, 20, 56, 56), 12.0, icon, title, sakura);
         p.setFont(titleFont);
-        p.setPen(QColor(0, 0, 0));
+        p.setPen(QColor(244, 247, 252));
         p.drawText(QRect(kCardX + 94, 18, kCardW - 114, 34), Qt::AlignLeft | Qt::AlignVCenter,
                    QFontMetrics(titleFont).elidedText(title, Qt::ElideRight, kCardW - 114));
         p.setFont(bodyFont);
-        p.setPen(subWarn ? QColor(206, 54, 48) : QColor(100, 102, 110));
+        p.setPen(subWarn ? QColor(255, 150, 150) : QColor(180, 192, 212));
         p.drawText(QRect(kCardX + 94, 52, kCardW - 114, 24), Qt::AlignLeft | Qt::AlignVCenter,
                    QFontMetrics(bodyFont).elidedText(sub, Qt::ElideRight, kCardW - 114));
-
-        p.setPen(QColor(226, 228, 234));
-        p.drawLine(kCardX + 20, 92, kCardX + kCardW - 20, 92);
 
         p.setFont(midFont);
         for (int i = 0; i < manageActions_.size(); ++i) {
@@ -1749,12 +1841,6 @@ private:
                        QFontMetrics(midFont).elidedText(opt.label, Qt::ElideRight, btn.width() - 36));
         }
 
-        p.setFont(hintFont);
-        p.setPen(QColor(60, 62, 70));
-        p.drawText(QRect(kCardX + 18, kSafeH - 34, kCardW - 36, 24),
-                   Qt::AlignLeft | Qt::AlignVCenter,
-                   QFontMetrics(hintFont).elidedText(QString::fromUtf8("上/下选择  按下Set确认  Back取消"),
-                                                     Qt::ElideRight, kCardW - 36));
     }
 
     bool isRuntimePkg(const InboxPkg &pkg) const
@@ -1813,6 +1899,7 @@ private:
     int itemCountForCat(const QString &cid) const
     {
         if (cid == QLatin1String("inbox")) return inbox_.size();
+        if (cid == QLatin1String("settings")) return 5;
         int n = 0;
         for (int i = 0; i < apps_.size(); ++i)
             if (apps_[i].category == cid) ++n;
@@ -1823,10 +1910,12 @@ private:
     {
         const QString curCat = catIds_.value(cat_);
         if (curCat == QLatin1String("inbox")) return -1;
+        if (curCat == QLatin1String("settings")) return -1;
+        int targetRow = row_;
         int seen = 0;
         for (int i = 0; i < apps_.size(); ++i) {
             if (apps_[i].category != curCat) continue;
-            if (seen++ == row_) return i;
+            if (seen++ == targetRow) return i;
         }
         return -1;
     }
@@ -1877,6 +1966,8 @@ private:
         }
         newIds << QString::fromLatin1("inbox");
         newNames << categoryDisplayName(QString::fromLatin1("inbox"));
+        newIds << QString::fromLatin1("settings");
+        newNames << categoryDisplayName(QString::fromLatin1("settings"));
 
         catIds_ = newIds;
         catNames_ = newNames;
@@ -1979,16 +2070,19 @@ private:
             notice_.clear();
             if (catIds_.value(cat_) == QLatin1String("inbox")) refreshTelemetry();
         } else if (ch == 'S' || ch == 'L' || ch == '>') {
-            if (catIds_.value(cat_) == QLatin1String("inbox")) {
+            const QString curCat = catIds_.value(cat_);
+            if (curCat == QLatin1String("inbox")) {
                 for (int i = 0; i < inbox_.size(); ++i) inspectPackageArchive(inbox_[i]);
                 refreshTelemetry();
             }
-            const int vis = itemCountForCat(catIds_.value(cat_));
+            const int vis = itemCountForCat(curCat);
             if (vis > 0) {
                 row_ = 0;
                 zone_ = ZoneList;
                 notice_.clear();
-                if (ch == 'L') openManageMenu();
+                if (ch == 'L' && curCat != QLatin1String("settings")) {
+                    openManageMenu();
+                }
             } else {
                 noticeOk_ = false;
                 notice_ = catIds_.value(cat_) == QLatin1String("inbox")
@@ -2367,10 +2461,14 @@ private:
     int cat_ = 0, row_ = 0, manageIdx_ = 0;
     int inboxParseIdx_ = -1;
     int inboxParseTimerId_ = 0;
+    int imuCalTimerId_ = 0;
+    int imuCalPollLeft_ = 0;
     int pendingKillTimerId_ = 0;
     pid_t pendingKillPid_ = -1;
     QString notice_;
     bool noticeOk_ = true;
+    bool noticeIsWarn_ = false;
+    hk_ui086::WallpaperGlassCache glass_;
     quint64 diskTotal_ = 0, diskUsed_ = 0, diskAvail_ = 0;
     QString p2pIp_, p2pIface_;
     qint64 watchSig_ = 0;

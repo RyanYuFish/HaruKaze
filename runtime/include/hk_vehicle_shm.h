@@ -34,7 +34,12 @@ enum HkVehicleFlags {
     HK_VFLAG_CHARGING       = 1u << 9,
     HK_VFLAG_REGEN_ACTIVE   = 1u << 10,
     HK_VFLAG_CURR_ESTIMATED = 1u << 11,
-    HK_VFLAG_ECU_CAL_APPLIED = 1u << 16 /* Runtime finished ECU power/voltage/speed calibration + P/V current estimate */
+    HK_VFLAG_ECU_CAL_APPLIED = 1u << 16, /* Runtime finished ECU power/voltage/speed calibration + P/V current estimate */
+    HK_VFLAG_CHARGE_GUARD_V2  = 1u << 17, /* riding false-charge filter + parked negative charge current correction */
+    HK_VFLAG_IMU_ONLINE       = 1u << 18, /* sysfs QMI8658 six-axis sensor online */
+    HK_VFLAG_IMU_CALIBRATED   = 1u << 19, /* vehicle body 3D level zero calibration done */
+    HK_VFLAG_TIRE_VALID       = 1u << 20, /* tire pressure/temperature valid */
+    HK_VFLAG_TEMP_VALID_MASK  = 1u << 21  /* -40/-48 C sentinel temperature filter applied */
 };
 
 struct HkVehicleShm {
@@ -103,6 +108,11 @@ struct HkVehicleShm {
     int32_t  raw_acc_stat;     /* +0x11c */
     uint8_t  raw_cfride;       /* +0x1438 */
     uint8_t  reserved[3];
+    uint32_t valid_mask;
+    float imu_roll_deg, imu_pitch_deg, imu_lon_g, imu_lat_g, imu_max_lean_deg;
+    int32_t imu_raw[6];
+    uint16_t pos_angle_raw;
+    uint16_t charge_guard_hits;
 };
 
 static inline bool hk_vehicle_read_snapshot(const HkVehicleShm *shm, HkVehicleShm *out)
@@ -143,6 +153,8 @@ static inline int hk_vehicle_format_txt(const HkVehicleShm *s, char *buf, size_t
         "power=%.1f W (max=%.2f kW) volt=%.1f V curr=%.1f A (%s)\n"
         "soc=%d%% range=%.0f km odo=%.1f km batt12v=%.2f V\n"
         "temp: motor=%d C ctrl=%d C pack=%d C\n"
+        "valid_mask=0x%08x imu: online=%d cal=%d roll=%.2f pitch=%.2f lon=%.3f lat=%.3f max_lean=%.2f raw=[%d,%d,%d,%d,%d,%d]\n"
+        "tire: front=%u kPa/%d C rear=%u kPa/%d C guard_hits=%u\n"
         "trip: dist=%.3f km energy=%.2f Wh regen=%.2f Wh eff=%.1f Wh/km\n"
         "raw_vi1(7xi32): %d, %d, %d, %d, %d, %d, %d\n"
         "raw_trip_tot  : %d, %d, %d, %d, %d, %d\n"
@@ -158,6 +170,9 @@ static inline int hk_vehicle_format_txt(const HkVehicleShm *s, char *buf, size_t
         (s->flags & HK_VFLAG_CURR_ESTIMATED) ? "est=P/V" : "direct",
         s->soc_pct, s->est_range_km, s->odo_km, s->batt_12v_v,
         s->motor_temp_c, s->ctrl_temp_c, s->pack_temp_c,
+        s->valid_mask, !!(s->flags & HK_VFLAG_IMU_ONLINE), !!(s->flags & HK_VFLAG_IMU_CALIBRATED), s->imu_roll_deg, s->imu_pitch_deg, s->imu_lon_g, s->imu_lat_g, s->imu_max_lean_deg,
+        s->imu_raw[0],s->imu_raw[1],s->imu_raw[2],s->imu_raw[3],s->imu_raw[4],s->imu_raw[5],
+        s->front_tire_kpa,s->front_tire_c,s->rear_tire_kpa,s->rear_tire_c,s->charge_guard_hits,
         s->trip_distance_km, s->trip_energy_wh, s->regen_energy_wh, s->trip_wh_per_km,
         s->raw_vi1[0], s->raw_vi1[1], s->raw_vi1[2], s->raw_vi1[3],
         s->raw_vi1[4], s->raw_vi1[5], s->raw_vi1[6],
@@ -174,6 +189,8 @@ static inline int hk_vehicle_format_txt(const HkVehicleShm *s, char *buf, size_t
     hk_vehicle_append_hex(buf, cap, (const uint8_t *)s->raw_lamp, sizeof(s->raw_lamp));
     strncat(buf, "\nraw_tire(40B) : ", cap - strlen(buf) - 1);
     hk_vehicle_append_hex(buf, cap, s->raw_tire, sizeof(s->raw_tire));
+    strncat(buf, "\nraw_charger(32B): ", cap - strlen(buf) - 1);
+    hk_vehicle_append_hex(buf, cap, s->raw_charger, sizeof(s->raw_charger));
     strncat(buf, "\n", cap - strlen(buf) - 1);
     return (int)strlen(buf);
 }
@@ -423,11 +440,11 @@ static inline void hk_ecu_cal_sanitize(HkEcuCalConfig *c)
     c->speed_scale = hk_ecu_clampf(c->speed_scale, 0.500f, 1.500f);
 }
 
-static inline bool hk_ecu_cal_load_nand(HkEcuCalConfig *c)
+static inline bool hk_ecu_cal_load_nand(HkEcuCalConfig *c, uint8_t missing_default = HK_CAL_APT_DUAL)
 {
     if (!c) return false;
     HkEcuCalConfig out;
-    hk_ecu_cal_apply_preset(&out, HK_CAL_APT_DUAL);
+    hk_ecu_cal_apply_preset(&out, missing_default);
     bool loaded = false;
     const int fd = ::open(HK_VCAL_NAND_PATH, O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
@@ -488,7 +505,7 @@ static inline bool hk_ecu_cal_load_nand(HkEcuCalConfig *c)
         }
     }
     if (!loaded) {
-        hk_ecu_cal_apply_preset(&out, HK_CAL_APT_DUAL);
+        hk_ecu_cal_apply_preset(&out, missing_default);
     }
     hk_ecu_cal_sanitize(&out);
     *c = out;
@@ -521,6 +538,318 @@ static inline bool hk_ecu_cal_load_shm(HkEcuCalConfig *c)
         ok = true;
     }
     return ok;
+}
+
+/* -------------------------------------------------------------------------
+ * Lightweight runtime switches & IMU zero-calibration contracts (v0.8.5).
+ * NAND basenames stay <= 15 chars; atomic tmp+rename, never fsync().
+ * ------------------------------------------------------------------------- */
+#define HK_GUARD_NAND_PATH "/media/flash/userdata/harukaze/guard.cfg"
+#define HK_GUARD_NAND_TMP  "/media/flash/userdata/harukaze/.grd.tmp"
+#define HK_GUARD_SHM_PATH  "/tmp/hk-guard.bin"
+#define HK_GUARD_SHM_TMP   "/tmp/.grd.tmp"
+#define HK_GUARD_MAGIC     0x44524748u /* 'HGRD' */
+
+#define HK_IMUCAL_NAND_PATH "/media/flash/userdata/harukaze/imu_cal.cfg"
+#define HK_IMUCAL_NAND_TMP  "/media/flash/userdata/harukaze/.imuc.tmp"
+#define HK_IMUCAL_SHM_PATH  "/tmp/hk-imucal.bin"
+#define HK_IMUCAL_SHM_TMP   "/tmp/.imuc.tmp"
+#define HK_IMUCAL_MAGIC     0x43554d49u /* 'IMUC' */
+
+struct HkGuardConfig {
+    uint32_t magic;
+    uint8_t  charge_guard_enable;    /* default 1 */
+    uint8_t  imu_turn_reset_enable;  /* default 1 */
+    uint8_t  wallpaper_enable;       /* default 1: custom wallpaper + Material You glass */
+    uint8_t  reserved;
+    uint32_t flush_txt_seq;          /* hk-shell increments -> immediate hk-vehicle.txt flush */
+};
+
+struct HkImuCalConfig {
+    uint32_t magic;
+    uint8_t  calibrated;             /* default 0 */
+    uint8_t  reserved[3];
+    uint32_t calibrate_req_seq;      /* hk-shell increments to request 1.5 s calibration */
+    float    mount_pitch_deg;
+    float    mount_roll_deg;
+    float    acc_norm_1g;            /* stationary 1G norm reference */
+    float    gyro_bias[3];
+    float    rot[9];                 /* row-major 3x3 mounting rotation to horizontal body frame */
+};
+
+static inline void hk_guard_default(HkGuardConfig *c)
+{
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+    c->magic = HK_GUARD_MAGIC;
+    c->charge_guard_enable = 1u;
+    c->imu_turn_reset_enable = 1u;
+    c->wallpaper_enable = 1u;
+    c->flush_txt_seq = 0u;
+}
+
+static inline void hk_guard_sanitize(HkGuardConfig *c)
+{
+    if (!c) return;
+    c->magic = HK_GUARD_MAGIC;
+    if (c->charge_guard_enable > 1u) c->charge_guard_enable = 1u;
+    if (c->imu_turn_reset_enable > 1u) c->imu_turn_reset_enable = 1u;
+    if (c->wallpaper_enable > 1u) c->wallpaper_enable = 1u;
+}
+
+static inline void hk_imu_cal_default(HkImuCalConfig *c)
+{
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+    c->magic = HK_IMUCAL_MAGIC;
+    c->calibrated = 0u;
+    c->calibrate_req_seq = 0u;
+    c->rot[0] = 1.0f; c->rot[1] = 0.0f; c->rot[2] = 0.0f;
+    c->rot[3] = 0.0f; c->rot[4] = 1.0f; c->rot[5] = 0.0f;
+    c->rot[6] = 0.0f; c->rot[7] = 0.0f; c->rot[8] = 1.0f;
+}
+
+static inline bool hk_guard_write_shm(const HkGuardConfig *c)
+{
+    if (!c) return false;
+    HkGuardConfig copy = *c;
+    copy.magic = HK_GUARD_MAGIC;
+    return hk_ecu_write_atomic_raw(HK_GUARD_SHM_TMP, HK_GUARD_SHM_PATH,
+                                   &copy, sizeof(copy), false);
+}
+
+static inline bool hk_guard_save_all(const HkGuardConfig *c)
+{
+    if (!c) return false;
+    HkGuardConfig copy = *c;
+    copy.magic = HK_GUARD_MAGIC;
+    char text[256];
+    const int n = snprintf(text, sizeof(text),
+                           "magic=0x%08x\n"
+                           "charge_guard_enable=%u\n"
+                           "imu_turn_reset_enable=%u\n"
+                           "wallpaper_enable=%u\n"
+                           "flush_txt_seq=%u\n",
+                           (unsigned)copy.magic,
+                           (unsigned)copy.charge_guard_enable,
+                           (unsigned)copy.imu_turn_reset_enable,
+                           (unsigned)copy.wallpaper_enable,
+                           (unsigned)copy.flush_txt_seq);
+    bool ok_text = false;
+    if (n > 0 && static_cast<size_t>(n) < sizeof(text)) {
+        ok_text = hk_ecu_write_atomic_raw(HK_GUARD_NAND_TMP, HK_GUARD_NAND_PATH,
+                                          text, static_cast<size_t>(n), true);
+    }
+    const bool ok_shm = hk_guard_write_shm(&copy);
+    return ok_text && ok_shm;
+}
+
+static inline bool hk_guard_parse_text(const char *buf, HkGuardConfig *out)
+{
+    if (!buf || !out) return false;
+    HkGuardConfig tmp;
+    hk_guard_default(&tmp);
+    bool magic_ok = false;
+    char *copy = strdup(buf);
+    if (!copy) return false;
+    char *line = copy;
+    while (*line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        char *cr = strchr(line, '\r');
+        if (cr) *cr = '\0';
+        char *eq = strchr(line, '=');
+        if (eq) {
+            *eq = '\0';
+            const char *key = line;
+            const char *val = eq + 1;
+            if (strcmp(key, "magic") == 0) {
+                magic_ok = (static_cast<uint32_t>(strtoul(val, nullptr, 0)) == HK_GUARD_MAGIC);
+            } else if (strcmp(key, "charge_guard_enable") == 0) {
+                tmp.charge_guard_enable = static_cast<uint8_t>(strtoul(val, nullptr, 0) != 0 ? 1u : 0u);
+            } else if (strcmp(key, "imu_turn_reset_enable") == 0) {
+                tmp.imu_turn_reset_enable = static_cast<uint8_t>(strtoul(val, nullptr, 0) != 0 ? 1u : 0u);
+            } else if (strcmp(key, "wallpaper_enable") == 0) {
+                tmp.wallpaper_enable = static_cast<uint8_t>(strtoul(val, nullptr, 0) != 0 ? 1u : 0u);
+            } else if (strcmp(key, "flush_txt_seq") == 0) {
+                tmp.flush_txt_seq = static_cast<uint32_t>(strtoul(val, nullptr, 0));
+            }
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    free(copy);
+    if (!magic_ok) return false;
+    hk_guard_sanitize(&tmp);
+    *out = tmp;
+    return true;
+}
+
+static inline bool hk_guard_load_nand(HkGuardConfig *c)
+{
+    if (!c) return false;
+    HkGuardConfig out;
+    hk_guard_default(&out);
+    bool loaded = false;
+    const int fd = ::open(HK_GUARD_NAND_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char buf[512];
+        const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+        ::close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            loaded = hk_guard_parse_text(buf, &out);
+        }
+    }
+    if (!loaded) hk_guard_default(&out);
+    hk_guard_sanitize(&out);
+    *c = out;
+    hk_guard_write_shm(c);
+    return loaded;
+}
+
+static inline bool hk_guard_load_shm(HkGuardConfig *c)
+{
+    if (!c) return false;
+    const int fd = ::open(HK_GUARD_SHM_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    HkGuardConfig in;
+    const ssize_t got = ::read(fd, &in, sizeof(in));
+    ::close(fd);
+    if (got != static_cast<ssize_t>(sizeof(in)) || in.magic != HK_GUARD_MAGIC) return false;
+    hk_guard_sanitize(&in);
+    *c = in;
+    return true;
+}
+
+static inline bool hk_imu_cal_write_shm(const HkImuCalConfig *c)
+{
+    if (!c) return false;
+    HkImuCalConfig copy = *c;
+    copy.magic = HK_IMUCAL_MAGIC;
+    return hk_ecu_write_atomic_raw(HK_IMUCAL_SHM_TMP, HK_IMUCAL_SHM_PATH,
+                                   &copy, sizeof(copy), false);
+}
+
+static inline bool hk_imu_cal_save_all(const HkImuCalConfig *c)
+{
+    if (!c) return false;
+    HkImuCalConfig copy = *c;
+    copy.magic = HK_IMUCAL_MAGIC;
+    char text[1024];
+    int n = snprintf(text, sizeof(text),
+                     "magic=0x%08x\n"
+                     "calibrated=%u\n"
+                     "calibrate_req_seq=%u\n"
+                     "mount_pitch_deg=%.7g\n"
+                     "mount_roll_deg=%.7g\n"
+                     "acc_norm_1g=%.7g\n",
+                     (unsigned)copy.magic, (unsigned)copy.calibrated,
+                     (unsigned)copy.calibrate_req_seq,
+                     (double)copy.mount_pitch_deg, (double)copy.mount_roll_deg,
+                     (double)copy.acc_norm_1g);
+    if (n <= 0 || static_cast<size_t>(n) >= sizeof(text)) return false;
+    for (int i = 0; i < 3; ++i) {
+        const int m = snprintf(text + n, sizeof(text) - static_cast<size_t>(n),
+                               "gyro_bias%d=%.7g\n", i, (double)copy.gyro_bias[i]);
+        if (m <= 0 || static_cast<size_t>(n + m) >= sizeof(text)) return false;
+        n += m;
+    }
+    for (int i = 0; i < 9; ++i) {
+        const int m = snprintf(text + n, sizeof(text) - static_cast<size_t>(n),
+                               "rot%d=%.7g\n", i, (double)copy.rot[i]);
+        if (m <= 0 || static_cast<size_t>(n + m) >= sizeof(text)) return false;
+        n += m;
+    }
+    const bool ok_text = hk_ecu_write_atomic_raw(HK_IMUCAL_NAND_TMP, HK_IMUCAL_NAND_PATH,
+                                                 text, static_cast<size_t>(n), true);
+    const bool ok_shm = hk_imu_cal_write_shm(&copy);
+    return ok_text && ok_shm;
+}
+
+static inline bool hk_imu_cal_parse_text(const char *buf, HkImuCalConfig *out)
+{
+    if (!buf || !out) return false;
+    HkImuCalConfig tmp;
+    hk_imu_cal_default(&tmp);
+    bool magic_ok = false;
+    char *copy = strdup(buf);
+    if (!copy) return false;
+    char *line = copy;
+    while (*line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        char *cr = strchr(line, '\r');
+        if (cr) *cr = '\0';
+        char *eq = strchr(line, '=');
+        if (eq) {
+            *eq = '\0';
+            const char *key = line;
+            const char *val = eq + 1;
+            if (strcmp(key, "magic") == 0) {
+                magic_ok = (static_cast<uint32_t>(strtoul(val, nullptr, 0)) == HK_IMUCAL_MAGIC);
+            } else if (strcmp(key, "calibrated") == 0) {
+                tmp.calibrated = static_cast<uint8_t>(strtoul(val, nullptr, 0) != 0 ? 1u : 0u);
+            } else if (strcmp(key, "calibrate_req_seq") == 0) {
+                tmp.calibrate_req_seq = static_cast<uint32_t>(strtoul(val, nullptr, 0));
+            } else if (strcmp(key, "mount_pitch_deg") == 0) {
+                tmp.mount_pitch_deg = static_cast<float>(strtod(val, nullptr));
+            } else if (strcmp(key, "mount_roll_deg") == 0) {
+                tmp.mount_roll_deg = static_cast<float>(strtod(val, nullptr));
+            } else if (strcmp(key, "acc_norm_1g") == 0) {
+                tmp.acc_norm_1g = static_cast<float>(strtod(val, nullptr));
+            } else if (strncmp(key, "gyro_bias", 9) == 0) {
+                const int idx = atoi(key + 9);
+                if (idx >= 0 && idx < 3) tmp.gyro_bias[idx] = static_cast<float>(strtod(val, nullptr));
+            } else if (strncmp(key, "rot", 3) == 0) {
+                const int idx = atoi(key + 3);
+                if (idx >= 0 && idx < 9) tmp.rot[idx] = static_cast<float>(strtod(val, nullptr));
+            }
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    free(copy);
+    if (!magic_ok) return false;
+    tmp.magic = HK_IMUCAL_MAGIC;
+    *out = tmp;
+    return true;
+}
+
+static inline bool hk_imu_cal_load_nand(HkImuCalConfig *c)
+{
+    if (!c) return false;
+    HkImuCalConfig out;
+    hk_imu_cal_default(&out);
+    bool loaded = false;
+    const int fd = ::open(HK_IMUCAL_NAND_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char buf[1024];
+        const ssize_t n = ::read(fd, buf, sizeof(buf) - 1);
+        ::close(fd);
+        if (n > 0) {
+            buf[n] = '\0';
+            loaded = hk_imu_cal_parse_text(buf, &out);
+        }
+    }
+    if (!loaded) hk_imu_cal_default(&out);
+    *c = out;
+    hk_imu_cal_write_shm(c);
+    return loaded;
+}
+
+static inline bool hk_imu_cal_load_shm(HkImuCalConfig *c)
+{
+    if (!c) return false;
+    const int fd = ::open(HK_IMUCAL_SHM_PATH, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    HkImuCalConfig in;
+    const ssize_t got = ::read(fd, &in, sizeof(in));
+    ::close(fd);
+    if (got != static_cast<ssize_t>(sizeof(in)) || in.magic != HK_IMUCAL_MAGIC) return false;
+    in.magic = HK_IMUCAL_MAGIC;
+    *c = in;
+    return true;
 }
 
 /* tmp file + rename; deliberately NO fsync/sync (kernel write-back protects NAND life). */

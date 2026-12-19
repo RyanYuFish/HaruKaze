@@ -6,6 +6,7 @@
 // C++11, no Q_OBJECT / moc / signals-slots, zero zlib/QJson/NAND I/O inside Launcher.
 #include "harukaze_plugin.h"
 #include "hk_bridge_shm.h"
+#include "hk_wall_shm.h"
 #include "hk_vehicle_collector.h"
 
 #include <QtCore/qbytearray.h>
@@ -239,6 +240,7 @@ public:
 protected:
     void showEvent(QShowEvent *) override
     {
+        hk_wall::bridgeHelper().onShow(this, snap_.active_ipc_id);
         showAtMs_ = hk_monotonic_ms();
         faultShown_ = false;
         fbNeedFullPaint_ = true;
@@ -268,6 +270,7 @@ protected:
 
     void hideEvent(QHideEvent *) override
     {
+        hk_wall::bridgeHelper().onHide(this);
         teardownActiveSession(true);
     }
 
@@ -349,6 +352,7 @@ protected:
         if (event->timerId() == startupTimer_) {
             if (isVisible()) {
                 refreshBridgeSnapshot();
+        hk_wall::bridgeHelper().onTick(this, isVisible(), snap_.active_ipc_id);
                 readActiveFb(false);
                 fbNeedFullPaint_ = true;
                 // Async central safe viewport update only; avoid synchronous backing-store
@@ -455,7 +459,17 @@ protected:
         }
     }
 
-    void paintEvent(QPaintEvent *event) override
+    void paintEvent(QPaintEvent *hkPe) override
+    {
+        paintEventBody_(hkPe);
+        const QRect hkDirty = hkPe ? hkPe->rect() : rect();
+        if (hk_wall::bridgeHelper().needsMarginPaint(hkDirty)) {
+            QPainter hkMp(this);
+            hk_wall::bridgeHelper().paintMargins(hkMp, hkDirty, snap_.active_ipc_id);
+        }
+    }
+
+    void paintEventBody_(QPaintEvent *event)
     {
         paintInFlight_ = false;
         if (isShellHealthy() && shellFrameBusy(activeTargetId())) {
