@@ -2,6 +2,7 @@
 #define HK_VEHICLE_COLLECTOR_H
 
 #include "hk_vehicle_shm.h"
+#include "hk_imu_engine.h"
 #include "hk_bridge_shm.h"
 #include "hk_charge_guard.h"
 
@@ -32,7 +33,7 @@ typedef uint8_t  (*FnScalarU8)(void *self);
 typedef uint32_t (*FnScalarU32)(void *self);
 
 static const char *kImuSysfsSensor =
-    "/sys/devices/virtual/misc/qmi8658/qmi8610/sensordata";
+    "/tmp/.hk-legacy-imu-disabled";
 static const char *kImuSysfsInit =
     "/sys/devices/virtual/misc/qmi8658/qmi8610/init_imu";
 
@@ -42,8 +43,9 @@ public:
     explicit Collector(QObject *parent)
         : QObject(parent)
     {
+        isAe7_ = hostIsAe7();
         memset(&cal_, 0, sizeof(cal_));
-        hk_ecu_cal_apply_preset(&cal_, HK_CAL_APT_DUAL);
+        hk_ecu_cal_apply_preset(&cal_, isAe7_ ? HK_CAL_STOCK_1X : HK_CAL_APT_DUAL);
         lastResetTripSeq_ = cal_.reset_trip_seq;
         hk_guard_default(&guard_);
         memset(&imuShared_, 0, sizeof(imuShared_));
@@ -90,8 +92,11 @@ protected:
         if (!shm_) return;
         // 500 ms hot reload of shared configuration mirrors from tmpfs (zero NAND I/O).
         if ((++tickCount_ % 5u) == 0u) {
+            // Before the low-priority writer worker finishes loading NAND config once,
+            // keep the constructor default preset (AE7: STOCK_1X, AE5i: APT_DUAL) so a
+            // stale /tmp mirror can never apply the wrong platform coefficients early.
             HkEcuCalConfig latest = cal_;
-            if (hk_ecu_cal_load_shm(&latest)) {
+            if (calNandReady_ && hk_ecu_cal_load_shm(&latest)) {
                 cal_ = latest;
                 if (cal_.reset_trip_seq != lastResetTripSeq_) {
                     lastResetTripSeq_ = cal_.reset_trip_seq;
@@ -150,18 +155,22 @@ protected:
                            : 0.0;
         lastSampleMs_ = nowMs;
 
-        // --- Decode primary fields (verified against SW.1.01.15 libmcucommodule.so rx handlers) ---
+        // --- Decode primary fields (verified against SW.1.01.15 / AE7 1.00.61 libmcucommodule.so) ---
         const int32_t speedRaw = vi1.i32[0];
         const float rawSpeedKmh = (speedRaw > 0 && speedRaw < 30000)
                                 ? static_cast<float>(speedRaw) * 0.1f : 0.0f;
         const float speedKmh   = rawSpeedKmh * cal_.speed_scale;
-        const float rawPowerW  = static_cast<float>(vi1.i32[1]) * 0.1f - 30000.0f;
+        // AE7 vi1[1]: 1 W/LSB centered at 30000 (30000 = 0 W, -1 = sentinel -> 0 W).
+        // AE5i vi1[1]: 0.1 W/LSB centered at 30000.
+        const float rawPowerW  = isAe7_
+                               ? ((vi1.i32[1] == -1) ? 0.0f : static_cast<float>(vi1.i32[1] - 30000))
+                               : (static_cast<float>(vi1.i32[1]) * 0.1f - 30000.0f);
         const int32_t rpm      = vi1.i32[4];
         const int16_t ctrlTempC = (vi1.i32[5] == 0) ? static_cast<int16_t>(vi1.i32[6]) : 0;
 
-        int32_t rangeRaw = 0, batt12vMv = 0;
-        memcpy(&rangeRaw,  &vi2.u8[8],  4);
-        memcpy(&batt12vMv, &vi2.u8[12], 4);
+        int32_t rangeRaw = 0, batt12vRaw = 0;
+        memcpy(&rangeRaw,    &vi2.u8[8],  4);
+        memcpy(&batt12vRaw,  &vi2.u8[12], 4);
 
         const uint8_t lampB4  = reinterpret_cast<const uint8_t *>(lamp.u32)[4];
         const uint8_t lampB5  = reinterpret_cast<const uint8_t *>(lamp.u32)[5];
@@ -171,15 +180,21 @@ protected:
 
         const bool isReady   = ((lampB4 & 0xC0u) != 0u);
         const bool isReverse = ((lampB12 & 0x0Cu) != 0u);
-        const bool isHold    = ((lampB7 & 0x03u) != 0u) || (vi2.u8[5] != 0u);
+        const bool isHold    = !isAe7_ &&
+                               (((lampB7 & 0x03u) != 0u) || (vi2.u8[5] != 0u));
         uint8_t gear = 0; // 0=P, 1=H, 2=D, 3=R
         if (isReverse) gear = 3;
         else if (isHold) gear = 1;
         else if (vi2.u8[4] == 3 || cfride != 0 || isReady) gear = 2;
-        const bool ridingOrReady = isReady || cfride != 0 || gear != 0 || rawSpeedKmh > 0.5f;
+        // AE7 vi2[4] uses a different parked value (3); parked is derived from
+        // ready/cfride/speed rather than the legacy AE5i gear byte.
+        const bool ridingOrReady = isReady || cfride != 0 || rawSpeedKmh > 0.5f ||
+                                   (!isAe7_ && gear != 0);
+        if (isAe7_ && !ridingOrReady) gear = 0;
         if (ridingOrReady) lastRidingMs_ = nowMs;
         const bool suppressCharge = ridingOrReady || (lastRidingMs_ != 0 && nowMs - lastRidingMs_ < 2000ULL);
-        const bool isCharging = !suppressCharge && gear == 0 && (lampB8 & 0x50u) != 0;
+        const bool chargingField = isAe7_ ? ((lampB8 & 0x30u) != 0u) : ((lampB8 & 0x50u) != 0u);
+        const bool isCharging = !suppressCharge && gear == 0 && chargingField;
         float powerW = hk_ecu_cal_compute_power_w(&cal_, rawPowerW, gear, speedKmh, isCharging);
 
         // Dynamic GOT guard: intercept false charge-page signals while riding and
@@ -192,8 +207,16 @@ protected:
         // mcucom_rx_vehicle_info3_handle @0x37318 (20 B -> this+0x40..0x53)
         const uint8_t rideMode  = static_cast<uint8_t>(vi3.u8[0] & 0x03u);
         int16_t socPct = 0;
-        if (vi3.u8[2] > 0 && vi3.u8[2] <= 100) socPct = static_cast<int16_t>(vi3.u8[2]);
-        else if (batt.u8[0] <= 100) socPct = static_cast<int16_t>(batt.u8[0]);
+        if (isAe7_) {
+            // AE7: power_battery.electricity_all (batt[2]) is authoritative,
+            // then vi3[2] battery, then legacy batt[0].
+            if (batt.u8[2] > 0 && batt.u8[2] <= 100) socPct = static_cast<int16_t>(batt.u8[2]);
+            else if (vi3.u8[2] > 0 && vi3.u8[2] <= 100) socPct = static_cast<int16_t>(vi3.u8[2]);
+            else if (batt.u8[0] <= 100) socPct = static_cast<int16_t>(batt.u8[0]);
+        } else {
+            if (vi3.u8[2] > 0 && vi3.u8[2] <= 100) socPct = static_cast<int16_t>(vi3.u8[2]);
+            else if (batt.u8[0] <= 100) socPct = static_cast<int16_t>(batt.u8[0]);
+        }
         const uint8_t motorRaw  = vi3.u8[3];
         const int16_t motorTemp = (motorRaw == 0xFFu) ? 0 : static_cast<int16_t>(motorRaw) - 40;
 
@@ -206,21 +229,37 @@ protected:
         const float packVoltV = rawVoltV * cal_.volt_scale;
         const float packTempC = (rawBattTemp == 0xFFFFu)
                               ? 0.0f : (static_cast<float>(rawBattTemp) - 400.0f) * 0.1f;
-        float rawCurrA = 0.0f;
-        if (rawCurr10 != 0u && rawCurr10 != 0xFFFFu) {
-            rawCurrA = static_cast<float>(rawCurr10) * 0.1f - 1000.0f;
-        }
         bool currEst = false;
-        float packCurrA = hk_ecu_cal_compute_current_a(&cal_, rawCurrA, powerW, packVoltV, &currEst);
-        if (suppressCharge) {
-            // While riding/ready, ignore the unsigned vi3 meter amplitude and
-            // derive bus current strictly from controller power / voltage.
-            packCurrA = packVoltV > 20.0f ? powerW / packVoltV : 0.0f;
-            currEst = (fabsf(powerW) > 15.0f);
-        } else if (isCharging && fabsf(rawCurrA) >= 0.2f) {
-            packCurrA = -fabsf(rawCurrA);
-            currEst = false;
-            if (powerW == 0.0f) powerW = packVoltV * packCurrA;
+        float packCurrA = 0.0f;
+        if (isAe7_) {
+            // AE7 vi3[13..14] power_batt_current: raw u16, 0.1 A/LSB, zero at
+            // 10000 (verified via BaseWidget::slots_power_batt_current literal
+            // pool 0xf80f0..0xf80ff: d17=0.1, d0=1000.0 -> raw*0.1-1000).
+            // Positive = discharge/drive, negative = regen/charge.
+            const bool rawCurrValid = (rawCurr10 != 0u && rawCurr10 != 0xFFFFu);
+            if (rawCurrValid && cal_.curr_mode != HK_CURR_FORCE_PV) {
+                packCurrA = static_cast<float>(rawCurr10) * 0.1f - 1000.0f;
+                currEst = false;
+            } else {
+                packCurrA = packVoltV > 20.0f ? powerW / packVoltV : 0.0f;
+                currEst = true;
+            }
+        } else {
+            float rawCurrA = 0.0f;
+            if (rawCurr10 != 0u && rawCurr10 != 0xFFFFu) {
+                rawCurrA = static_cast<float>(rawCurr10) * 0.1f - 1000.0f;
+            }
+            packCurrA = hk_ecu_cal_compute_current_a(&cal_, rawCurrA, powerW, packVoltV, &currEst);
+            if (suppressCharge) {
+                // While riding/ready, ignore the unsigned vi3 meter amplitude and
+                // derive bus current strictly from controller power / voltage.
+                packCurrA = packVoltV > 20.0f ? powerW / packVoltV : 0.0f;
+                currEst = (fabsf(powerW) > 15.0f);
+            } else if (isCharging && fabsf(rawCurrA) >= 0.2f) {
+                packCurrA = -fabsf(rawCurrA);
+                currEst = false;
+                if (powerW == 0.0f) powerW = packVoltV * packCurrA;
+            }
         }
 
         // Temperature sentinel filter (valid_mask bit0..2) + raw_tire decode (bit3..4)
@@ -250,12 +289,26 @@ protected:
         if (imuOnline && imuCalibrated) validMask |= 64u;
 
         uint32_t flags = HK_VFLAG_VALID;
+        if (isAe7_)     flags |= HK_VFLAG_PLATFORM_AE7;
         if (pwrOn != 0) flags |= HK_VFLAG_KL15_ON;
         if (isReady)    flags |= HK_VFLAG_READY;
         if (cfride)     flags |= HK_VFLAG_RIDING;
-        if (reinterpret_cast<const uint8_t *>(lamp.u32)[3]) flags |= HK_VFLAG_TCS_ACTIVE;
-        if (reinterpret_cast<const uint8_t *>(lamp.u32)[1]) flags |= HK_VFLAG_ABS_FAULT;
-        if ((lampB5 & 0xC0u) || accStat) flags |= HK_VFLAG_CRUISE;
+        if (isAe7_) {
+            // AE7 indicator_lamp layout verified in libmcucommodule.so
+            // mcucom_rx_indicator_lamp_handle @0x48201:
+            //   lamp[1]=ABS_fault enum (0/1 off/normal, >=2 active fault)
+            //   lamp[3]=TC enum (0/1 valid; parked frame sends 5 = no-op)
+            //   lamp[5] bits[7:6]=CruiseControl (only value 1 = CCS light on)
+            const uint8_t lampB1 = reinterpret_cast<const uint8_t *>(lamp.u32)[1];
+            const uint8_t lampB3 = reinterpret_cast<const uint8_t *>(lamp.u32)[3];
+            if (lampB3 == 1u) flags |= HK_VFLAG_TCS_ACTIVE;
+            if (lampB1 > 1u)  flags |= HK_VFLAG_ABS_FAULT;
+            if (((lampB5 >> 6) & 0x03u) == 1u) flags |= HK_VFLAG_CRUISE;
+        } else {
+            if (reinterpret_cast<const uint8_t *>(lamp.u32)[3]) flags |= HK_VFLAG_TCS_ACTIVE;
+            if (reinterpret_cast<const uint8_t *>(lamp.u32)[1]) flags |= HK_VFLAG_ABS_FAULT;
+            if ((lampB5 & 0xC0u) || accStat) flags |= HK_VFLAG_CRUISE;
+        }
         if (isHold)     flags |= HK_VFLAG_AUTO_HOLD;
         if (lampB4 & 0x30u) flags |= HK_VFLAG_SIDE_STAND;
         if (isCharging) flags |= HK_VFLAG_CHARGING;
@@ -324,7 +377,7 @@ protected:
         shm_->soc_pct         = socPct;
         shm_->est_range_km    = static_cast<float>(rangeRaw);
         shm_->odo_km          = static_cast<float>(tripTot.i32[0]) * 0.1f;
-        shm_->batt_12v_v      = static_cast<float>(batt12vMv) * 0.001f;
+        shm_->batt_12v_v      = static_cast<float>(batt12vRaw) * (isAe7_ ? 0.01f : 0.001f);
 
         shm_->max_speed_kmh     = maxSpeedKmh_;
         shm_->avg_speed_kmh     = movingSec_ > 1.0 ? static_cast<float>(tripDistKm_ / (movingSec_ / 3600.0)) : 0.0f;
@@ -355,6 +408,7 @@ protected:
         memcpy(shm_->imu_raw, imuRaw, sizeof(shm_->imu_raw));
         memcpy(&shm_->pos_angle_raw, &vi3.u8[4], sizeof(shm_->pos_angle_raw));
         shm_->charge_guard_hits = guardHits > 0xFFFFu ? 0xFFFFu : static_cast<uint16_t>(guardHits);
+        hk_imu::Engine::instance().applyToSnapshot(shm_);
 
         memcpy(shm_->raw_vi1,      vi1.i32,     sizeof(shm_->raw_vi1));
         memcpy(shm_->raw_vi2,      vi2.u8,      sizeof(shm_->raw_vi2));
@@ -887,6 +941,7 @@ private:
         HkEcuCalConfig initCal;
         memset(&initCal, 0, sizeof(initCal));
         hk_ecu_cal_load_nand(&initCal, hostIsAe7() ? HK_CAL_STOCK_1X : HK_CAL_APT_DUAL);
+        self->calNandReady_ = true;
         HkVehicleShm local;
         for (;;) {
             pthread_mutex_lock(&self->mtx_);
@@ -945,6 +1000,8 @@ private:
     FnScalarU32 fnBatType_ = nullptr;
 
     HkEcuCalConfig cal_;
+    bool isAe7_ = false;
+    volatile bool calNandReady_ = false;
     HkGuardConfig guard_;
     bool guardLoaded_ = false;
     uint32_t lastFlushSeq_ = 0;

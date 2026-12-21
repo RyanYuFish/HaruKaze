@@ -2,14 +2,13 @@
 #define HK_SHELL_UI_V086_H
 
 /*
- * HaruKaze Shell Visual Specification (LOCKED DESIGN INVARIANT - see docs/UI-DESIGN-SPEC.md):
- * 1. Pure Black Borderless Base: Default background MUST remain #000000 so y=94..549
- *    fuses seamlessly with native BoardTopBar (0..93) and BoardBottomBar (550..599).
- * 2. Grayscale Column Hierarchy (Zero Divider Lines):
- *    - Left rail   (x=0..208)   : #000000 (pure black)
- *    - Center list (x=212..616) : #121212 (level-1 neutral dark gray)
- *    - Right card  (x=624..1012): #1E1E1E (level-2 neutral gray, 388x456 FULL height)
- * 3. Right App Info Card Aspect Ratio: Strictly 388x456 (QRect(624, 0, 388, 456)), never cropped.
+ * HaruKaze Shell Visual Specification (see docs/UI-DESIGN-SPEC.md):
+ * 1. Pure Black Borderless Base (#000000) when wallpaper is disabled.
+ * 2. Neutral Grayscale Column Hierarchy: #000000 (left) -> #121212 (center) -> #1E1E1E (right).
+ * 3. Right App Info Card Aspect Ratio: Full 388x456 (QRect(624, 0, 388, 456)).
+ * 4. Wallpaper Mode: Pre-baked soft-blurred backdrop with top (108px) & bottom (100px)
+ *    quintic smoothstep #000000 gradients + 2x2 Bayer dithering to fuse seamlessly into
+ *    the native black top/bottom status bars without touching native status-bar widgets.
  */
 
 #include "hk_vehicle_shm.h"
@@ -31,10 +30,6 @@
 #include <QtGui/qpainter.h>
 #include <QtGui/qpainterpath.h>
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <unistd.h>
-
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -42,6 +37,8 @@
 
 namespace hk_ui086 {
 
+static const int kFullScreenW = 1024;
+static const int kFullScreenH = 600;
 static const int kViewportW   = 1024;
 static const int kViewportH   = 456;
 static const int kSafeOffsetY = 94;
@@ -69,10 +66,10 @@ inline QFont pxFont(const QString &family, int px, bool bold = false)
 
 struct MonetPalette {
     int    hue;
-    QColor bgBase;             // Always #000000 when wallpaper off
-    QColor centerSurface;      // #121212 level-1 neutral gray
-    QColor surfaceCard;        // #1E1E1E level-2 neutral gray (right 388x456 card)
-    QColor surfaceTile;        // #292929 level-3 inner tile
+    QColor bgBase;
+    QColor centerSurface;
+    QColor surfaceCard;
+    QColor surfaceTile;
     QColor focusFill;
     QColor focusText;
     QColor focusSubText;
@@ -92,26 +89,25 @@ inline MonetPalette buildMonetFromHue(int hue, bool glassMode)
     if (hue < 0 || hue >= 360) hue = 210;
     MonetPalette p;
     p.hue    = hue;
-    p.bgBase = QColor(0, 0, 0); // Strict #000000 borderless base
+    p.bgBase = QColor(0, 0, 0);
 
     if (glassMode) {
-        p.centerSurface   = QColor(16, 16, 18, 118);
-        p.surfaceCard     = QColor(28, 28, 32, 160);
-        p.surfaceTile     = QColor(42, 42, 48, 148);
-        p.focusFill       = QColor::fromHsl(hue, 128, 148, 114);
+        p.centerSurface   = QColor(18, 18, 22, 114);
+        p.surfaceCard     = QColor(28, 28, 34, 152);
+        p.surfaceTile     = QColor(44, 44, 52, 146);
+        p.focusFill       = QColor::fromHsl(hue, 130, 148, 118);
         p.focusText       = QColor(250, 252, 255);
-        p.focusSubText    = QColor::fromHsl(hue, 55, 222);
-        p.inactiveSelFill = QColor(255, 255, 255, 34);
-        p.inactiveSelText = QColor(236, 240, 246);
-        p.accent          = QColor::fromHsl(hue, 145, 196);
+        p.focusSubText    = QColor::fromHsl(hue, 58, 222);
+        p.inactiveSelFill = QColor(255, 255, 255, 38);
+        p.inactiveSelText = QColor(238, 242, 248);
+        p.accent          = QColor::fromHsl(hue, 148, 196);
         p.onAccent        = QColor::fromHsl(hue, 60, 18);
-        p.accentBorder    = QColor::fromHsl(hue, 160, 192, 180);
-        p.switchTrackOn   = QColor::fromHsl(hue, 140, 184);
+        p.accentBorder    = QColor::fromHsl(hue, 160, 194, 182);
+        p.switchTrackOn   = QColor::fromHsl(hue, 142, 184);
         p.switchThumbOn   = QColor::fromHsl(hue, 60, 18);
-        p.switchTrackOff  = QColor(64, 66, 72, 190);
-        p.switchThumbOff  = QColor(178, 182, 190);
+        p.switchTrackOff  = QColor(64, 66, 74, 192);
+        p.switchThumbOff  = QColor(180, 184, 192);
     } else {
-        // Pure neutral grayscale hierarchy: #000000 -> #121212 -> #1E1E1E
         p.centerSurface   = QColor(18, 18, 18);
         p.surfaceCard     = QColor(30, 30, 30);
         p.surfaceTile     = QColor(42, 42, 42);
@@ -171,6 +167,53 @@ inline void boxBlurRgb32InPlace(QImage &img, int radius, int passes)
                 sg += qGreen(pIn) - qGreen(pOut);
                 sb += qBlue(pIn) - qBlue(pOut);
             }
+        }
+    }
+}
+
+// Quintic smoothstep (C2 continuous) #000000 vertical fade + 2x2 Bayer dithering (anti-banding)
+inline void applyVerticalBlackVignette(QImage &img, int topFadeH, int botFadeH)
+{
+    const int w = img.width();
+    const int h = img.height();
+    if (w <= 0 || h <= 0) return;
+    static const int kBayer2x2[4] = { 0, 128, 192, 64 };
+
+    for (int y = 0; y < h; ++y) {
+        float f = 1.0f;
+        if (y < topFadeH && topFadeH > 6) {
+            if (y <= 3) {
+                f = 0.0f;
+            } else {
+                const float t = static_cast<float>(y - 3) / static_cast<float>(topFadeH - 3);
+                f = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+            }
+        }
+        if (y >= h - botFadeH && botFadeH > 6) {
+            if (y >= h - 4) {
+                f = 0.0f;
+            } else {
+                const float t = static_cast<float>((h - 4) - y) / static_cast<float>(botFadeH - 4);
+                const float fb = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+                if (fb < f) f = fb;
+            }
+        }
+        if (f >= 0.999f) continue;
+
+        const int scale255 = std::max(0, std::min(255, static_cast<int>(f * 256.0f)));
+        QRgb *row = reinterpret_cast<QRgb *>(img.scanLine(y));
+        if (scale255 == 0) {
+            for (int x = 0; x < w; ++x) row[x] = qRgb(0, 0, 0);
+            continue;
+        }
+        const int bRow = (y & 1) << 1;
+        for (int x = 0; x < w; ++x) {
+            const int dither = kBayer2x2[bRow | (x & 1)];
+            const QRgb px = row[x];
+            const int r = (qRed(px)   * scale255 + dither) >> 8;
+            const int g = (qGreen(px) * scale255 + dither) >> 8;
+            const int b = (qBlue(px)  * scale255 + dither) >> 8;
+            row[x] = qRgb(r, g, b);
         }
     }
 }
@@ -243,7 +286,10 @@ inline QString pickBestBgImageInDir(const QString &dirPath, const QString &prefe
             !lower.endsWith(QLatin1String(".bmp"))) {
             continue;
         }
-        if (lower.contains(QLatin1String("card")) || lower.contains(QLatin1String("thumb"))) {
+        if (lower.contains(QLatin1String("card")) ||
+            lower.contains(QLatin1String("thumb")) ||
+            lower.contains(QLatin1String("_top.")) ||
+            lower.contains(QLatin1String("_bot."))) {
             continue;
         }
         QImageReader reader(fp);
@@ -258,7 +304,7 @@ inline QString pickBestBgImageInDir(const QString &dirPath, const QString &prefe
         if (!preferToken.isEmpty() && fp.contains(preferToken, Qt::CaseInsensitive)) {
             score += (1LL << 40);
         }
-        if (sz.width() >= 1000 && sz.height() >= 580) {
+        if (sz.width() >= 1000 && sz.height() >= 450) {
             score += (1LL << 35);
         }
         if (score > bestScore) {
@@ -275,16 +321,6 @@ public:
     WallpaperGlassCache()
         : palette_(buildMonetFromHue(210, false))
     {
-        initMarginShm();
-    }
-
-    ~WallpaperGlassCache()
-    {
-        publishMarginsInactive();
-        if (marginShm_) {
-            ::munmap(marginShm_, sizeof(HkWallMarginShm));
-            marginShm_ = nullptr;
-        }
     }
 
     bool sync(const QString &hkRoot, bool enabled)
@@ -316,36 +352,48 @@ public:
             return false;
         }
 
-        // Bake full 1024x600 (including top y=0..93 & bottom y=550..599 status bar safe zones)
-        QImage scaled = raw.scaled(int(HK_WALL_SCREEN_W), int(HK_WALL_SCREEN_H),
-                                   Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
-        const int ox = std::max(0, (scaled.width()  - int(HK_WALL_SCREEN_W)) / 2);
-        const int oy = std::max(0, (scaled.height() - int(HK_WALL_SCREEN_H)) / 2);
-        QImage full600 = scaled.copy(ox, oy, int(HK_WALL_SCREEN_W), int(HK_WALL_SCREEN_H))
-                               .convertToFormat(QImage::Format_RGB32);
-
-        palette_ = buildMonetFromHue(extractDominantHue(full600), true);
-
-        // Apply uniform neutral dark gray overlay across all 1024x600 (top bar + shell + bottom bar)
-        {
-            QPainter sp(&full600);
-            sp.fillRect(QRect(0, 0, int(HK_WALL_SCREEN_W), int(HK_WALL_SCREEN_H)), QColor(0, 0, 0, 148));
-            sp.fillRect(QRect(0, 0, int(HK_WALL_SCREEN_W), int(HK_WALL_TOP_H)), QColor(0, 0, 0, 24));
-            sp.fillRect(QRect(0, int(HK_WALL_SCREEN_H - HK_WALL_BOT_H),
-                              int(HK_WALL_SCREEN_W), int(HK_WALL_BOT_H)), QColor(0, 0, 0, 24));
+        // 1. Frame against full 1024x600 screen (or 1024x456 if already safe-area sized)
+        QImage slice456;
+        if (raw.width() == kViewportW && raw.height() == kViewportH) {
+            slice456 = raw.convertToFormat(QImage::Format_RGB32);
+        } else {
+            QImage scaled = raw.scaled(kFullScreenW, kFullScreenH,
+                                       Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation);
+            const int ox = std::max(0, (scaled.width()  - kFullScreenW) / 2);
+            const int oy = std::max(0, (scaled.height() - kFullScreenH) / 2);
+            slice456 = scaled.copy(ox, oy + kSafeOffsetY, kViewportW, kViewportH)
+                             .convertToFormat(QImage::Format_RGB32);
         }
 
-        wallSharp_ = full600.copy(0, kSafeOffsetY, kViewportW, kViewportH)
-                            .convertToFormat(QImage::Format_RGB32);
-        publishMarginsActive(full600);
+        palette_ = buildMonetFromHue(extractDominantHue(slice456), true);
 
-        QImage small = wallSharp_.scaled(kViewportW / 4, kViewportH / 4,
-                                         Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-                                 .convertToFormat(QImage::Format_RGB32);
-        boxBlurRgb32InPlace(small, 6, 3);
-        wallBlur_ = small.scaled(kViewportW, kViewportH,
-                                 Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-                         .convertToFormat(QImage::Format_RGB32);
+        // 2. Pre-bake ambient soft-blurred backdrop (1/2 res 2-pass blur + dark tint + #000000 vertical gradients)
+        QImage softHalf = slice456.scaled(kViewportW / 2, kViewportH / 2,
+                                          Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                                  .convertToFormat(QImage::Format_RGB32);
+        boxBlurRgb32InPlace(softHalf, /*radius=*/4, /*passes=*/2);
+        wallSharp_ = softHalf.scaled(kViewportW, kViewportH,
+                                     Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                             .convertToFormat(QImage::Format_RGB32);
+        {
+            QPainter sp(&wallSharp_);
+            sp.fillRect(QRect(0, 0, kViewportW, kViewportH), QColor(0, 0, 0, 124));
+        }
+        applyVerticalBlackVignette(wallSharp_, /*topFadeH=*/108, /*botFadeH=*/100);
+
+        // 3. Pre-bake deep frosted glass layer for capsules & cards (1/4 res 3-pass blur + matching edge fade)
+        QImage deepQuarter = slice456.scaled(kViewportW / 4, kViewportH / 4,
+                                             Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                                     .convertToFormat(QImage::Format_RGB32);
+        boxBlurRgb32InPlace(deepQuarter, /*radius=*/7, /*passes=*/3);
+        wallBlur_ = deepQuarter.scaled(kViewportW, kViewportH,
+                                       Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
+                               .convertToFormat(QImage::Format_RGB32);
+        {
+            QPainter bp(&wallBlur_);
+            bp.fillRect(QRect(0, 0, kViewportW, kViewportH), QColor(14, 16, 22, 76));
+        }
+        applyVerticalBlackVignette(wallBlur_, /*topFadeH=*/84, /*botFadeH=*/76);
 
         cachedPath_  = path;
         cachedMtime_ = mtime;
@@ -365,16 +413,14 @@ public:
         cachedMtime_ = 0;
         cachedSize_  = 0;
         palette_     = buildMonetFromHue(210, false);
-        publishMarginsInactive();
     }
 
-    bool isActive() const            { return active_; }
-    bool isFileMissing() const       { return missingFile_; }
-    bool isFromNativeVehicle() const { return fromNative_; }
+    bool isActive() const                 { return active_; }
+    bool isFileMissing() const            { return missingFile_; }
+    bool isFromNativeVehicle() const      { return fromNative_; }
     const QString &activeFileName() const { return cachedPath_; }
     const MonetPalette &palette() const   { return palette_; }
 
-    // Paints pure #000000 base (or full wallpaper) + level-1 #121212 center column surface once per frame
     void paintBackdrop(QPainter &p, QImage &backBuf) const
     {
         if (active_ && wallSharp_.size() == backBuf.size()) {
@@ -388,16 +434,15 @@ public:
 
     void paintCenterColumnSurface(QPainter &p) const
     {
-        paintLayeredRect(p, centerPanelRect(), 16.0, palette_.centerSurface);
+        paintLayeredRect(p, centerPanelRect(), 16.0f, palette_.centerSurface);
     }
 
     void paintRightCardSurface(QPainter &p) const
     {
-        paintLayeredRect(p, rightCardRect(), 16.0, palette_.surfaceCard);
+        paintLayeredRect(p, rightCardRect(), 16.0f, palette_.surfaceCard);
     }
 
-    // Compatible entry: right-column cards always lock to full 388x456 QRect(624, 0, 388, 456)
-    void paintSurfaceCard(QPainter &p, const QRect &rc, qreal radius = 16.0) const
+    void paintSurfaceCard(QPainter &p, const QRect &rc, qreal radius = 16.0f) const
     {
         if (rc.x() >= 600) {
             paintRightCardSurface(p);
@@ -406,12 +451,12 @@ public:
         paintLayeredRect(p, rc, radius, palette_.surfaceCard);
     }
 
-    void paintFrostedPanel(QPainter &p, const QRect &rc, qreal radius = 16.0) const
+    void paintFrostedPanel(QPainter &p, const QRect &rc, qreal radius = 16.0f) const
     {
         paintSurfaceCard(p, rc, radius);
     }
 
-    void paintSubtleTile(QPainter &p, const QRect &rc, qreal radius = 14.0) const
+    void paintSubtleTile(QPainter &p, const QRect &rc, qreal radius = 14.0f) const
     {
         p.save();
         p.setRenderHint(QPainter::Antialiasing, true);
@@ -421,7 +466,7 @@ public:
         p.restore();
     }
 
-    void paintFocusCapsule(QPainter &p, const QRect &rc, bool primaryFocus, qreal radius = 14.0) const
+    void paintFocusCapsule(QPainter &p, const QRect &rc, bool primaryFocus, qreal radius = 14.0f) const
     {
         p.save();
         p.setRenderHint(QPainter::Antialiasing, true);
@@ -435,7 +480,7 @@ public:
             p.fillPath(path, primaryFocus ? palette_.focusFill : palette_.inactiveSelFill);
             p.restore();
             if (primaryFocus) {
-                p.setPen(QPen(palette_.accentBorder, 1.3));
+                p.setPen(QPen(palette_.accentBorder, 1.3f));
                 p.setBrush(Qt::NoBrush);
                 p.drawPath(path);
             }
@@ -445,7 +490,7 @@ public:
         p.restore();
     }
 
-    void paintSelectionPill(QPainter &p, const QRect &rc, bool primaryFocus, qreal radius = 14.0) const
+    void paintSelectionPill(QPainter &p, const QRect &rc, bool primaryFocus, qreal radius = 14.0f) const
     {
         paintFocusCapsule(p, rc, primaryFocus, radius);
     }
@@ -524,69 +569,15 @@ private:
         return QString();
     }
 
-    void initMarginShm()
-    {
-        const int fd = ::open(HK_WALL_MARGIN_SHM_PATH, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (fd < 0) return;
-        if (::ftruncate(fd, sizeof(HkWallMarginShm)) != 0) {
-            ::close(fd);
-            return;
-        }
-        void *m = ::mmap(nullptr, sizeof(HkWallMarginShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        ::close(fd);
-        if (m == MAP_FAILED) return;
-        marginShm_ = static_cast<HkWallMarginShm *>(m);
-        if (marginShm_->magic != HK_WALL_MARGIN_MAGIC) {
-            std::memset(marginShm_, 0, sizeof(HkWallMarginShm));
-            marginShm_->magic   = HK_WALL_MARGIN_MAGIC;
-            marginShm_->version = HK_WALL_MARGIN_VER;
-            __sync_synchronize();
-        }
-    }
-
-    void publishMarginsActive(const QImage &full600)
-    {
-        if (!marginShm_ || full600.width() != int(HK_WALL_SCREEN_W) ||
-            full600.height() != int(HK_WALL_SCREEN_H)) {
-            return;
-        }
-        const uint32_t next = (marginShm_->seq + 1u) | 1u;
-        marginShm_->seq = next;
-        __sync_synchronize();
-
-        marginShm_->active = 1u;
-        std::memcpy(marginShm_->top_argb,
-                    full600.constScanLine(0),
-                    HK_WALL_SCREEN_W * HK_WALL_TOP_H * 4u);
-        std::memcpy(marginShm_->bot_argb,
-                    full600.constScanLine(int(HK_WALL_SCREEN_H - HK_WALL_BOT_H)),
-                    HK_WALL_SCREEN_W * HK_WALL_BOT_H * 4u);
-
-        __sync_synchronize();
-        marginShm_->seq = next + 1u;
-    }
-
-    void publishMarginsInactive()
-    {
-        if (!marginShm_ || marginShm_->active == 0u) return;
-        const uint32_t next = (marginShm_->seq + 1u) | 1u;
-        marginShm_->seq = next;
-        __sync_synchronize();
-        marginShm_->active = 0u;
-        __sync_synchronize();
-        marginShm_->seq = next + 1u;
-    }
-
-    bool             active_      = false;
-    bool             missingFile_ = false;
-    bool             fromNative_  = false;
-    QString          cachedPath_;
-    qint64           cachedMtime_ = 0;
-    qint64           cachedSize_  = 0;
-    QImage           wallSharp_;
-    QImage           wallBlur_;
-    MonetPalette     palette_;
-    HkWallMarginShm *marginShm_   = nullptr;
+    bool         active_      = false;
+    bool         missingFile_ = false;
+    bool         fromNative_  = false;
+    QString      cachedPath_;
+    qint64       cachedMtime_ = 0;
+    qint64       cachedSize_  = 0;
+    QImage       wallSharp_;
+    QImage       wallBlur_;
+    MonetPalette palette_;
 };
 
 inline void paintMaterialSwitch(QPainter &p,
@@ -598,8 +589,8 @@ inline void paintMaterialSwitch(QPainter &p,
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
     const MonetPalette &pal = glass.palette();
-    const qreal swW = 46.0, swH = 26.0;
-    const QRectF track(slotRc.right() - swW, slotRc.center().y() - swH * 0.5, swW, swH);
+    const qreal swW = 46.0f, swH = 26.0f;
+    const QRectF track(qreal(slotRc.right()) - swW, qreal(slotRc.center().y()) - swH * 0.5f, swW, swH);
 
     QColor trackCol, thumbCol;
     if (checked) {
@@ -621,11 +612,11 @@ inline void paintMaterialSwitch(QPainter &p,
     }
 
     QPainterPath tp;
-    tp.addRoundedRect(track, swH * 0.5, swH * 0.5);
+    tp.addRoundedRect(track, swH * 0.5f, swH * 0.5f);
     p.fillPath(tp, trackCol);
 
-    const qreal thumbR = checked ? 9.0 : 7.0;
-    const qreal cx = checked ? (track.right() - 13.0) : (track.left() + 13.0);
+    const qreal thumbR = checked ? 9.0f : 7.0f;
+    const qreal cx = checked ? (track.right() - 13.0f) : (track.left() + 13.0f);
     p.setPen(Qt::NoPen);
     p.setBrush(thumbCol);
     p.drawEllipse(QPointF(cx, track.center().y()), thumbR, thumbR);
@@ -636,12 +627,13 @@ inline void paintActionChevron(QPainter &p, const QRect &slotRc, const QColor &c
 {
     p.save();
     p.setRenderHint(QPainter::Antialiasing, true);
-    const qreal cx = slotRc.right() - 10.0, cy = slotRc.center().y();
+    const qreal cx = qreal(slotRc.right()) - 10.0f;
+    const qreal cy = qreal(slotRc.center().y());
     QPainterPath ch;
-    ch.moveTo(cx - 4.0, cy - 5.5);
-    ch.lineTo(cx + 2.0, cy);
-    ch.lineTo(cx - 4.0, cy + 5.5);
-    p.setPen(QPen(col, 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    ch.moveTo(cx - 4.0f, cy - 5.5f);
+    ch.lineTo(cx + 2.0f, cy);
+    ch.lineTo(cx - 4.0f, cy + 5.5f);
+    p.setPen(QPen(col, 2.2f, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     p.setBrush(Qt::NoBrush);
     p.drawPath(ch);
     p.restore();
@@ -656,19 +648,20 @@ inline void paintVectorSettingsBadge(QPainter &p, const QRect &box, const Wallpa
     const QColor ink = glass.isActive() ? pal.accent : QColor(242, 242, 242);
 
     QPainterPath bgPath;
-    bgPath.addRoundedRect(QRectF(box), 16.0, 16.0);
+    bgPath.addRoundedRect(QRectF(box), 16.0f, 16.0f);
     p.fillPath(bgPath, bg);
 
-    const qreal x0 = box.left() + 13.0, x1 = box.right() - 13.0;
+    const qreal x0 = qreal(box.left() + 13.0f);
+    const qreal x1 = qreal(box.right() - 13.0f);
     const qreal ys[3]    = { qreal(box.top() + 17.0f), qreal(box.top() + 28.0f), qreal(box.top() + 39.0f) };
     const qreal knobs[3] = { qreal(box.left() + 22.0f), qreal(box.left() + 35.0f), qreal(box.left() + 25.0f) };
-    const qreal r = 4.2;
+    const qreal r = 4.2f;
 
-    p.setPen(QPen(ink, 2.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setPen(QPen(ink, 2.6f, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
     p.setBrush(bg);
     for (int i = 0; i < 3; ++i) {
-        if (knobs[i] - r - 2.0 > x0) p.drawLine(QPointF(x0, ys[i]), QPointF(knobs[i] - r - 1.5, ys[i]));
-        if (knobs[i] + r + 2.0 < x1) p.drawLine(QPointF(knobs[i] + r + 1.5, ys[i]), QPointF(x1, ys[i]));
+        if (knobs[i] - r - 2.0f > x0) p.drawLine(QPointF(x0, ys[i]), QPointF(knobs[i] - r - 1.5f, ys[i]));
+        if (knobs[i] + r + 2.0f < x1) p.drawLine(QPointF(knobs[i] + r + 1.5f, ys[i]), QPointF(x1, ys[i]));
         p.drawEllipse(QPointF(knobs[i], ys[i]), r, r);
     }
     p.restore();
@@ -725,8 +718,8 @@ inline void paintAndroidTvSettingsList(QPainter &p,
         ? QString::fromUtf8("已关闭 · 纯黑无边框融合模式")
         : (glass.isActive()
                ? (glass.isFromNativeVehicle()
-                      ? QString::fromUtf8("已同步原车壁纸 · 状态栏穿透已启用")
-                      : QString::fromUtf8("已加载自定义壁纸 · 状态栏穿透已启用"))
+                      ? QString::fromUtf8("已同步原车壁纸 · 渐变柔化已启用")
+                      : QString::fromUtf8("已加载自定义壁纸 · 渐变柔化已启用"))
                : QString::fromUtf8("未检测到原车壁纸 · 当前保持纯黑底"));
     rows[3].isToggle = true;
     rows[3].checked  = (guardCfg.wallpaper_enable != 0u);
@@ -745,7 +738,7 @@ inline void paintAndroidTvSettingsList(QPainter &p,
         const bool sel = showSelection && (i == selectedRow);
         const bool pri = sel && listHasFocus;
 
-        if (sel) glass.paintFocusCapsule(p, rowRc, pri, 14.0);
+        if (sel) glass.paintFocusCapsule(p, rowRc, pri, 14.0f);
 
         const QColor tCol = glass.itemTitleColor(sel, pri);
         const QColor sCol = glass.itemSubColor(sel, pri);
@@ -830,21 +823,21 @@ inline void paintSettingsDetailCard(QPainter &p,
         descBody  = QString::fromUtf8("车辆处于 READY 或有轮速时，静默阻断第三方计量器在大回充时误触发的全屏充电动画，驻车充电不受影响。");
         break;
     case 3:
-        secTitle  = QString::fromUtf8("原车壁纸与状态栏穿透");
+        secTitle  = QString::fromUtf8("柔化壁纸与渐变无界融合");
         pillLabel = glass.isActive()
             ? QString::fromUtf8("色相 %1°").arg(glass.palette().hue)
             : (guardCfg.wallpaper_enable ? QString::fromUtf8("未设壁纸") : QString::fromUtf8("纯黑无边框"));
-        descBody  = QString::fromUtf8("自动读取原车自定义壁纸（userdata/wallpaper），按 1024×600 全屏叠加灰度遮罩并穿透上下状态栏；关闭时保持 #000000 纯黑无边框底。");
+        descBody  = QString::fromUtf8("自动读取原车自定义壁纸并预烘焙柔化模糊背景，上下边缘通过五次平滑黑底渐变无缝融进原车状态栏。");
         break;
     default:
         secTitle  = QString::fromUtf8("总线诊断快照");
         pillLabel = QString::fromUtf8("按 SET 写入");
-        descBody  = QString::fromUtf8("将当前校准后的电压、功率、胎压、IMU 姿态及原始十六进制帧无损导出至 harukaze/hk-vehicle.txt。");
+        descBody  = QString::fromUtf8("将当前校准后的电压、功率、胎压、IMU 诊断链路及原始十六进制帧无损导出至 harukaze/hk-vehicle.txt。");
         break;
     }
 
     const QRect infoTile(cardRc.left() + 22, cardRc.top() + 108, cardRc.width() - 44, 184);
-    glass.paintSubtleTile(p, infoTile, 16.0);
+    glass.paintSubtleTile(p, infoTile, 16.0f);
 
     p.setFont(pxFont(fontFamily, 16, true));
     p.setPen(QColor(244, 246, 250));
@@ -858,7 +851,7 @@ inline void paintSettingsDetailCard(QPainter &p,
         p.save();
         p.setRenderHint(QPainter::Antialiasing, true);
         QPainterPath tp;
-        tp.addRoundedRect(QRectF(tagRc), 12.0, 12.0);
+        tp.addRoundedRect(QRectF(tagRc), 12.0f, 12.0f);
         p.fillPath(tp, pillBg);
         p.setFont(tagFont);
         p.setPen(pillFg);
@@ -874,8 +867,8 @@ inline void paintSettingsDetailCard(QPainter &p,
     const int halfW = (infoTile.width() - 12) / 2;
     const QRect statL(infoTile.left(), infoTile.bottom() + 16, halfW, 92);
     const QRect statR(statL.right() + 12, infoTile.bottom() + 16, halfW, 92);
-    glass.paintSubtleTile(p, statL, 16.0);
-    glass.paintSubtleTile(p, statR, 16.0);
+    glass.paintSubtleTile(p, statL, 16.0f);
+    glass.paintSubtleTile(p, statR, 16.0f);
 
     const bool busOk = vehSnap && ((vehSnap->flags & HK_VFLAG_VALID) != 0u);
     p.setFont(pxFont(fontFamily, 12, false));
@@ -925,7 +918,7 @@ inline void paintGlobalFooterBar(QPainter &p,
 
         p.setRenderHint(QPainter::Antialiasing, true);
         QPainterPath pp;
-        pp.addRoundedRect(QRectF(pillRc), 13.0, 13.0);
+        pp.addRoundedRect(QRectF(pillRc), 13.0f, 13.0f);
         p.fillPath(pp, noticeIsWarn ? QColor(72, 48, 14, 225) : QColor(18, 60, 38, 225));
         p.setFont(nf);
         p.setPen(noticeIsWarn ? QColor(255, 198, 88) : QColor(104, 238, 162));

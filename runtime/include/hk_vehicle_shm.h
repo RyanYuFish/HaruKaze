@@ -39,7 +39,8 @@ enum HkVehicleFlags {
     HK_VFLAG_IMU_ONLINE       = 1u << 18, /* sysfs QMI8658 six-axis sensor online */
     HK_VFLAG_IMU_CALIBRATED   = 1u << 19, /* vehicle body 3D level zero calibration done */
     HK_VFLAG_TIRE_VALID       = 1u << 20, /* tire pressure/temperature valid */
-    HK_VFLAG_TEMP_VALID_MASK  = 1u << 21  /* -40/-48 C sentinel temperature filter applied */
+    HK_VFLAG_TEMP_VALID_MASK  = 1u << 21, /* -40/-48 C sentinel temperature filter applied */
+    HK_VFLAG_PLATFORM_AE7     = 1u << 22  /* host is AE7/FB70 platform (different vi1/vi2/vi3/lamp units) */
 };
 
 struct HkVehicleShm {
@@ -141,7 +142,7 @@ static inline void hk_vehicle_append_hex(char *dst, size_t cap, const uint8_t *s
 }
 
 /* Shared formatter (runtime collector + Purser "export snapshot" button). Returns text length or -1. */
-static inline int hk_vehicle_format_txt(const HkVehicleShm *s, char *buf, size_t cap)
+static inline int hk_vehicle_format_txt_base_(const HkVehicleShm *s, char *buf, size_t cap)
 {
     if (!s || !buf || cap < 256) return -1;
     static const char *kGears[4] = { "P", "H", "D", "R" };
@@ -193,6 +194,27 @@ static inline int hk_vehicle_format_txt(const HkVehicleShm *s, char *buf, size_t
     hk_vehicle_append_hex(buf, cap, s->raw_charger, sizeof(s->raw_charger));
     strncat(buf, "\n", cap - strlen(buf) - 1);
     return (int)strlen(buf);
+}
+
+static inline int hk_vehicle_format_txt(const HkVehicleShm *s, char *buf, size_t cap)
+{
+    int n = hk_vehicle_format_txt_base_(s, buf, cap);
+    if (!buf || cap < 32 || n < 0) return n;
+    if (static_cast<size_t>(n) >= cap) n = static_cast<int>(cap - 1);
+    const int dfd = ::open("/tmp/hk-imu-diag.txt", O_RDONLY | O_CLOEXEC);
+    if (dfd >= 0) {
+        char dbuf[240] = {};
+        const ssize_t dn = ::read(dfd, dbuf, sizeof(dbuf) - 1);
+        ::close(dfd);
+        if (dn > 0 && static_cast<size_t>(n) + 16 < cap) {
+            dbuf[dn] = '\0';
+            const int w = ::snprintf(buf + n, cap - static_cast<size_t>(n), "imu_diag: %s\n", dbuf);
+            if (w > 0) {
+                n += (static_cast<size_t>(n + w) < cap) ? w : static_cast<int>(cap - 1 - static_cast<size_t>(n));
+            }
+        }
+    }
+    return n;
 }
 
 
@@ -454,6 +476,7 @@ static inline bool hk_ecu_cal_load_nand(HkEcuCalConfig *c, uint8_t missing_defau
         if (n > 0) {
             buf[n] = '\0';
             bool magic_ok = false;
+    uint32_t axis_ver = 0;
             bool parse_ok = true;
             char *line = buf;
             while (*line) {
@@ -650,6 +673,7 @@ static inline bool hk_guard_parse_text(const char *buf, HkGuardConfig *out)
     HkGuardConfig tmp;
     hk_guard_default(&tmp);
     bool magic_ok = false;
+    uint32_t axis_ver = 0;
     char *copy = strdup(buf);
     if (!copy) return false;
     char *line = copy;
@@ -739,6 +763,7 @@ static inline bool hk_imu_cal_save_all(const HkImuCalConfig *c)
     char text[1024];
     int n = snprintf(text, sizeof(text),
                      "magic=0x%08x\n"
+                     "axis_ver=2\n"
                      "calibrated=%u\n"
                      "calibrate_req_seq=%u\n"
                      "mount_pitch_deg=%.7g\n"
@@ -773,6 +798,7 @@ static inline bool hk_imu_cal_parse_text(const char *buf, HkImuCalConfig *out)
     HkImuCalConfig tmp;
     hk_imu_cal_default(&tmp);
     bool magic_ok = false;
+    uint32_t axis_ver = 0;
     char *copy = strdup(buf);
     if (!copy) return false;
     char *line = copy;
@@ -788,6 +814,8 @@ static inline bool hk_imu_cal_parse_text(const char *buf, HkImuCalConfig *out)
             const char *val = eq + 1;
             if (strcmp(key, "magic") == 0) {
                 magic_ok = (static_cast<uint32_t>(strtoul(val, nullptr, 0)) == HK_IMUCAL_MAGIC);
+            } else if (strcmp(key, "axis_ver") == 0) {
+                axis_ver = static_cast<uint32_t>(strtoul(val, nullptr, 0));
             } else if (strcmp(key, "calibrated") == 0) {
                 tmp.calibrated = static_cast<uint8_t>(strtoul(val, nullptr, 0) != 0 ? 1u : 0u);
             } else if (strcmp(key, "calibrate_req_seq") == 0) {
@@ -811,6 +839,9 @@ static inline bool hk_imu_cal_parse_text(const char *buf, HkImuCalConfig *out)
     }
     free(copy);
     if (!magic_ok) return false;
+    if (axis_ver != 2u) {
+        tmp.calibrated = 0u;
+    }
     tmp.magic = HK_IMUCAL_MAGIC;
     *out = tmp;
     return true;
