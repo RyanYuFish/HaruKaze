@@ -52,6 +52,10 @@ final class AuthStore {
         return value != null && !value.isEmpty();
     }
 
+    static boolean isUsingDefaultKey(Context context) {
+        return !hasPrivateKey(context) && !hasPublicKey(context);
+    }
+
     static void clear(Context context) {
         prefs(context).edit().remove(KEY_URI).remove(PUB_URI).apply();
     }
@@ -59,7 +63,10 @@ final class AuthStore {
     static AuthKey.Key load(Context context) throws IOException {
         String value = prefs(context).getString(KEY_URI, null);
         if (value == null || value.isEmpty()) {
-            throw new IOException("请先导入车主授权的无口令 OpenSSH Ed25519 私钥");
+            if (!hasPublicKey(context)) {
+                return AuthKey.defaultPublicKey();
+            }
+            throw new IOException("已导入自定义公钥，请导入对应的无口令 OpenSSH Ed25519 私钥，或点击「恢复默认」");
         }
         byte[] pem = readUri(context, Uri.parse(value), MAX_KEY_BYTES);
         try {

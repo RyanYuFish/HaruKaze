@@ -167,10 +167,10 @@ public final class MainActivity extends Activity {
         LinearLayout keyRow = row();
         keyRow.addView(button("导入公钥", v -> openFile(REQ_PUBKEY)));
         keyRow.addView(button("导入私钥", v -> openFile(REQ_KEY)));
-        keyRow.addView(button("清除密钥", v -> {
+        keyRow.addView(button("恢复默认", v -> {
             AuthStore.clear(this);
             refreshKeyStatus();
-            log("✓ 已清除本机密钥引用");
+            log("✓ 已恢复内置公版默认密钥");
         }));
         root.addView(keyRow);
 
@@ -217,8 +217,8 @@ public final class MainActivity extends Activity {
         })));
 
         TextView helper = new TextView(this);
-        helper.setText("仅使用 HaruKaze 预留 10088 端口。公钥可导入固件整合时导出的文件；"
-                + "未导入时使用车机内置默认公钥。私钥由车主提供，也可用于车机内置 SSH（若已启用并授权）。"
+        helper.setText("仅使用 HaruKaze 预留 10088 端口。未导入自定义密钥时自动使用内置「公版默认密钥」开箱即连；"
+                + "也可导入自定义 Ed25519 公钥/私钥覆盖，并随时点击「恢复默认」切回。"
                 + "文件管理默认打开 " + HaruKazeClient.HARUKAZE_ROOT_ABS + "，支持绝对路径。");
         helper.setTextSize(12);
         helper.setTextColor(Color.rgb(90, 90, 90));
@@ -230,8 +230,8 @@ public final class MainActivity extends Activity {
         logText.setTextIsSelectable(true);
         logText.setBackgroundColor(Color.rgb(245, 245, 245));
         logText.setPadding(dp(8), dp(8), dp(8), dp(8));
-        log("HaruLink 1.2.1 · 仅 10088；支持导入公钥/私钥。");
-        log("步骤：扫描车辆 → 连接车机 → 按固件导出的密钥导入公钥/私钥 → 查询/安装/文件管理。");
+        log("HaruLink 1.2.2 · 仅 10088；内置公版默认密钥，支持自定义密钥覆盖。");
+        log("步骤：扫描车辆 → 连接车机 → 直接查询/安装/文件管理（或导入自定义密钥）。");
         root.addView(fullWidth(logText));
         updateP2pButtons();
     }
@@ -344,9 +344,13 @@ public final class MainActivity extends Activity {
 
     private void refreshKeyStatus() {
         if (keyStatusText == null) return;
-        String pub = AuthStore.hasPublicKey(this) ? "已导入公钥" : "内置默认公钥";
+        if (AuthStore.isUsingDefaultKey(this)) {
+            keyStatusText.setText("当前密钥：公版默认密钥（开箱即连）");
+            return;
+        }
+        String pub = AuthStore.hasPublicKey(this) ? "已导入公钥" : "默认公钥";
         String priv = AuthStore.hasPrivateKey(this) ? "已导入私钥" : "未导入私钥";
-        keyStatusText.setText("密钥状态：" + pub + " · " + priv);
+        keyStatusText.setText("当前密钥：自定义密钥（" + pub + " · " + priv + "）");
     }
 
     private void openFile(int requestCode) {
