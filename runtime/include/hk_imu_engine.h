@@ -154,6 +154,7 @@ public:
         vehVi1_[1]   = s->raw_vi1[4];
         vehVi1_[2]   = s->raw_vi1[5];
         std::memcpy(vehVi2_, s->raw_vi2, 24);
+        std::memcpy(vehBatt_, s->raw_batt, 16);
         vehAe7_      = (s->flags & HK_VFLAG_PLATFORM_AE7) != 0u;
         __sync_synchronize();
         vehSeq_ = vs + 1u;
@@ -526,6 +527,20 @@ private:
         return (n >= 150.0f && n <= 45000.0f);
     }
 
+    bool pollGd32Ae7BattSample(const uint8_t batt[16], int32_t out[6])
+    {
+        if ((batt[15] & 0xE0u) != 0xA0u) return false;
+        for (int i = 0; i < 6; ++i) {
+            const uint16_t lo = static_cast<uint16_t>(batt[3 + i * 2]);
+            const uint16_t hi = static_cast<uint16_t>(batt[4 + i * 2]);
+            out[i] = static_cast<int32_t>(static_cast<int16_t>(lo | (hi << 8)));
+        }
+        const float n = std::sqrt(float(out[0]) * float(out[0]) +
+                                  float(out[1]) * float(out[1]) +
+                                  float(out[2]) * float(out[2]));
+        return (n >= 150.0f && n <= 45000.0f);
+    }
+
     void writeDiagTmp(SourceKind src)
     {
         static const char *kSrcNames[] = { "none", "sysfs_qmi8658", "direct_i2c", "gd32_vi2", "sim_mock" };
@@ -815,6 +830,7 @@ private:
             bool    ae7 = false;
             int32_t vi1[3] = { 0, 0, 0 };
             uint8_t vi2[24] = {};
+            uint8_t batt[16] = {};
             for (int t = 0; t < 2; ++t) {
                 const uint32_t s1 = vehSeq_;
                 if (s1 & 1u) continue;
@@ -826,6 +842,7 @@ private:
                 vi1[1] = vehVi1_[1];
                 vi1[2] = vehVi1_[2];
                 std::memcpy(vi2, vehVi2_, 24);
+                std::memcpy(batt, vehBatt_, 16);
                 __sync_synchronize();
                 if (s1 == vehSeq_) break;
             }
@@ -849,9 +866,12 @@ private:
             }
 
             // 2. Pure-memory GD32 piggyback path (zero syscalls; checked BEFORE hw re-probing).
-            if (gotSrc == SrcNone && !ae7 &&
-                (pollGd32Vi2Sample(vi2, raw) || pollGd32Vi1Sample(vi1, raw))) {
-                gotSrc = SrcGd32Vi1;
+            if (gotSrc == SrcNone) {
+                if (ae7) {
+                    if (pollGd32Ae7BattSample(batt, raw)) gotSrc = SrcGd32Vi1;
+                } else if (pollGd32Vi2Sample(vi2, raw) || pollGd32Vi1Sample(vi1, raw)) {
+                    gotSrc = SrcGd32Vi1;
+                }
             }
 
             // 3. One-shot boot probe + single 5 s retry for soldered Linux QMI8658, then stop forever.
@@ -921,6 +941,7 @@ private:
     bool              vehAe7_        = false;
     int32_t           vehVi1_[3]     = { 0, 0, 0 };
     uint8_t           vehVi2_[24]    = {};
+    uint8_t           vehBatt_[16]   = {};
 
     HkImuCalConfig    cal_;
     uint32_t          lastCalReqSeq_ = 0;

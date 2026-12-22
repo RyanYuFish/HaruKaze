@@ -241,7 +241,7 @@ protected:
             else if (batt.u8[0] <= 100) socPct = static_cast<int16_t>(batt.u8[0]);
         }
         const uint8_t motorRaw  = vi3.u8[3];
-        const int16_t motorTemp = (motorRaw == 0xFFu) ? 0 : static_cast<int16_t>(motorRaw) - 40;
+        int16_t motorTemp = (motorRaw == 0xFFu) ? 0 : static_cast<int16_t>(motorRaw) - 40;
 
         uint16_t rawVolt10 = 0, rawCurr10 = 0, rawBattTemp = 0;
         memcpy(&rawVolt10,    &vi3.u8[11], 2);
@@ -250,8 +250,8 @@ protected:
         const float rawVoltV = (rawVolt10 != 0u && rawVolt10 != 0xFFFFu)
                              ? static_cast<float>(rawVolt10) * 0.1f : 0.0f;
         const float packVoltV = rawVoltV * cal_.volt_scale;
-        const float packTempC = (rawBattTemp == 0xFFFFu)
-                              ? 0.0f : (static_cast<float>(rawBattTemp) - 400.0f) * 0.1f;
+        float packTempC = (rawBattTemp == 0xFFFFu)
+                        ? 0.0f : (static_cast<float>(rawBattTemp) - 400.0f) * 0.1f;
         bool currEst = false;
         float packCurrA = 0.0f;
         if (isAe7_) {
@@ -283,6 +283,24 @@ protected:
         if (motorRaw != 0xFFu && motorTemp > -38 && motorTemp < 215) validMask |= 1u;
         if (vi1.i32[5] == 0 && ctrlTempC > -38 && ctrlTempC < 215) validMask |= 2u;
         if (rawBattTemp != 0xFFFFu && packTempC > -38 && packTempC < 215) validMask |= 4u;
+        if (isAe7_ && (vi2.u8[23] & 0x80u) != 0u) {
+            const uint8_t ae7MotRaw = vi2.u8[21];
+            if (ae7MotRaw != 0u && ae7MotRaw != 0xFFu) {
+                const int16_t mt = static_cast<int16_t>(ae7MotRaw) - 40;
+                if (mt > -38 && mt < 215) {
+                    motorTemp = mt;
+                    validMask |= 1u;
+                }
+            }
+            const uint8_t ae7TMaxRaw = vi2.u8[19];
+            if (!(validMask & 4u) && ae7TMaxRaw != 0u && ae7TMaxRaw != 0xFFu) {
+                const float pt = static_cast<float>(static_cast<int>(ae7TMaxRaw) - 40);
+                if (pt > -38.0f && pt < 150.0f) {
+                    packTempC = pt;
+                    validMask |= 4u;
+                }
+            }
+        }
         uint16_t frontKpa = 0, rearKpa = 0;
         int16_t frontC = 0, rearC = 0;
         if (tire.u32[1] >= 30 && tire.u32[1] <= 450) {

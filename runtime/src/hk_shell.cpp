@@ -56,7 +56,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.8.17";
+const char *kRuntimeVersion = "0.9.0";
 constexpr int kExitZeeLinkNoFrame = -1000;
 
 static const char *kAppAudioPlayer = "/usr/local/bin/audioplayer";
