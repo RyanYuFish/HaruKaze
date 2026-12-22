@@ -56,7 +56,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.8.14";
+const char *kRuntimeVersion = "0.8.17";
 constexpr int kExitZeeLinkNoFrame = -1000;
 
 static const char *kAppAudioPlayer = "/usr/local/bin/audioplayer";
@@ -987,12 +987,12 @@ private:
                 return true;
             }
             if (ch == '<') {
-                if (row_ >= 1 && row_ <= 3) triggerSettingsRow(row_, -1);
+                if (row_ == 1 || row_ == 2) triggerSettingsRow(row_, -1);
                 else zone_ = ZoneCategory;
                 return true;
             }
             if (ch == '>') {
-                if (row_ >= 1 && row_ <= 3) triggerSettingsRow(row_, +1);
+                if (row_ == 1 || row_ == 2) triggerSettingsRow(row_, +1);
                 else triggerSettingsRow(row_, 0);
                 return true;
             }
@@ -1045,29 +1045,20 @@ private:
         } else if (row == 1) {
             HkGuardConfig cfg;
             hkReadGuardShm(cfg);
-            cfg.imu_turn_reset_enable = cfg.imu_turn_reset_enable ? 0u : 1u;
-            ++cfg.flush_txt_seq;
-            hk_guard_save_all(&cfg);
-            notice_ = cfg.imu_turn_reset_enable
-                ? QString::fromUtf8("已开启 IMU 转向灯回正")
-                : QString::fromUtf8("已关闭 IMU 转向灯回正");
-        } else if (row == 2) {
-            HkGuardConfig cfg;
-            hkReadGuardShm(cfg);
             cfg.charge_guard_enable = cfg.charge_guard_enable ? 0u : 1u;
             ++cfg.flush_txt_seq;
             hk_guard_save_all(&cfg);
             notice_ = cfg.charge_guard_enable
                 ? QString::fromUtf8("已开启行驶充电动画保护")
                 : QString::fromUtf8("已关闭行驶充电动画保护");
-        } else if (row == 3) {
+        } else if (row == 2) {
             HkGuardConfig cfg;
             hkReadGuardShm(cfg);
             cfg.wallpaper_enable = cfg.wallpaper_enable ? 0u : 1u;
             ++cfg.flush_txt_seq;
             hk_guard_save_all(&cfg);
             const bool active = glass_.sync(QString::fromLatin1(kHaruKazeRoot),
-                                            cfg.wallpaper_enable != 0u);
+                                            cfg.wallpaper_enable != 0u, true);
             if (!cfg.wallpaper_enable) {
                 notice_ = QString::fromUtf8("已关闭自定义壁纸，恢复纯黑高对比背景");
             } else if (active) {
@@ -1077,7 +1068,7 @@ private:
                 noticeIsWarn_ = true;
                 noticeOk_ = false;
             }
-        } else if (row == 4) {
+        } else if (row == 3) {
             if (dir != 0) return;
             HkVehicleShm vh;
             const bool vok = hkReadVehicleShmStatic(vh);
@@ -1899,7 +1890,7 @@ private:
     int itemCountForCat(const QString &cid) const
     {
         if (cid == QLatin1String("inbox")) return inbox_.size();
-        if (cid == QLatin1String("settings")) return 5;
+        if (cid == QLatin1String("settings")) return 4;
         int n = 0;
         for (int i = 0; i < apps_.size(); ++i)
             if (apps_[i].category == cid) ++n;

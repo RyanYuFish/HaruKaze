@@ -356,6 +356,48 @@ static inline float hk_ecu_cal_compute_current_a(const HkEcuCalConfig *c, float 
     return raw_curr_a;
 }
 
+static inline float hk_ae7_decode_current_a(uint16_t raw_curr10, float power_w,
+                                            float pack_volt_v, bool is_charging,
+                                            uint8_t curr_mode, bool *estimated_out)
+{
+    if (estimated_out) *estimated_out = false;
+    if (curr_mode == HK_CURR_FORCE_PV) {
+        if (estimated_out) *estimated_out = true;
+        return (pack_volt_v > 20.0f) ? (power_w / pack_volt_v) : 0.0f;
+    }
+    bool raw_ok = false;
+    float cand = 0.0f;
+    if (raw_curr10 != 0u && raw_curr10 != 0xFFFFu) {
+        if (raw_curr10 >= 15000u && raw_curr10 <= 25000u) {
+            cand = static_cast<float>(static_cast<int32_t>(raw_curr10) - 20000) * 0.1f;
+            raw_ok = true;
+        } else if (raw_curr10 >= 5000u && raw_curr10 < 15000u) {
+            cand = static_cast<float>(static_cast<int32_t>(raw_curr10) - 10000) * 0.1f;
+            raw_ok = true;
+        }
+    }
+    if (!raw_ok) {
+        if (estimated_out) *estimated_out = true;
+        return (pack_volt_v > 20.0f) ? (power_w / pack_volt_v) : 0.0f;
+    }
+    if (is_charging) {
+        return (fabsf(cand) >= 0.2f) ? -fabsf(cand) : cand;
+    }
+    if (fabsf(cand) > 400.0f || (fabsf(power_w) < 150.0f && fabsf(cand) > 30.0f)) {
+        if (estimated_out) *estimated_out = true;
+        return (pack_volt_v > 20.0f) ? (power_w / pack_volt_v) : 0.0f;
+    }
+    if (fabsf(power_w) >= 250.0f && fabsf(cand) >= 2.0f && (power_w * cand) < 0.0f) {
+        cand = -cand;
+    }
+    if (curr_mode == HK_CURR_AUTO_PV &&
+        fabsf(cand) < 0.3f && pack_volt_v > 20.0f && fabsf(power_w) > 15.0f) {
+        if (estimated_out) *estimated_out = true;
+        return power_w / pack_volt_v;
+    }
+    return cand;
+}
+
 /* tmp file + rename; deliberately NO fsync/sync (kernel write-back protects NAND life). */
 static inline bool hk_ecu_write_atomic_raw(const char *tmp_path, const char *dst_path,
                                            const void *data, size_t len, bool ensure_dir)
@@ -450,7 +492,11 @@ static inline void hk_ecu_cal_sanitize(HkEcuCalConfig *c)
 {
     if (!c) return;
     c->magic = HK_VCAL_MAGIC;
+#ifdef HK_PUBLIC_V1_DEFAULTS
+    if (c->preset > HK_CAL_CUSTOM) c->preset = HK_CAL_STOCK_1X;
+#else
     if (c->preset > HK_CAL_CUSTOM) c->preset = HK_CAL_APT_DUAL;
+#endif
     if (c->curr_mode > HK_CURR_BUS_ONLY) c->curr_mode = HK_CURR_AUTO_PV;
     c->pwr_gain_low = hk_ecu_clampf(c->pwr_gain_low, 0.050f, 3.000f);
     c->pwr_knee_kw = hk_ecu_clampf(c->pwr_knee_kw, 0.0f, 80.0f);
@@ -462,7 +508,11 @@ static inline void hk_ecu_cal_sanitize(HkEcuCalConfig *c)
     c->speed_scale = hk_ecu_clampf(c->speed_scale, 0.500f, 1.500f);
 }
 
+#ifdef HK_PUBLIC_V1_DEFAULTS
+static inline bool hk_ecu_cal_load_nand(HkEcuCalConfig *c, uint8_t missing_default = HK_CAL_STOCK_1X)
+#else
 static inline bool hk_ecu_cal_load_nand(HkEcuCalConfig *c, uint8_t missing_default = HK_CAL_APT_DUAL)
+#endif
 {
     if (!c) return false;
     HkEcuCalConfig out;
@@ -582,7 +632,7 @@ static inline bool hk_ecu_cal_load_shm(HkEcuCalConfig *c)
 struct HkGuardConfig {
     uint32_t magic;
     uint8_t  charge_guard_enable;    /* default 1 */
-    uint8_t  imu_turn_reset_enable;  /* default 1 */
+    uint8_t  reserved_turn_reset;    /* ABI placeholder (retired imu_turn_reset_enable) */
     uint8_t  wallpaper_enable;       /* default 1: custom wallpaper + Material You glass */
     uint8_t  reserved;
     uint32_t flush_txt_seq;          /* hk-shell increments -> immediate hk-vehicle.txt flush */
@@ -591,13 +641,16 @@ struct HkGuardConfig {
 struct HkImuCalConfig {
     uint32_t magic;
     uint8_t  calibrated;             /* default 0 */
-    uint8_t  reserved[3];
+    uint8_t  raw_g0_valid;           /* default 0; appended safely at reserved slot */
+    uint8_t  reserved[2];
     uint32_t calibrate_req_seq;      /* hk-shell increments to request 1.5 s calibration */
     float    mount_pitch_deg;
     float    mount_roll_deg;
     float    acc_norm_1g;            /* stationary 1G norm reference */
     float    gyro_bias[3];
     float    rot[9];                 /* row-major 3x3 mounting rotation to horizontal body frame */
+    int16_t  raw_g0[3];              /* normalized raw chip-axis gravity (|g0|=4096) for MCU 0x21709700 */
+    int16_t  raw_g0_pad;
 };
 
 static inline void hk_guard_default(HkGuardConfig *c)
@@ -606,7 +659,7 @@ static inline void hk_guard_default(HkGuardConfig *c)
     memset(c, 0, sizeof(*c));
     c->magic = HK_GUARD_MAGIC;
     c->charge_guard_enable = 1u;
-    c->imu_turn_reset_enable = 1u;
+    c->reserved_turn_reset = 0u;
     c->wallpaper_enable = 1u;
     c->flush_txt_seq = 0u;
 }
@@ -616,7 +669,6 @@ static inline void hk_guard_sanitize(HkGuardConfig *c)
     if (!c) return;
     c->magic = HK_GUARD_MAGIC;
     if (c->charge_guard_enable > 1u) c->charge_guard_enable = 1u;
-    if (c->imu_turn_reset_enable > 1u) c->imu_turn_reset_enable = 1u;
     if (c->wallpaper_enable > 1u) c->wallpaper_enable = 1u;
 }
 
@@ -626,7 +678,10 @@ static inline void hk_imu_cal_default(HkImuCalConfig *c)
     memset(c, 0, sizeof(*c));
     c->magic = HK_IMUCAL_MAGIC;
     c->calibrated = 0u;
+    c->raw_g0_valid = 0u;
     c->calibrate_req_seq = 0u;
+    c->raw_g0[0] = 0; c->raw_g0[1] = 0; c->raw_g0[2] = 0;
+    c->raw_g0_pad = 0;
     c->rot[0] = 1.0f; c->rot[1] = 0.0f; c->rot[2] = 0.0f;
     c->rot[3] = 0.0f; c->rot[4] = 1.0f; c->rot[5] = 0.0f;
     c->rot[6] = 0.0f; c->rot[7] = 0.0f; c->rot[8] = 1.0f;
@@ -650,12 +705,10 @@ static inline bool hk_guard_save_all(const HkGuardConfig *c)
     const int n = snprintf(text, sizeof(text),
                            "magic=0x%08x\n"
                            "charge_guard_enable=%u\n"
-                           "imu_turn_reset_enable=%u\n"
                            "wallpaper_enable=%u\n"
                            "flush_txt_seq=%u\n",
                            (unsigned)copy.magic,
                            (unsigned)copy.charge_guard_enable,
-                           (unsigned)copy.imu_turn_reset_enable,
                            (unsigned)copy.wallpaper_enable,
                            (unsigned)copy.flush_txt_seq);
     bool ok_text = false;
@@ -691,8 +744,6 @@ static inline bool hk_guard_parse_text(const char *buf, HkGuardConfig *out)
                 magic_ok = (static_cast<uint32_t>(strtoul(val, nullptr, 0)) == HK_GUARD_MAGIC);
             } else if (strcmp(key, "charge_guard_enable") == 0) {
                 tmp.charge_guard_enable = static_cast<uint8_t>(strtoul(val, nullptr, 0) != 0 ? 1u : 0u);
-            } else if (strcmp(key, "imu_turn_reset_enable") == 0) {
-                tmp.imu_turn_reset_enable = static_cast<uint8_t>(strtoul(val, nullptr, 0) != 0 ? 1u : 0u);
             } else if (strcmp(key, "wallpaper_enable") == 0) {
                 tmp.wallpaper_enable = static_cast<uint8_t>(strtoul(val, nullptr, 0) != 0 ? 1u : 0u);
             } else if (strcmp(key, "flush_txt_seq") == 0) {
@@ -786,6 +837,13 @@ static inline bool hk_imu_cal_save_all(const HkImuCalConfig *c)
         if (m <= 0 || static_cast<size_t>(n + m) >= sizeof(text)) return false;
         n += m;
     }
+    if (copy.raw_g0_valid) {
+        const int m = snprintf(text + n, sizeof(text) - static_cast<size_t>(n),
+                               "raw_g0=%d,%d,%d\n",
+                               (int)copy.raw_g0[0], (int)copy.raw_g0[1], (int)copy.raw_g0[2]);
+        if (m <= 0 || static_cast<size_t>(n + m) >= sizeof(text)) return false;
+        n += m;
+    }
     const bool ok_text = hk_ecu_write_atomic_raw(HK_IMUCAL_NAND_TMP, HK_IMUCAL_NAND_PATH,
                                                  text, static_cast<size_t>(n), true);
     const bool ok_shm = hk_imu_cal_write_shm(&copy);
@@ -832,6 +890,14 @@ static inline bool hk_imu_cal_parse_text(const char *buf, HkImuCalConfig *out)
             } else if (strncmp(key, "rot", 3) == 0) {
                 const int idx = atoi(key + 3);
                 if (idx >= 0 && idx < 9) tmp.rot[idx] = static_cast<float>(strtod(val, nullptr));
+            } else if (strcmp(key, "raw_g0") == 0) {
+                int gx = 0, gy = 0, gz = 0;
+                if (sscanf(val, "%d,%d,%d", &gx, &gy, &gz) == 3) {
+                    tmp.raw_g0[0] = static_cast<int16_t>(gx);
+                    tmp.raw_g0[1] = static_cast<int16_t>(gy);
+                    tmp.raw_g0[2] = static_cast<int16_t>(gz);
+                    tmp.raw_g0_valid = 1u;
+                }
             }
         }
         if (!nl) break;

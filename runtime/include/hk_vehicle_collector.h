@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <vector>
 
 namespace hk_veh {
 
@@ -31,6 +32,8 @@ typedef void     (*FnSret)(void *sret, void *self);
 typedef int      (*FnScalarInt)(void *self);
 typedef uint8_t  (*FnScalarU8)(void *self);
 typedef uint32_t (*FnScalarU32)(void *self);
+typedef void *   (*FnCfcpGetInstance)();
+typedef int      (*FnCfcpSetBytes)(void *self, int propId, int areaId, std::vector<uint8_t> val);
 
 static const char *kImuSysfsSensor =
     "/tmp/.hk-legacy-imu-disabled";
@@ -45,7 +48,11 @@ public:
     {
         isAe7_ = hostIsAe7();
         memset(&cal_, 0, sizeof(cal_));
+#ifdef HK_PUBLIC_V1_DEFAULTS
+        hk_ecu_cal_apply_preset(&cal_, HK_CAL_STOCK_1X);
+#else
         hk_ecu_cal_apply_preset(&cal_, isAe7_ ? HK_CAL_STOCK_1X : HK_CAL_APT_DUAL);
+#endif
         lastResetTripSeq_ = cal_.reset_trip_seq;
         hk_guard_default(&guard_);
         memset(&imuShared_, 0, sizeof(imuShared_));
@@ -54,7 +61,7 @@ public:
         pthread_mutex_init(&mtx_, nullptr);
         pthread_cond_init(&cv_, nullptr);
         threadStarted_ = (pthread_create(&writerThread_, nullptr, &Collector::writerMain, this) == 0);
-        imuStarted_ = (pthread_create(&imuThread_, nullptr, &Collector::imuMain, this) == 0);
+        imuStarted_ = false; // Legacy 20 Hz sysfs IMU thread retired; hk_imu::Engine owns IMU.
         timerId_ = startTimer(100); // 10 Hz steady sampling on Launcher main thread
     }
 
@@ -90,8 +97,8 @@ protected:
     void timerEvent(QTimerEvent *) override
     {
         if (!shm_) return;
-        // 500 ms hot reload of shared configuration mirrors from tmpfs (zero NAND I/O).
-        if ((++tickCount_ % 5u) == 0u) {
+        // 1000 ms hot reload of shared configuration mirrors from tmpfs (zero NAND I/O).
+        if ((++tickCount_ % 10u) == 0u) {
             // Before the low-priority writer worker finishes loading NAND config once,
             // keep the constructor default preset (AE7: STOCK_1X, AE5i: APT_DUAL) so a
             // stale /tmp mirror can never apply the wrong platform coefficients early.
@@ -116,6 +123,24 @@ protected:
                 }
             }
             if (!hk_guard::isInstalled()) hk_guard::ensureInstalled();
+            if (!isAe7_) {
+                HkImuCalConfig imc;
+                if (hk_imu_cal_load_shm(&imc)) {
+                    const bool firstLoad = !imuCalLoaded_;
+                    const bool seqChanged = imuCalLoaded_ && (imc.calibrate_req_seq != lastImuCalSeq_);
+                    imuCalLoaded_ = true;
+                    lastImuCalSeq_ = imc.calibrate_req_seq;
+                    if (imc.raw_g0_valid) {
+                        if (seqChanged && imc.calibrated) {
+                            sendMcuRawG0(imc.raw_g0);
+                            mcuG0ColdSent_ = true;
+                        } else if (!mcuG0ColdSent_ && vi2SeenOnline_ && (firstLoad || imc.calibrated)) {
+                            sendMcuRawG0(imc.raw_g0);
+                            mcuG0ColdSent_ = true;
+                        }
+                    }
+                }
+            }
         }
         if (!symsReady_ && (++resolveRetry_ % 10u) == 0u) {
             resolveSymbols();
@@ -134,6 +159,9 @@ protected:
         Scratch vi1{}, vi2{}, vi3{}, lamp{}, batt{}, tripTot{}, trip1{}, tire{}, sys{}, chg{}, pilot{};
         if (fnVi1_)     fnVi1_(&vi1, self);
         if (fnVi2_)     fnVi2_(&vi2, self);
+        if (!vi2SeenOnline_ && ((vi2.u32[0] | vi2.u32[1] | vi2.u32[2] | vi2.u32[3]) != 0u)) {
+            vi2SeenOnline_ = true;
+        }
         if (fnVi3_)     fnVi3_(&vi3, self);
         if (fnLamp_)    fnLamp_(&lamp, self);
         if (fnBatt_)    fnBatt_(&batt, self);
@@ -180,17 +208,12 @@ protected:
 
         const bool isReady   = ((lampB4 & 0xC0u) != 0u);
         const bool isReverse = ((lampB12 & 0x0Cu) != 0u);
-        const bool isHold    = !isAe7_ &&
-                               (((lampB7 & 0x03u) != 0u) || (vi2.u8[5] != 0u));
+        const bool isHold    = ((lampB7 & 0x03u) != 0u) || (vi2.u8[5] != 0u);
         uint8_t gear = 0; // 0=P, 1=H, 2=D, 3=R
         if (isReverse) gear = 3;
         else if (isHold) gear = 1;
         else if (vi2.u8[4] == 3 || cfride != 0 || isReady) gear = 2;
-        // AE7 vi2[4] uses a different parked value (3); parked is derived from
-        // ready/cfride/speed rather than the legacy AE5i gear byte.
-        const bool ridingOrReady = isReady || cfride != 0 || rawSpeedKmh > 0.5f ||
-                                   (!isAe7_ && gear != 0);
-        if (isAe7_ && !ridingOrReady) gear = 0;
+        const bool ridingOrReady = isReady || cfride != 0 || gear != 0 || rawSpeedKmh > 0.5f;
         if (ridingOrReady) lastRidingMs_ = nowMs;
         const bool suppressCharge = ridingOrReady || (lastRidingMs_ != 0 && nowMs - lastRidingMs_ < 2000ULL);
         const bool chargingField = isAe7_ ? ((lampB8 & 0x30u) != 0u) : ((lampB8 & 0x50u) != 0u);
@@ -232,17 +255,10 @@ protected:
         bool currEst = false;
         float packCurrA = 0.0f;
         if (isAe7_) {
-            // AE7 vi3[13..14] power_batt_current: raw u16, 0.1 A/LSB, zero at
-            // 10000 (verified via BaseWidget::slots_power_batt_current literal
-            // pool 0xf80f0..0xf80ff: d17=0.1, d0=1000.0 -> raw*0.1-1000).
-            // Positive = discharge/drive, negative = regen/charge.
-            const bool rawCurrValid = (rawCurr10 != 0u && rawCurr10 != 0xFFFFu);
-            if (rawCurrValid && cal_.curr_mode != HK_CURR_FORCE_PV) {
-                packCurrA = static_cast<float>(rawCurr10) * 0.1f - 1000.0f;
-                currEst = false;
-            } else {
-                packCurrA = packVoltV > 20.0f ? powerW / packVoltV : 0.0f;
-                currEst = true;
+            packCurrA = hk_ae7_decode_current_a(
+                rawCurr10, powerW, packVoltV, isCharging, cal_.curr_mode, &currEst);
+            if (isCharging && powerW == 0.0f && fabsf(packCurrA) >= 0.2f) {
+                powerW = packVoltV * packCurrA;
             }
         } else {
             float rawCurrA = 0.0f;
@@ -884,7 +900,27 @@ private:
         fnCfRide_  = reinterpret_cast<FnScalarU8>(lookupSym("_ZN12MCUCOMModule17mcucom_get_cfrideEv"));
         fnBatType_ = reinterpret_cast<FnScalarU32>(lookupSym("_ZN12MCUCOMModule22mcucom_get_BatteryTypeEv"));
 
+        if (!isAe7_) {
+            fnCfcpInst_     = reinterpret_cast<FnCfcpGetInstance>(lookupSym("_ZN11CfcpControl11getInstanceEv"));
+            fnCfcpSetBytes_ = reinterpret_cast<FnCfcpSetBytes>(lookupSym("_ZN11CfcpControl24setBytesVehiclePropValueEiiSt6vectorIhSaIhEE"));
+        }
+
         symsReady_ = (mInstancePtr_ != nullptr && fnVi1_ != nullptr && fnBatt_ != nullptr);
+    }
+
+    void sendMcuRawG0(const int16_t g0[3])
+    {
+        if (isAe7_ || !fnCfcpInst_ || !fnCfcpSetBytes_) return;
+        void *inst = fnCfcpInst_();
+        if (!inst) return;
+        std::vector<uint8_t> payload(8u, 0u);
+        memcpy(&payload[0], &g0[0], 2u);
+        memcpy(&payload[2], &g0[1], 2u);
+        memcpy(&payload[4], &g0[2], 2u);
+        payload[6] = 0xA5u;
+        payload[7] = static_cast<uint8_t>(
+            payload[0] ^ payload[1] ^ payload[2] ^ payload[3] ^ payload[4] ^ payload[5] ^ 0x5Au);
+        (void)fnCfcpSetBytes_(inst, 0x21709700, 0, payload);
     }
 
     void queueTxtSnapshot()
@@ -912,7 +948,7 @@ private:
             post = true;
         } else if (guardHits != lastGuardHitsTxt_) {
             post = true;
-        } else if (nowMs - lastTxtMs_ >= 2000ULL) {
+        } else if (nowMs - lastTxtMs_ >= 15000ULL) {
             post = (gear != lastGear_) || (ride != lastRide_) || (soc != lastSoc_) ||
                    (flags != lastFlags_) ||
                    fabsf(spd - lastSpd_) >= 0.2f || fabsf(pwr - lastPwr_) >= 15.0f ||
@@ -940,7 +976,11 @@ private:
         hk_guard_load_nand(&initGuard);
         HkEcuCalConfig initCal;
         memset(&initCal, 0, sizeof(initCal));
+#ifdef HK_PUBLIC_V1_DEFAULTS
+        hk_ecu_cal_load_nand(&initCal, HK_CAL_STOCK_1X);
+#else
         hk_ecu_cal_load_nand(&initCal, hostIsAe7() ? HK_CAL_STOCK_1X : HK_CAL_APT_DUAL);
+#endif
         self->calNandReady_ = true;
         HkVehicleShm local;
         for (;;) {
@@ -998,6 +1038,12 @@ private:
     FnScalarInt fnPwrOn_ = nullptr, fnAccStat_ = nullptr;
     FnScalarU8  fnCfRide_ = nullptr;
     FnScalarU32 fnBatType_ = nullptr;
+    FnCfcpGetInstance fnCfcpInst_ = nullptr;
+    FnCfcpSetBytes    fnCfcpSetBytes_ = nullptr;
+    bool imuCalLoaded_ = false;
+    bool vi2SeenOnline_ = false;
+    bool mcuG0ColdSent_ = false;
+    uint32_t lastImuCalSeq_ = 0;
 
     HkEcuCalConfig cal_;
     bool isAe7_ = false;

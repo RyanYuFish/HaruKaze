@@ -58,7 +58,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.8.14";
+const char *kRuntimeVersion = "0.8.17";
 constexpr int kExitZeeLinkNoFrame = -1000;
 static quint32 hkFbPartialCopies = 0, hkFbFullCopies = 0;
 

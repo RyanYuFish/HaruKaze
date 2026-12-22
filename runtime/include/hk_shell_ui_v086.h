@@ -13,6 +13,7 @@
 
 #include "hk_vehicle_shm.h"
 #include "hk_wall_shm.h"
+#include <time.h>
 
 #include <QtCore/qdatetime.h>
 #include <QtCore/qdir.h>
@@ -323,21 +324,44 @@ public:
     {
     }
 
-    bool sync(const QString &hkRoot, bool enabled)
+    bool sync(const QString &hkRoot, bool enabled, bool force = false)
     {
+        const uint64_t nowMs = wallMonoMs();
         if (!enabled) {
+            lastEnabled_ = false;
+            syncCheckedOnce_ = true;
+            lastSyncMs_ = nowMs;
             release();
             return false;
         }
 
+        if (!force && syncCheckedOnce_ && lastEnabled_ &&
+            nowMs >= lastSyncMs_ && (nowMs - lastSyncMs_) < 5000ULL) {
+            return active_;
+        }
+        lastEnabled_ = true;
+        syncCheckedOnce_ = true;
+        lastSyncMs_ = nowMs;
+
         const QString propName = readNativeWallpaperProp();
+        if (!force && active_ && propName == cachedProp_ && !cachedPath_.isEmpty()) {
+            QFileInfo cfi(cachedPath_);
+            if (cfi.exists() &&
+                cfi.lastModified().toMSecsSinceEpoch() == cachedMtime_ &&
+                cfi.size() == cachedSize_) {
+                return true;
+            }
+        }
+
         const QString path = findNativeOrFallbackWallpaper(hkRoot, propName);
         if (path.isEmpty()) {
             release();
+            cachedProp_ = propName;
             missingFile_ = true;
             return false;
         }
         missingFile_ = false;
+        cachedProp_ = propName;
 
         QFileInfo fi(path);
         const qint64 mtime = fi.lastModified().toMSecsSinceEpoch();
@@ -399,17 +423,22 @@ public:
         cachedMtime_ = mtime;
         cachedSize_  = fsize;
         active_      = true;
+        bakeStaticSurfaces();
         return true;
     }
 
     void release()
     {
-        if (active_ || !wallSharp_.isNull() || !wallBlur_.isNull()) {
-            wallSharp_ = QImage();
-            wallBlur_  = QImage();
+        if (active_ || !wallSharp_.isNull() || !wallBlur_.isNull() ||
+            !backdropBaked_.isNull() || !rightCardBaked_.isNull()) {
+            wallSharp_      = QImage();
+            wallBlur_       = QImage();
+            backdropBaked_  = QImage();
+            rightCardBaked_ = QImage();
         }
         active_      = false;
         cachedPath_.clear();
+        cachedProp_.clear();
         cachedMtime_ = 0;
         cachedSize_  = 0;
         palette_     = buildMonetFromHue(210, false);
@@ -423,11 +452,17 @@ public:
 
     void paintBackdrop(QPainter &p, QImage &backBuf) const
     {
+        if (active_ && backdropBaked_.size() == backBuf.size()) {
+            std::memcpy(backBuf.bits(), backdropBaked_.constBits(),
+                        static_cast<size_t>(kViewportW) * static_cast<size_t>(kViewportH) * 4u);
+            return;
+        }
         if (active_ && wallSharp_.size() == backBuf.size()) {
             std::memcpy(backBuf.bits(), wallSharp_.constBits(),
                         static_cast<size_t>(kViewportW) * static_cast<size_t>(kViewportH) * 4u);
         } else {
-            p.fillRect(QRect(0, 0, kViewportW, kViewportH), QColor(0, 0, 0));
+            std::memset(backBuf.bits(), 0,
+                        static_cast<size_t>(kViewportW) * static_cast<size_t>(kViewportH) * 4u);
         }
         paintCenterColumnSurface(p);
     }
@@ -439,6 +474,13 @@ public:
 
     void paintRightCardSurface(QPainter &p) const
     {
+        if (active_ && !rightCardBaked_.isNull()) {
+            p.save();
+            p.setCompositionMode(QPainter::CompositionMode_Source);
+            p.drawImage(rightCardRect().topLeft(), rightCardBaked_);
+            p.restore();
+            return;
+        }
         paintLayeredRect(p, rightCardRect(), 16.0f, palette_.surfaceCard);
     }
 
@@ -514,6 +556,44 @@ public:
     }
 
 private:
+    static uint64_t wallMonoMs()
+    {
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 0;
+        ::clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
+               static_cast<uint64_t>(ts.tv_nsec / 1000000L);
+    }
+
+    void bakeStaticSurfaces()
+    {
+        if (!active_ || wallSharp_.isNull()) {
+            backdropBaked_  = QImage();
+            rightCardBaked_ = QImage();
+            return;
+        }
+        backdropBaked_ = wallSharp_.copy();
+        {
+            QPainter bp(&backdropBaked_);
+            paintLayeredRect(bp, centerPanelRect(), 16.0f, palette_.centerSurface);
+        }
+        const QRect rrc = rightCardRect();
+        rightCardBaked_ = wallSharp_.copy(rrc);
+        {
+            QPainter rp(&rightCardBaked_);
+            rp.translate(-rrc.left(), -rrc.top());
+            paintLayeredRect(rp, rrc, 16.0f, palette_.surfaceCard);
+        }
+    }
+
+    uint64_t lastSyncMs_      = 0;
+    bool     lastEnabled_     = false;
+    bool     syncCheckedOnce_ = false;
+    QString  cachedProp_;
+    QImage   backdropBaked_;
+    QImage   rightCardBaked_;
+
     void paintLayeredRect(QPainter &p, const QRect &rc, qreal radius, const QColor &fillCol) const
     {
         p.save();
@@ -687,7 +767,7 @@ inline void paintAndroidTvSettingsList(QPainter &p,
     const uint32_t hits  = vehSnap ? vehSnap->charge_guard_hits : 0u;
 
     struct RowSpec { QString title; QString sub; bool isToggle; bool checked; };
-    RowSpec rows[5];
+    RowSpec rows[4];
 
     rows[0].title    = QString::fromUtf8("IMU 水平零点校准");
     rows[0].sub      = imuCalibrating
@@ -699,41 +779,34 @@ inline void paintAndroidTvSettingsList(QPainter &p,
     rows[0].isToggle = false;
     rows[0].checked  = false;
 
-    rows[1].title    = QString::fromUtf8("IMU 转向灯回正");
-    rows[1].sub      = guardCfg.imu_turn_reset_enable
-        ? QString::fromUtf8("已开启 · 过弯回正辅助灭灯")
-        : QString::fromUtf8("已关闭");
-    rows[1].isToggle = true;
-    rows[1].checked  = (guardCfg.imu_turn_reset_enable != 0u);
-
-    rows[2].title    = QString::fromUtf8("行驶充电动画保护");
-    rows[2].sub      = guardCfg.charge_guard_enable
+    rows[1].title    = QString::fromUtf8("行驶充电动画保护");
+    rows[1].sub      = guardCfg.charge_guard_enable
         ? QString::fromUtf8("已开启 · 本次拦截 %1 次误报").arg(hits)
         : QString::fromUtf8("已关闭");
-    rows[2].isToggle = true;
-    rows[2].checked  = (guardCfg.charge_guard_enable != 0u);
+    rows[1].isToggle = true;
+    rows[1].checked  = (guardCfg.charge_guard_enable != 0u);
 
-    rows[3].title    = QString::fromUtf8("原车自定义壁纸与毛玻璃");
-    rows[3].sub      = !guardCfg.wallpaper_enable
+    rows[2].title    = QString::fromUtf8("自定义壁纸与毛玻璃");
+    rows[2].sub      = !guardCfg.wallpaper_enable
         ? QString::fromUtf8("已关闭 · 纯黑无边框融合模式")
         : (glass.isActive()
                ? (glass.isFromNativeVehicle()
                       ? QString::fromUtf8("已同步原车壁纸 · 渐变柔化已启用")
                       : QString::fromUtf8("已加载自定义壁纸 · 渐变柔化已启用"))
                : QString::fromUtf8("未检测到原车壁纸 · 当前保持纯黑底"));
-    rows[3].isToggle = true;
-    rows[3].checked  = (guardCfg.wallpaper_enable != 0u);
+    rows[2].isToggle = true;
+    rows[2].checked  = (guardCfg.wallpaper_enable != 0u);
 
-    rows[4].title    = QString::fromUtf8("导出当前车况快照");
-    rows[4].sub      = QString::fromUtf8("写入 userdata/harukaze/hk-vehicle.txt");
-    rows[4].isToggle = false;
-    rows[4].checked  = false;
+    rows[3].title    = QString::fromUtf8("导出当前车况快照");
+    rows[3].sub      = QString::fromUtf8("写入 userdata/harukaze/hk-vehicle.txt");
+    rows[3].isToggle = false;
+    rows[3].checked  = false;
 
     const QFont titleF = pxFont(fontFamily, 16, true);
     const QFont subF   = pxFont(fontFamily, 12, false);
     const QFontMetrics subFm(subF);
 
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < 4; ++i) {
         const QRect rowRc(kCenterX + 12, 54 + i * 68, kCenterW - 24, 60);
         const bool sel = showSelection && (i == selectedRow);
         const bool pri = sel && listHasFocus;
@@ -813,16 +886,11 @@ inline void paintSettingsDetailCard(QPainter &p,
             : QString::fromUtf8("自动测算斜装仪表的重力旋转矩阵，将平地直立姿态归零，供压弯倾角与 G 值功能直接消费。");
         break;
     case 1:
-        secTitle  = QString::fromUtf8("转向灯姿态回正");
-        pillLabel = guardCfg.imu_turn_reset_enable ? QString::fromUtf8("已启用") : QString::fromUtf8("已停用");
-        descBody  = QString::fromUtf8("融合车身压弯横滚角与航向变化识别出弯回正时机；驻车或低速等红灯期间自动冻结，避免误灭转向灯。");
-        break;
-    case 2:
         secTitle  = QString::fromUtf8("行驶态防霸屏保护");
         pillLabel = guardCfg.charge_guard_enable ? QString::fromUtf8("已拦截 %1 次").arg(hits) : QString::fromUtf8("已停用");
         descBody  = QString::fromUtf8("车辆处于 READY 或有轮速时，静默阻断第三方计量器在大回充时误触发的全屏充电动画，驻车充电不受影响。");
         break;
-    case 3:
+    case 2:
         secTitle  = QString::fromUtf8("柔化壁纸与渐变无界融合");
         pillLabel = glass.isActive()
             ? QString::fromUtf8("色相 %1°").arg(glass.palette().hue)

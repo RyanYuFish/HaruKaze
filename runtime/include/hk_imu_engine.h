@@ -633,6 +633,7 @@ private:
             lastCalReqSeq_ = shmCfg.calibrate_req_seq;
             calAccumN_ = 0;
             for (int i = 0; i < 6; ++i) calSum_[i] = 0.0;
+            for (int i = 0; i < 3; ++i) rawCalSum_[i] = 0.0;
             calActive_ = true;
         }
     }
@@ -648,6 +649,7 @@ private:
 
         if (calActive_) {
             for (int i = 0; i < 6; ++i) calSum_[i] += static_cast<double>(pre[i]);
+            for (int i = 0; i < 3; ++i) rawCalSum_[i] += static_cast<double>(raw[i]);
             if (++calAccumN_ >= 30) {
                 calActive_ = false;
                 const float ax = static_cast<float>(calSum_[0] / 30.0);
@@ -670,6 +672,18 @@ private:
                         cal_.gyro_bias[0]      = static_cast<float>(calSum_[3] / 30.0);
                         cal_.gyro_bias[1]      = static_cast<float>(calSum_[4] / 30.0);
                         cal_.gyro_bias[2]      = static_cast<float>(calSum_[5] / 30.0);
+                        const double rmx = rawCalSum_[0] / 30.0;
+                        const double rmy = rawCalSum_[1] / 30.0;
+                        const double rmz = rawCalSum_[2] / 30.0;
+                        const double rn  = std::sqrt(rmx * rmx + rmy * rmy + rmz * rmz);
+                        if (rn >= 1500.0 && rn <= 6500.0) {
+                            cal_.raw_g0[0]    = static_cast<int16_t>(::lround(rmx * 4096.0 / rn));
+                            cal_.raw_g0[1]    = static_cast<int16_t>(::lround(rmy * 4096.0 / rn));
+                            cal_.raw_g0[2]    = static_cast<int16_t>(::lround(rmz * 4096.0 / rn));
+                            cal_.raw_g0_valid = 1u;
+                        } else {
+                            cal_.raw_g0_valid = 0u;
+                        }
                         cal_.calibrated        = 1u;
                         cal_.calibrate_req_seq = lastCalReqSeq_;
                         (void)hk_imu_cal_save_all(&cal_);
@@ -818,11 +832,9 @@ private:
 
             int32_t    raw[6] = { 0, 0, 0, 0, 0, 0 };
             SourceKind gotSrc = SrcNone;
+            bool       hwProbedNow = false;
 
-            if (sensordataPath_[0] == '\0' && (lastProbeMs == 0 || nowMs - lastProbeMs >= 3000ULL)) {
-                tryEnsureQmiKernelModule();
-                if (findSysfsNodes()) triggerSysfsInitImu();
-            }
+            // 1. Active Linux sysfs / direct I2C paths (only if already discovered).
             if (sensordataPath_[0] != '\0') {
                 if (pollSysfsSample(raw)) {
                     gotSrc = SrcSysfs;
@@ -832,30 +844,51 @@ private:
                     if (pollSysfsSample(raw)) gotSrc = SrcSysfs;
                 }
             }
-
-            if (gotSrc == SrcNone) {
-                if (i2cFd_ < 0 && (lastProbeMs == 0 || nowMs - lastProbeMs >= 3000ULL)) {
-                    (void)probeAndInitDirectI2c();
-                }
-                if (pollDirectI2cSample(raw)) gotSrc = SrcDirectI2c;
+            if (gotSrc == SrcNone && i2cFd_ >= 0 && pollDirectI2cSample(raw)) {
+                gotSrc = SrcDirectI2c;
             }
 
+            // 2. Pure-memory GD32 piggyback path (zero syscalls; checked BEFORE hw re-probing).
             if (gotSrc == SrcNone && !ae7 &&
                 (pollGd32Vi2Sample(vi2, raw) || pollGd32Vi1Sample(vi1, raw))) {
                 gotSrc = SrcGd32Vi1;
             }
 
-            if (gotSrc == SrcNone && ::access("/tmp/hk-imu-sim.txt", R_OK) == 0) {
-                char mbuf[128];
-                if (readSmallTextFile("/tmp/hk-imu-sim.txt", mbuf, sizeof(mbuf)) > 0 &&
-                    parseSixIntsFlexible(mbuf, raw) &&
-                    (raw[0] != 0 || raw[1] != 0 || raw[2] != 0)) {
-                    gotSrc = SrcSimMock;
+            // 3. One-shot boot probe + single 5 s retry for soldered Linux QMI8658, then stop forever.
+            if (gotSrc == SrcNone && hwProbeCount_ < 2 &&
+                (lastProbeMs == 0 || nowMs - lastProbeMs >= 5000ULL)) {
+                hwProbedNow = true;
+                ++hwProbeCount_;
+                lastProbeMs = nowMs;
+                if (sensordataPath_[0] == '\0') {
+                    tryEnsureQmiKernelModule();
+                    if (findSysfsNodes()) triggerSysfsInitImu();
+                    if (sensordataPath_[0] != '\0' && pollSysfsSample(raw)) gotSrc = SrcSysfs;
+                }
+                if (gotSrc == SrcNone && i2cFd_ < 0) {
+                    (void)probeAndInitDirectI2c();
+                    if (i2cFd_ >= 0 && pollDirectI2cSample(raw)) gotSrc = SrcDirectI2c;
                 }
             }
 
-            if (lastProbeMs == 0 || nowMs - lastProbeMs >= 3000ULL) lastProbeMs = nowMs;
-            writeDiagTmp(gotSrc);
+            // 4. Simulation mock fallback (throttled to 0.5 Hz when offline).
+            if (gotSrc == SrcNone && (lastSimCheckMs_ == 0 || nowMs - lastSimCheckMs_ >= 2000ULL)) {
+                lastSimCheckMs_ = nowMs;
+                if (::access("/tmp/hk-imu-sim.txt", R_OK) == 0) {
+                    char mbuf[128];
+                    if (readSmallTextFile("/tmp/hk-imu-sim.txt", mbuf, sizeof(mbuf)) > 0 &&
+                        parseSixIntsFlexible(mbuf, raw) &&
+                        (raw[0] != 0 || raw[1] != 0 || raw[2] != 0)) {
+                        gotSrc = SrcSimMock;
+                    }
+                }
+            }
+
+            if (!diagWrittenOnce_ || gotSrc != lastDiagSrc_ || hwProbedNow) {
+                diagWrittenOnce_ = true;
+                lastDiagSrc_ = gotSrc;
+                writeDiagTmp(gotSrc);
+            }
 
             if (gotSrc != SrcNone) {
                 staleTicks = 0;
@@ -865,7 +898,7 @@ private:
                     staleTicks = 20;
                     publishOffline();
                 }
-                ::usleep(250000);
+                ::usleep(staleTicks >= 20 ? 500000 : 250000);
                 continue;
             }
             ::usleep(50000);
@@ -894,6 +927,7 @@ private:
     bool              calActive_     = false;
     int               calAccumN_     = 0;
     double            calSum_[6]     = {};
+    double            rawCalSum_[3]  = {};
 
     bool              filtInit_      = false;
     float             liveNorm_      = 0.0f;
@@ -905,6 +939,10 @@ private:
 
     bool              koAttempted_     = false;
     bool              sysfsReinitDone_ = false;
+    int               hwProbeCount_    = 0;
+    uint64_t          lastSimCheckMs_  = 0;
+    SourceKind        lastDiagSrc_     = SrcNone;
+    bool              diagWrittenOnce_ = false;
     char              sysfsDir_[160]       = {};
     char              sensordataPath_[192] = {};
     char              initImuPath_[192]    = {};
