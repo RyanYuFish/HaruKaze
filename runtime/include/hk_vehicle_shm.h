@@ -14,7 +14,9 @@
 
 #define HK_VEHICLE_SHM_PATH  "/tmp/hk-vehicle.shm"
 /* JeeTerm file-manager visible text snapshot (yaffs2: keep names <= 15 chars). */
+#ifndef HK_VEHICLE_DIR_PATH
 #define HK_VEHICLE_DIR_PATH  "/media/flash/userdata/harukaze"
+#endif
 #define HK_VEHICLE_TXT_PATH  "/media/flash/userdata/harukaze/hk-vehicle.txt"
 #define HK_VEHICLE_TMP_PATH  "/media/flash/userdata/harukaze/.hkv.tmp"
 #define HK_VEHICLE_SHM_MAGIC 0x48564b48u /* 'HKVH' */
@@ -623,10 +625,18 @@ static inline bool hk_ecu_cal_load_shm(HkEcuCalConfig *c)
 #define HK_GUARD_SHM_TMP   "/tmp/.grd.tmp"
 #define HK_GUARD_MAGIC     0x44524748u /* 'HGRD' */
 
+#ifndef HK_IMUCAL_NAND_PATH
 #define HK_IMUCAL_NAND_PATH "/media/flash/userdata/harukaze/imu_cal.cfg"
+#endif
+#ifndef HK_IMUCAL_NAND_TMP
 #define HK_IMUCAL_NAND_TMP  "/media/flash/userdata/harukaze/.imuc.tmp"
+#endif
+#ifndef HK_IMUCAL_SHM_PATH
 #define HK_IMUCAL_SHM_PATH  "/tmp/hk-imucal.bin"
+#endif
+#ifndef HK_IMUCAL_SHM_TMP
 #define HK_IMUCAL_SHM_TMP   "/tmp/.imuc.tmp"
+#endif
 #define HK_IMUCAL_MAGIC     0x43554d49u /* 'IMUC' */
 
 struct HkGuardConfig {
@@ -806,7 +816,7 @@ static inline bool hk_imu_cal_write_shm(const HkImuCalConfig *c)
                                    &copy, sizeof(copy), false);
 }
 
-static inline bool hk_imu_cal_save_all(const HkImuCalConfig *c)
+static inline bool hk_imu_cal_save_all(const HkImuCalConfig *c, uint32_t axis_ver = 2u)
 {
     if (!c) return false;
     HkImuCalConfig copy = *c;
@@ -814,13 +824,13 @@ static inline bool hk_imu_cal_save_all(const HkImuCalConfig *c)
     char text[1024];
     int n = snprintf(text, sizeof(text),
                      "magic=0x%08x\n"
-                     "axis_ver=2\n"
+                     "axis_ver=%u\n"
                      "calibrated=%u\n"
                      "calibrate_req_seq=%u\n"
                      "mount_pitch_deg=%.7g\n"
                      "mount_roll_deg=%.7g\n"
                      "acc_norm_1g=%.7g\n",
-                     (unsigned)copy.magic, (unsigned)copy.calibrated,
+                     (unsigned)copy.magic, (unsigned)axis_ver, (unsigned)copy.calibrated,
                      (unsigned)copy.calibrate_req_seq,
                      (double)copy.mount_pitch_deg, (double)copy.mount_roll_deg,
                      (double)copy.acc_norm_1g);
@@ -850,7 +860,8 @@ static inline bool hk_imu_cal_save_all(const HkImuCalConfig *c)
     return ok_text && ok_shm;
 }
 
-static inline bool hk_imu_cal_parse_text(const char *buf, HkImuCalConfig *out)
+static inline bool hk_imu_cal_parse_text(const char *buf, HkImuCalConfig *out,
+                                         uint32_t expect_axis_ver = 2u)
 {
     if (!buf || !out) return false;
     HkImuCalConfig tmp;
@@ -905,7 +916,7 @@ static inline bool hk_imu_cal_parse_text(const char *buf, HkImuCalConfig *out)
     }
     free(copy);
     if (!magic_ok) return false;
-    if (axis_ver != 2u) {
+    if (axis_ver != expect_axis_ver) {
         tmp.calibrated = 0u;
     }
     tmp.magic = HK_IMUCAL_MAGIC;
@@ -913,7 +924,7 @@ static inline bool hk_imu_cal_parse_text(const char *buf, HkImuCalConfig *out)
     return true;
 }
 
-static inline bool hk_imu_cal_load_nand(HkImuCalConfig *c)
+static inline bool hk_imu_cal_load_nand(HkImuCalConfig *c, uint32_t expect_axis_ver = 2u)
 {
     if (!c) return false;
     HkImuCalConfig out;
@@ -926,7 +937,7 @@ static inline bool hk_imu_cal_load_nand(HkImuCalConfig *c)
         ::close(fd);
         if (n > 0) {
             buf[n] = '\0';
-            loaded = hk_imu_cal_parse_text(buf, &out);
+            loaded = hk_imu_cal_parse_text(buf, &out, expect_axis_ver);
         }
     }
     if (!loaded) hk_imu_cal_default(&out);

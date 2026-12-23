@@ -1,15 +1,18 @@
 package io.harukaze.link;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.provider.OpenableColumns;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
+import android.widget.EditText;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -110,13 +113,18 @@ public final class FileManagerActivity extends Activity {
         opRow.addView(button("上传到此目录", v -> uploadHere()));
         root.addView(opRow);
 
+        LinearLayout opRow2 = row();
+        opRow2.addView(button("新建文件夹", v -> promptMkdir()));
+        opRow2.addView(button("删除选中", v -> deleteSelected()));
+        root.addView(opRow2);
+
         logText = new TextView(this);
         logText.setTextSize(11);
         logText.setTextColor(Color.rgb(80, 80, 80));
         logText.setBackgroundColor(Color.rgb(248, 248, 248));
         logText.setPadding(dp(6), dp(6), dp(6), dp(6));
         root.addView(fullWidth(logText));
-        log("默认目录：" + HaruKazeClient.HARUKAZE_ROOT_ABS + "；绝对路径会自动映射到车端白名单。");
+        log("默认目录：" + HaruKazeClient.HARUKAZE_ROOT_ABS + "；可进入任意子目录上传认证文件。");
     }
 
     private void navigate(String input) {
@@ -164,6 +172,57 @@ public final class FileManagerActivity extends Activity {
         } catch (Exception e) {
             toast("无法打开保存器：" + e.getMessage());
         }
+    }
+
+    private void promptMkdir() {
+        EditText nameEdit = new EditText(this);
+        nameEdit.setSingleLine(true);
+        nameEdit.setHint("例如 zeelink-widget/identity");
+        new AlertDialog.Builder(this)
+                .setTitle("新建文件夹（相对当前目录）")
+                .setView(nameEdit)
+                .setPositiveButton("创建", (dialog, which) -> {
+                    String raw = nameEdit.getText().toString().trim();
+                    if (raw.isEmpty()) { toast("请输入文件夹名"); return; }
+                    String target = join(currentRel, raw);
+                    runTask(() -> {
+                        try {
+                            HaruKazeClient.mkdir(host, HaruKazeClient.DEFAULT_PORT, target,
+                                    message -> signer().sign(message), this::log);
+                            navigate(HaruKazeClient.absPath(currentRel));
+                        } catch (IOException e) {
+                            log("✗ 新建文件夹失败：" + e.getMessage());
+                        }
+                    });
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void deleteSelected() {
+        HaruKazeClient.FileEntry entry = selected;
+        if (entry == null) { toast("请先点击选中文件或目录"); return; }
+        String remote = join(currentRel, entry.name);
+        new AlertDialog.Builder(this)
+                .setTitle("确认删除")
+                .setMessage((entry.dir ? "目录 " : "文件 ") + absDisplay(remote) + "？")
+                .setPositiveButton("删除", (dialog, which) -> runTask(() -> {
+                    try {
+                        HaruKazeClient.deletePath(host, HaruKazeClient.DEFAULT_PORT, remote,
+                                message -> signer().sign(message), this::log);
+                        navigate(HaruKazeClient.absPath(currentRel));
+                    } catch (IOException e) {
+                        log("✗ 删除失败：" + e.getMessage());
+                    }
+                }))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private static String absDisplay(String rel) {
+        return rel == null || rel.isEmpty()
+                ? HaruKazeClient.HARUKAZE_ROOT_ABS
+                : HaruKazeClient.HARUKAZE_ROOT_ABS + rel;
     }
 
     private void uploadHere() {
@@ -238,7 +297,15 @@ public final class FileManagerActivity extends Activity {
         return out;
     }
 
-    private static String displayName(Uri uri) {
+    private String displayName(Uri uri) {
+        try (android.database.Cursor c = getContentResolver().query(
+                uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst()) {
+                String name = c.getString(0);
+                if (name != null && !name.isEmpty()) return name;
+            }
+        } catch (Exception ignored) {
+        }
         String path = uri.getLastPathSegment();
         if (path == null) return "upload.bin";
         int slash = path.lastIndexOf('/');

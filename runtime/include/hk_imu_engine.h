@@ -616,6 +616,8 @@ private:
         return 100.0f;
     }
 
+    uint32_t expectedAxisVer() const { return vehAe7_ ? 3u : 2u; }
+
     void loadInitialCalibration()
     {
         std::memset(&cal_, 0, sizeof(cal_));
@@ -625,9 +627,12 @@ private:
         HkImuCalConfig shmTmp;
         std::memset(&shmTmp, 0, sizeof(shmTmp));
         const bool hasShm  = hk_imu_cal_load_shm(&shmTmp);
-        const bool hasNand = hk_imu_cal_load_nand(&cal_);
+        const bool hasNand = hk_imu_cal_load_nand(&cal_, expectedAxisVer());
         if (!hasNand && hasShm) {
             cal_ = shmTmp;
+            /* AE7 requires a trusted axis_ver=3 NAND contract; stale SHM matrices
+             * from 0.9.0 (axis_ver=2, inverted axes) must not be reused. */
+            if (vehAe7_) cal_.calibrated = 0u;
         }
         if (!cal_.calibrated || cal_.acc_norm_1g < 1500.0f || cal_.acc_norm_1g > 6500.0f ||
             !isValidRotMatrix(cal_.rot, 0.02f)) {
@@ -637,11 +642,16 @@ private:
         if (hasNand && !hasShm) {
             (void)hk_imu_cal_write_shm(&cal_);
         }
-        lastCalReqSeq_ = hasShm ? cal_.calibrate_req_seq : cal_.calibrate_req_seq;
+        lastCalReqSeq_ = cal_.calibrate_req_seq;
+        calLoaded_     = true;
+        calLoadedAe7_  = vehAe7_;
     }
 
     void checkCalibrationRequest()
     {
+        if (calLoaded_ && calLoadedAe7_ != vehAe7_) {
+            loadInitialCalibration();
+        }
         HkImuCalConfig shmCfg;
         if (!hk_imu_cal_load_shm(&shmCfg)) return;
         if (shmCfg.calibrate_req_seq != lastCalReqSeq_) {
@@ -657,10 +667,16 @@ private:
                                     float dtSec, float speedKmh, bool riding)
     {
         // Right-handed body pre-alignment (det = +1): X=Forward, Y=Left, Z=Up.
-        const int32_t pre[6] = {
-            -raw[1], -raw[0], -raw[2],
-            -raw[4], -raw[3], -raw[5]
-        };
+        // AE5i keeps the legacy (-Y,-X,-Z) mapping 100% unchanged; AE7 GD32
+        // layout=6 uses (+Y,-X,+Z) for accel and (+Gy,-Gx,+Gz) for gyro.
+        int32_t pre[6];
+        if (vehAe7_) {
+            pre[0] = +raw[1]; pre[1] = -raw[0]; pre[2] = +raw[2];
+            pre[3] = +raw[4]; pre[4] = -raw[3]; pre[5] = +raw[5];
+        } else {
+            pre[0] = -raw[1]; pre[1] = -raw[0]; pre[2] = -raw[2];
+            pre[3] = -raw[4]; pre[4] = -raw[3]; pre[5] = -raw[5];
+        }
 
         if (calActive_) {
             for (int i = 0; i < 6; ++i) calSum_[i] += static_cast<double>(pre[i]);
@@ -701,13 +717,14 @@ private:
                         }
                         cal_.calibrated        = 1u;
                         cal_.calibrate_req_seq = lastCalReqSeq_;
-                        (void)hk_imu_cal_save_all(&cal_);
-                        filtInit_   = false;
-                        rollDeg_    = 0.0f;
-                        pitchDeg_   = 0.0f;
-                        lonG_       = 0.0f;
-                        latG_       = 0.0f;
-                        maxLeanDeg_ = 0.0f;
+                        (void)hk_imu_cal_save_all(&cal_, expectedAxisVer());
+                        filtInit_      = false;
+                        rollDeg_       = 0.0f;
+                        pitchDeg_      = 0.0f;
+                        lonG_          = 0.0f;
+                        latG_          = 0.0f;
+                        maxLeanDeg_    = 0.0f;
+                        maxLeanConsec_ = 0;
                     }
                 }
             }
@@ -728,6 +745,10 @@ private:
         const float bx = (R[0] * ax + R[1] * ay + R[2] * az) / gBase;
         const float by = (R[3] * ax + R[4] * ay + R[5] * az) / gBase;
         const float bz = (R[6] * ax + R[7] * ay + R[8] * az) / gBase;
+        const float aNorm = std::sqrt(bx * bx + by * by + bz * bz);
+        /* Transient pothole shock: cut accelerometer correction weight to 1/5
+         * while leaving steady-state complementary gain untouched. */
+        const bool highShock = std::fabs(aNorm - 1.0f) > 0.15f;
 
         const float gScale = inferGyroLsbPerDps(src, gBase);
         const float dgx = (static_cast<float>(pre[3]) - cal_.gyro_bias[0]) / gScale;
@@ -762,10 +783,12 @@ private:
             filtInit_ = true;
         } else {
             const float alpha = (speedKmh < 2.5f) ? 0.72f : 0.88f;
+            const float accW = (1.0f - alpha) * (highShock ? 0.2f : 1.0f);
+            const float gyroW = 1.0f - accW;
             const float clampedWx = std::max(-180.0f, std::min(180.0f, wx));
             const float clampedWy = std::max(-180.0f, std::min(180.0f, wy));
-            rollDeg_  = alpha * (rollDeg_  + clampedWx * dtSec) + (1.0f - alpha) * refRoll;
-            pitchDeg_ = alpha * (pitchDeg_ - clampedWy * dtSec) + (1.0f - alpha) * accPitch;
+            rollDeg_  = gyroW * (rollDeg_  + clampedWx * dtSec) + accW * refRoll;
+            pitchDeg_ = gyroW * (pitchDeg_ - clampedWy * dtSec) + accW * accPitch;
             const float rr = rollDeg_  * 0.0174532925f;
             const float pr = pitchDeg_ * 0.0174532925f;
             const float linLon = +(bx - std::sin(pr));
@@ -781,7 +804,15 @@ private:
 
         if (riding) {
             const float absRoll = std::fabs(rollDeg_);
-            if (absRoll > maxLeanDeg_) maxLeanDeg_ = absRoll;
+            /* Peak refresh needs 2 consecutive non-shock beats above the peak. */
+            if (!highShock && absRoll > maxLeanDeg_) {
+                if (++maxLeanConsec_ >= 2) {
+                    maxLeanDeg_ = absRoll;
+                    maxLeanConsec_ = 0;
+                }
+            } else {
+                maxLeanConsec_ = 0;
+            }
         }
 
         const uint32_t ps = (pubSeq_ + 1u) | 1u;
@@ -944,6 +975,8 @@ private:
     uint8_t           vehBatt_[16]   = {};
 
     HkImuCalConfig    cal_;
+    bool              calLoaded_     = false;
+    bool              calLoadedAe7_  = false;
     uint32_t          lastCalReqSeq_ = 0;
     bool              calActive_     = false;
     int               calAccumN_     = 0;
@@ -957,6 +990,7 @@ private:
     float             lonG_          = 0.0f;
     float             latG_          = 0.0f;
     float             maxLeanDeg_    = 0.0f;
+    int               maxLeanConsec_ = 0;
 
     bool              koAttempted_     = false;
     bool              sysfsReinitDone_ = false;

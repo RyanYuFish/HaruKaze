@@ -13,7 +13,8 @@ OUT=${OUT:-$ROOT/HaruKaze/dist/koharu-e2e}
 ZIG=${ZIG:-zig}
 TARGET=arm-linux-gnueabihf.2.30
 OPT=${OPT:--Os}
-COMMON="-target $TARGET -mcpu=cortex_a7 -std=gnu++11 -DQT_POINTER_SIZE=4 -DQT_ARCH_ARM -DQT_NO_WHEELEVENT -DQT_NO_CONTEXTMENU -DQT_COORD_TYPE=float $OPT -ffunction-sections -fdata-sections"
+EXTRA_CFLAGS=${EXTRA_CFLAGS:-}
+COMMON="-target $TARGET -mcpu=cortex_a7 -std=gnu++11 -DQT_POINTER_SIZE=4 -DQT_ARCH_ARM -DQT_NO_WHEELEVENT -DQT_NO_CONTEXTMENU -DQT_COORD_TYPE=float $OPT $EXTRA_CFLAGS -ffunction-sections -fdata-sections"
 incs=(-I"$HERE/../include" -I"$QTINC" -I"$QTINC/QtCore" -I"$QTINC/QtGui" -I"$QTINC/QtWidgets" -I/opt/homebrew/opt/zlib/include)
 mkdir -p "$OUT"
 
@@ -33,7 +34,7 @@ $ZIG c++ $COMMON -DQT_GUI_LIB -DQT_CORE_LIB "${incs[@]}" \
   -L"$QTLIB" -L"$SPLIB" -lQt5Widgets -lQt5Gui -lQt5Core -lz -Wl,--gc-sections,--strip-all -o "$OUT/hk-install"
 
 echo "[4/7] hkd (dedicated port 10088 daemon + hk-shell supervisor)"
-$ZIG cc -target $TARGET -mcpu=cortex_a7 -std=gnu11 $OPT -ffunction-sections -fdata-sections -I"$HERE/../include" -Wl,--gc-sections,--strip-all \
+$ZIG cc -target $TARGET -mcpu=cortex_a7 -std=gnu11 $OPT $EXTRA_CFLAGS -ffunction-sections -fdata-sections -I"$HERE/../include" -Wl,--gc-sections,--strip-all \
   "$HERE/../src/hkd.c" -o "$OUT/hkd"
 
 echo "[5/7] hk-netcheck (ARMv7 HKTP/1 self-test)"

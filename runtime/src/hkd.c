@@ -53,6 +53,8 @@
 #define CMD_FILE_PUT_START    0x10000031U
 #define CMD_FILE_PUT_END      0x10000032U
 #define CMD_FILE_LIST         0x10000033U
+#define CMD_FILE_MKDIR        0x10000034U
+#define CMD_FILE_DELETE       0x10000035U
 #define HKD_LOG_ROTATE_BYTES  (256 * 1024)
 #define CMD_HEARTBEAT         0x100000FFU
 #define RSP_MASK              0x80000000U
@@ -483,16 +485,44 @@ static int valid_app_id(const char *s) {
     return 1;
 }
 
-static int path_root_allowed(const char *root, int for_write) {
-    static const char *const kReadRoots[] = {
-        "logs", "run", "tmp", "inbox", "res", "data", NULL
-    };
-    static const char *const kWriteRoots[] = {
-        "logs", "tmp", "inbox", "data", NULL
-    };
-    const char *const *roots = for_write ? kWriteRoots : kReadRoots;
-    for (int i = 0; roots[i] != NULL; ++i) {
-        if (strcmp(root, roots[i]) == 0) return 1;
+/* Write/delete blacklist: core runtime paths and all hidden names. */
+static int path_is_protected(const char *rel) {
+    if (rel == NULL || rel[0] == '\0') return 1;
+    char first[HKD_MAX_REL_PATH + 1];
+    snprintf(first, sizeof(first), "%s", rel);
+    char *slash = strchr(first, '/');
+    if (slash != NULL) *slash = '\0';
+    if (strcmp(first, "bin") == 0 || strcmp(first, "lib") == 0 ||
+        strcmp(first, "run") == 0 || strcmp(first, "apps") == 0) return 1;
+    if (slash == NULL &&
+        (strcmp(first, "libharukaze.so") == 0 ||
+         strcmp(first, "apps.json") == 0 ||
+         strcmp(first, "runtime.version") == 0)) return 1;
+    char cursor[HKD_MAX_REL_PATH + 1];
+    snprintf(cursor, sizeof(cursor), "%s", rel);
+    char *p = cursor;
+    while (*p != '\0') {
+        char *s = strchr(p, '/');
+        int last = (s == NULL);
+        if (s != NULL) *s = '\0';
+        if (p[0] == '.') return 1;
+        if (last) break;
+        p = s + 1;
+    }
+    return 0;
+}
+
+static int has_dot_component(const char *rel) {
+    char cursor[HKD_MAX_REL_PATH + 1];
+    snprintf(cursor, sizeof(cursor), "%s", rel);
+    char *p = cursor;
+    while (*p != '\0') {
+        char *s = strchr(p, '/');
+        int last = (s == NULL);
+        if (s != NULL) *s = '\0';
+        if (strcmp(p, ".") == 0 || strcmp(p, "..") == 0) return 1;
+        if (last) break;
+        p = s + 1;
     }
     return 0;
 }
@@ -512,17 +542,9 @@ static int valid_file_relative_path(const char *rel, int for_write) {
         if (c == '/' && i > 0 && rel[i - 1] == '/') return 0;
     }
 
-    char buf[HKD_MAX_REL_PATH + 1];
-    memcpy(buf, rel, len + 1);
-    char *slash = strchr(buf, '/');
-    if (slash == NULL) {
-        if (for_write) return 0;
-        return strcmp(buf, "launch.log") == 0 || strcmp(buf, "launch.log.1") == 0 ||
-               strcmp(buf, "apps.json") == 0 || strcmp(buf, "runtime.version") == 0;
-    }
-    *slash = '\0';
-    if (buf[0] == '\0' || buf[0] == '.') return 0;
-    return path_root_allowed(buf, for_write);
+    if (has_dot_component(rel)) return 0;
+    if (for_write && path_is_protected(rel)) return 0;
+    return 1;
 }
 
 static int resolve_file_path(const char *rel, int for_write, char *out, size_t cap) {
@@ -539,7 +561,8 @@ static int resolve_file_path(const char *rel, int for_write, char *out, size_t c
         int last = (slash == NULL);
         if (slash != NULL) *slash = '\0';
         size_t comp_len = strlen(p);
-        if (comp_len == 0 || comp_len > 64 || p[0] == '.') return -1;
+        if (comp_len == 0 || comp_len > 64) return -1;
+        if (for_write && p[0] == '.') return -1;
         int n = snprintf(out + used, cap - used, "/%s", p);
         if (n < 0 || (size_t)n >= cap - used) return -1;
         used += (size_t)n;
@@ -577,13 +600,7 @@ static int valid_file_rel_dir(const char *rel) {
         if (!ok) return 0;
         if (c == '/' && i > 0 && rel[i - 1] == '/') return 0;
     }
-    char buf[HKD_MAX_REL_PATH + 1];
-    memcpy(buf, rel, len + 1);
-    char *slash = strchr(buf, '/');
-    if (slash == NULL) return 1;
-    *slash = '\0';
-    if (buf[0] == '\0' || buf[0] == '.') return 0;
-    return path_root_allowed(buf, 0);
+    return !has_dot_component(rel);
 }
 
 static int resolve_dir_path(const char *rel, char *out, size_t cap) {
@@ -603,7 +620,7 @@ static int resolve_dir_path(const char *rel, char *out, size_t cap) {
         char *slash = strchr(p, '/');
         if (slash != NULL) *slash = '\0';
         size_t comp_len = strlen(p);
-        if (comp_len == 0 || comp_len > 64 || p[0] == '.') return -1;
+        if (comp_len == 0 || comp_len > 64 || strcmp(p, ".") == 0 || strcmp(p, "..") == 0) return -1;
         int n = snprintf(out + used, cap - used, "/%s", p);
         if (n < 0 || (size_t)n >= cap - used) return -1;
         used += (size_t)n;
@@ -613,6 +630,100 @@ static int resolve_dir_path(const char *rel, char *out, size_t cap) {
         p = slash + 1;
     }
     return 0;
+}
+
+/* Resolve a directory for MKDIR: ancestors must exist as real dirs;
+ * the final component may be absent and will be created by the caller. */
+static int resolve_dir_path_for_mkdir(const char *rel, char *out, size_t cap) {
+    if (!valid_file_rel_dir(rel)) return -1;
+    int written = snprintf(out, cap, "%s", g_root);
+    if (written < 0 || (size_t)written >= cap) return -1;
+    size_t used = (size_t)written;
+    struct stat rst;
+    if (lstat(out, &rst) != 0 || S_ISLNK(rst.st_mode) || !S_ISDIR(rst.st_mode)) return -1;
+    if (rel == NULL || rel[0] == '\0') return -1;
+
+    char cursor[HKD_MAX_REL_PATH + 1];
+    snprintf(cursor, sizeof(cursor), "%s", rel);
+    char *p = cursor;
+    while (*p != '\0') {
+        char *slash = strchr(p, '/');
+        int last = (slash == NULL);
+        if (slash != NULL) *slash = '\0';
+        size_t comp_len = strlen(p);
+        if (comp_len == 0 || comp_len > 64 || p[0] == '.') return -1;
+        int n = snprintf(out + used, cap - used, "/%s", p);
+        if (n < 0 || (size_t)n >= cap - used) return -1;
+        used += (size_t)n;
+        struct stat st;
+        if (lstat(out, &st) == 0) {
+            if (S_ISLNK(st.st_mode)) return -1;
+            if (!S_ISDIR(st.st_mode)) return -1;
+        } else if (errno != ENOENT) {
+            return -1;
+        } else if (mkdir(out, 0755) != 0) {
+            return -1;
+        }
+        if (last) break;
+        p = slash + 1;
+    }
+    return 0;
+}
+
+/* Resolve an existing regular file or directory for DELETE, refusing
+ * any symlink component and any protected runtime path. */
+static int resolve_existing_path(const char *rel, int for_write, char *out, size_t cap) {
+    if (!valid_file_relative_path(rel, for_write)) return -1;
+    char cursor[HKD_MAX_REL_PATH + 1];
+    snprintf(cursor, sizeof(cursor), "%s", rel);
+    int written = snprintf(out, cap, "%s", g_root);
+    if (written < 0 || (size_t)written >= cap) return -1;
+    size_t used = (size_t)written;
+    char *p = cursor;
+    while (*p != '\0') {
+        char *slash = strchr(p, '/');
+        int last = (slash == NULL);
+        if (slash != NULL) *slash = '\0';
+        size_t comp_len = strlen(p);
+        if (comp_len == 0 || comp_len > 64) return -1;
+        if (for_write && p[0] == '.') return -1;
+        int n = snprintf(out + used, cap - used, "/%s", p);
+        if (n < 0 || (size_t)n >= cap - used) return -1;
+        used += (size_t)n;
+        struct stat st;
+        if (lstat(out, &st) != 0) return -1;
+        if (S_ISLNK(st.st_mode)) return -1;
+        if (last) {
+            if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return -1;
+        } else if (!S_ISDIR(st.st_mode)) {
+            return -1;
+        }
+        if (last) break;
+        p = slash + 1;
+    }
+    return 0;
+}
+
+static int remove_tree_no_follow(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -1;
+    if (S_ISLNK(st.st_mode)) return -2;
+    if (!S_ISDIR(st.st_mode)) return unlink(path) == 0 ? 0 : -1;
+    DIR *d = opendir(path);
+    if (d == NULL) return -1;
+    struct dirent *de;
+    int rc = 0;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        char child[600];
+        int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+        if (n < 0 || (size_t)n >= sizeof(child)) { rc = -1; break; }
+        rc = remove_tree_no_follow(child);
+        if (rc != 0) break;
+    }
+    closedir(d);
+    if (rc != 0) return rc;
+    return rmdir(path) == 0 ? 0 : -1;
 }
 
 static void json_append_escaped(char *buf, size_t cap, size_t *used, const char *s) {
@@ -694,6 +805,56 @@ static int handle_file_list(int fd, const char *json) {
     memcpy(out + used, end, strlen(end)); used += strlen(end);
     out[used] = '\0';
     return send_rsp_json(fd, CMD_FILE_LIST, "%s", out);
+}
+
+static int handle_file_mkdir(int fd, const char *json) {
+    char rel[HKD_MAX_REL_PATH + 1] = {0};
+    if (json_get_str(json, "path", rel, sizeof(rel)) != 0 || rel[0] == '\0' ||
+        path_is_protected(rel)) {
+        return send_rsp_json(fd, CMD_FILE_MKDIR,
+                             "{\"code\":\"2\",\"msg\":\"invalid or protected directory\"}");
+    }
+    char full[512];
+    if (resolve_dir_path_for_mkdir(rel, full, sizeof(full)) != 0) {
+        return send_rsp_json(fd, CMD_FILE_MKDIR,
+                             "{\"code\":\"2\",\"msg\":\"directory path unsafe\"}");
+    }
+    if (mkdir(full, 0755) != 0) {
+        if (errno == EEXIST) {
+            struct stat st;
+            if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode))
+                return send_rsp_json(fd, CMD_FILE_MKDIR, "{\"code\":\"1\",\"path\":\"%s\"}", rel);
+        }
+        return send_rsp_json(fd, CMD_FILE_MKDIR,
+                             "{\"code\":\"5\",\"msg\":\"mkdir failed\"}");
+    }
+    hkd_log("file mkdir path=%s", rel);
+    return send_rsp_json(fd, CMD_FILE_MKDIR, "{\"code\":\"1\",\"path\":\"%s\"}", rel);
+}
+
+static int handle_file_delete(int fd, const char *json) {
+    char rel[HKD_MAX_REL_PATH + 1] = {0};
+    if (json_get_str(json, "path", rel, sizeof(rel)) != 0 || rel[0] == '\0' ||
+        path_is_protected(rel)) {
+        return send_rsp_json(fd, CMD_FILE_DELETE,
+                             "{\"code\":\"2\",\"msg\":\"invalid or protected path\"}");
+    }
+    char full[512];
+    if (resolve_existing_path(rel, 1, full, sizeof(full)) != 0) {
+        return send_rsp_json(fd, CMD_FILE_DELETE,
+                             "{\"code\":\"2\",\"msg\":\"path outside writable HaruKaze whitelist\"}");
+    }
+    int rc = remove_tree_no_follow(full);
+    if (rc == -2) {
+        return send_rsp_json(fd, CMD_FILE_DELETE,
+                             "{\"code\":\"2\",\"msg\":\"symlink rejected\"}");
+    }
+    if (rc != 0) {
+        return send_rsp_json(fd, CMD_FILE_DELETE,
+                             "{\"code\":\"5\",\"msg\":\"delete failed\"}");
+    }
+    hkd_log("file delete path=%s", rel);
+    return send_rsp_json(fd, CMD_FILE_DELETE, "{\"code\":\"1\",\"path\":\"%s\"}", rel);
 }
 
 static void reset_file_upload(FileSession *s) {
@@ -1269,6 +1430,7 @@ static int handle_file_put_end(int fd, FileSession *s) {
         reset_file_upload(s);
         return send_rsp_json(fd, CMD_FILE_PUT_END, "{\"code\":\"5\",\"msg\":\"rename failed\"}");
     }
+    (void)chmod(s->final_path, 0644);
     char path_copy[HKD_MAX_REL_PATH + 1];
     snprintf(path_copy, sizeof(path_copy), "%s", s->rel_path);
     reset_file_upload(s);
@@ -1416,6 +1578,10 @@ static void serve_client(int cfd, const char *peer_ip) {
                 rc = handle_file_get(cfd, (const char *)g_rx_payload);
             } else if (cmd == CMD_FILE_LIST) {
                 rc = handle_file_list(cfd, (const char *)g_rx_payload);
+            } else if (cmd == CMD_FILE_MKDIR) {
+                rc = handle_file_mkdir(cfd, (const char *)g_rx_payload);
+            } else if (cmd == CMD_FILE_DELETE) {
+                rc = handle_file_delete(cfd, (const char *)g_rx_payload);
             } else if (cmd == CMD_FILE_PUT_START) {
                 if (sess.active) {
                     rc = send_rsp_json(cfd, CMD_FILE_PUT_START, "{\"code\":\"9\",\"msg\":\"HKP upload session active\"}");
