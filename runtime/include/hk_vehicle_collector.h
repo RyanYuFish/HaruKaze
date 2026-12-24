@@ -34,6 +34,7 @@ typedef uint8_t  (*FnScalarU8)(void *self);
 typedef uint32_t (*FnScalarU32)(void *self);
 typedef void *   (*FnCfcpGetInstance)();
 typedef int      (*FnCfcpSetBytes)(void *self, int propId, int areaId, std::vector<uint8_t> val);
+typedef int      (*FnPropGet)(const char *key, char *value, const char *default_value);
 
 static const char *kImuSysfsSensor =
     "/tmp/.hk-legacy-imu-disabled";
@@ -56,6 +57,7 @@ public:
         lastResetTripSeq_ = cal_.reset_trip_seq;
         hk_guard_default(&guard_);
         memset(&imuShared_, 0, sizeof(imuShared_));
+        resetAe7BleTireDefaults();
         initShm();
         resolveSymbols();
         pthread_mutex_init(&mtx_, nullptr);
@@ -301,17 +303,31 @@ protected:
                 }
             }
         }
-        uint16_t frontKpa = 0, rearKpa = 0;
-        int16_t frontC = 0, rearC = 0;
-        if (tire.u32[1] >= 30 && tire.u32[1] <= 450) {
-            frontKpa = static_cast<uint16_t>(tire.u32[1]);
-            frontC = static_cast<int16_t>(static_cast<int32_t>(tire.u32[0]) - 40);
-            validMask |= 8u;
-        }
-        if (tire.u32[3] >= 30 && tire.u32[3] <= 450) {
-            rearKpa = static_cast<uint16_t>(tire.u32[3]);
-            rearC = static_cast<int16_t>(static_cast<int32_t>(tire.u32[2]) - 40);
-            validMask |= 16u;
+        const HkTireDecoded mcuTire = hk_tire_decode_mcu_raw(tire.u32);
+        uint16_t frontKpa = mcuTire.front_kpa;
+        uint16_t rearKpa  = mcuTire.rear_kpa;
+        int16_t frontC    = mcuTire.front_c;
+        int16_t rearC     = mcuTire.rear_c;
+        validMask |= mcuTire.valid_bits;
+        if (isAe7_ && (validMask & 24u) == 0u) {
+            if (!ae7TirePolledOnce_ || (tickCount_ % 10u) == 0u) {
+                pollAe7BleTire();
+                ae7TirePolledOnce_ = true;
+            }
+            uint32_t bleRaw[10] = {};
+            const HkTireDecoded bleTire = hk_ae7_decode_ble_tire(&ae7BleTire_, bleRaw);
+            frontKpa = bleTire.front_kpa;
+            rearKpa  = bleTire.rear_kpa;
+            frontC   = bleTire.front_c;
+            rearC    = bleTire.rear_c;
+            validMask |= bleTire.valid_bits;
+            bool nativeTireZero = true;
+            for (int i = 0; i < 40; ++i) {
+                if (tire.u8[i] != 0u) { nativeTireZero = false; break; }
+            }
+            if (nativeTireZero) {
+                memcpy(tire.u32, bleRaw, 40u);
+            }
         }
 
         uint32_t imuOnline = 0, imuCalibrated = 0;
@@ -469,7 +485,8 @@ protected:
 
         // yaffs2 text snapshot is written by a low-priority background thread, NEVER from
         // this Launcher GUI thread.
-        maybePostTextSnapshot(nowMs, speedKmh, powerW, packVoltV, gear, rideMode, socPct, flags, guardHits);
+        maybePostTextSnapshot(nowMs, speedKmh, powerW, packVoltV, gear, rideMode, socPct, flags, guardHits,
+                              frontKpa, rearKpa);
     }
 
 private:
@@ -921,9 +938,80 @@ private:
         if (!isAe7_) {
             fnCfcpInst_     = reinterpret_cast<FnCfcpGetInstance>(lookupSym("_ZN11CfcpControl11getInstanceEv"));
             fnCfcpSetBytes_ = reinterpret_cast<FnCfcpSetBytes>(lookupSym("_ZN11CfcpControl24setBytesVehiclePropValueEiiSt6vectorIhSaIhEE"));
+        } else if (!fnPropGet_) {
+            resolvePropGet();
         }
 
         symsReady_ = (mInstancePtr_ != nullptr && fnVi1_ != nullptr && fnBatt_ != nullptr);
+    }
+
+    void resetAe7BleTireDefaults()
+    {
+        ae7BleTire_.front_data     = -1;
+        ae7BleTire_.front_temp     = 255;
+        ae7BleTire_.rear_data      = -1;
+        ae7BleTire_.rear_temp      = 255;
+        ae7BleTire_.front_is_learn = 1u;
+        ae7BleTire_.front_is_lose  = 0u;
+        ae7BleTire_.rear_is_learn  = 1u;
+        ae7BleTire_.rear_is_lose   = 0u;
+        ae7BleTire_.flags          = 0u;
+    }
+
+    void resolvePropGet()
+    {
+        if (fnPropGet_) return;
+        fnPropGet_ = reinterpret_cast<FnPropGet>(::dlsym(RTLD_DEFAULT, "property_get"));
+        if (!fnPropGet_) {
+            void *h = ::dlopen("libcutils.so", RTLD_LAZY | RTLD_NOLOAD);
+            if (h) {
+                fnPropGet_ = reinterpret_cast<FnPropGet>(::dlsym(h, "property_get"));
+                ::dlclose(h);
+            }
+        }
+    }
+
+    void pollAe7BleTire()
+    {
+        resetAe7BleTireDefaults();
+        if (!fnPropGet_) resolvePropGet();
+        if (!fnPropGet_) return;
+        ae7BleTire_.flags = 1u; // bit0: property_get resolved
+
+        char buf[64];
+        memset(buf, 0, sizeof(buf));
+        if (fnPropGet_("persist.sys.front_data", buf, "") > 0) {
+            ae7BleTire_.flags |= 2u;
+            ae7BleTire_.front_data = hk_ae7_parse_ble_tire_int(buf, -1);
+        }
+        memset(buf, 0, sizeof(buf));
+        if (fnPropGet_("persist.sys.rear_data", buf, "") > 0) {
+            ae7BleTire_.flags |= 4u;
+            ae7BleTire_.rear_data = hk_ae7_parse_ble_tire_int(buf, -1);
+        }
+        memset(buf, 0, sizeof(buf));
+        fnPropGet_("persist.sys.front_temp", buf, "255");
+        ae7BleTire_.front_temp = hk_ae7_parse_ble_tire_int(buf, 255);
+
+        memset(buf, 0, sizeof(buf));
+        fnPropGet_("persist.sys.rear_temp", buf, "255");
+        ae7BleTire_.rear_temp = hk_ae7_parse_ble_tire_int(buf, 255);
+
+        memset(buf, 0, sizeof(buf));
+        fnPropGet_("persist.sys.front_is_learn", buf, "1");
+        ae7BleTire_.front_is_learn = (strcmp(buf, "1") == 0) ? 1u : 0u;
+
+        memset(buf, 0, sizeof(buf));
+        fnPropGet_("persist.sys.rear_is_learn", buf, "1");
+        ae7BleTire_.rear_is_learn = (strcmp(buf, "1") == 0) ? 1u : 0u;
+
+        memset(buf, 0, sizeof(buf));
+        fnPropGet_("persist.sys.front_is_lose", buf, "0");
+        ae7BleTire_.front_is_lose = (strcmp(buf, "1") == 0) ? 1u : 0u;
+
+        memset(buf, 0, sizeof(buf));
+        fnPropGet_("persist.sys.rear_is_lose", buf, "0");
+        ae7BleTire_.rear_is_lose = (strcmp(buf, "1") == 0) ? 1u : 0u;
     }
 
     void sendMcuRawG0(const int16_t g0[3])
@@ -958,7 +1046,7 @@ private:
 
     void maybePostTextSnapshot(uint64_t nowMs, float spd, float pwr, float volt,
                                uint8_t gear, uint8_t ride, int16_t soc, uint32_t flags,
-                               uint32_t guardHits)
+                               uint32_t guardHits, uint16_t frontTireKpa, uint16_t rearTireKpa)
     {
         if (!threadStarted_ || !shm_) return;
         bool post = false;
@@ -969,6 +1057,7 @@ private:
         } else if (nowMs - lastTxtMs_ >= 15000ULL) {
             post = (gear != lastGear_) || (ride != lastRide_) || (soc != lastSoc_) ||
                    (flags != lastFlags_) ||
+                   (frontTireKpa != lastFrontTireKpa_) || (rearTireKpa != lastRearTireKpa_) ||
                    fabsf(spd - lastSpd_) >= 0.2f || fabsf(pwr - lastPwr_) >= 15.0f ||
                    fabsf(volt - lastVolt_) >= 0.2f;
         }
@@ -978,6 +1067,8 @@ private:
         lastGear_ = gear; lastRide_ = ride; lastSoc_ = soc; lastFlags_ = flags;
         lastSpd_ = spd; lastPwr_ = pwr; lastVolt_ = volt;
         lastGuardHitsTxt_ = guardHits;
+        lastFrontTireKpa_ = frontTireKpa;
+        lastRearTireKpa_  = rearTireKpa;
         queueTxtSnapshot();
     }
 
@@ -1040,6 +1131,7 @@ private:
     int16_t lastSoc_ = 0;
     uint32_t lastFlags_ = 0;
     uint32_t lastGuardHitsTxt_ = 0;
+    uint16_t lastFrontTireKpa_ = 0, lastRearTireKpa_ = 0;
     float lastSpd_ = 0.f, lastPwr_ = 0.f, lastVolt_ = 0.f;
 
     HkVehicleShm *shm_ = nullptr;
@@ -1058,6 +1150,9 @@ private:
     FnScalarU32 fnBatType_ = nullptr;
     FnCfcpGetInstance fnCfcpInst_ = nullptr;
     FnCfcpSetBytes    fnCfcpSetBytes_ = nullptr;
+    FnPropGet         fnPropGet_ = nullptr;
+    HkAe7BleTireRaw   ae7BleTire_{};
+    bool ae7TirePolledOnce_ = false;
     bool imuCalLoaded_ = false;
     bool vi2SeenOnline_ = false;
     bool mcuG0ColdSent_ = false;

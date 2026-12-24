@@ -400,6 +400,108 @@ static inline float hk_ae7_decode_current_a(uint16_t raw_curr10, float power_w,
     return cand;
 }
 
+/* -------------------------------------------------------------------------
+ * TPMS decode helpers shared by Collector and offline regression tests.
+ *   - AE5i (RF/MCU TPMS, ConfigWord[0x0c]>>6 == 2): MCUCOMModule::mcucom_get_tireInfo()
+ *     u32[0]=front_temp+40, u32[1]=front_kpa, u32[2]=rear_temp+40, u32[3]=rear_kpa.
+ *   - AE7  (BLE TPMS, ConfigWord[0x0c]>>6 == 1): BleControl persists directly in
+ *     persist.sys.{front,rear}_{data,temp,is_learn,is_lose}:
+ *     data = int32 kPa (sentinel -1), temp = signed int32 C with NO -40 offset (sentinel 255).
+ * ------------------------------------------------------------------------- */
+#define HK_AE7_BLET_RAW_MAGIC 0x54454C42u /* LE bytes "BLET" in raw_tire[16..19] */
+
+struct HkAe7BleTireRaw {
+    int32_t front_data;
+    int32_t front_temp;
+    int32_t rear_data;
+    int32_t rear_temp;
+    uint8_t front_is_learn;
+    uint8_t front_is_lose;
+    uint8_t rear_is_learn;
+    uint8_t rear_is_lose;
+    uint8_t flags; /* bit0=prop_fn_ok, bit1=front_prop_present, bit2=rear_prop_present */
+};
+
+struct HkTireDecoded {
+    uint16_t front_kpa;
+    uint16_t rear_kpa;
+    int16_t  front_c;
+    int16_t  rear_c;
+    uint32_t valid_bits; /* bit3 (8u)=front valid, bit4 (16u)=rear valid */
+};
+
+static inline int32_t hk_ae7_parse_ble_tire_int(const char *s, int32_t fallback)
+{
+    if (!s || !s[0]) return fallback;
+    char *end = nullptr;
+    const long v = strtol(s, &end, 10);
+    if (end == s) return fallback;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0') return fallback;
+    if (v < -32768L || v > 32767L) return fallback;
+    return static_cast<int32_t>(v);
+}
+
+static inline HkTireDecoded hk_tire_decode_mcu_raw(const uint32_t tire_u32[10])
+{
+    HkTireDecoded out;
+    memset(&out, 0, sizeof(out));
+    if (!tire_u32) return out;
+    if (tire_u32[1] >= 30u && tire_u32[1] <= 450u) {
+        out.front_kpa = static_cast<uint16_t>(tire_u32[1]);
+        out.front_c = static_cast<int16_t>(static_cast<int32_t>(tire_u32[0]) - 40);
+        out.valid_bits |= 8u;
+    }
+    if (tire_u32[3] >= 30u && tire_u32[3] <= 450u) {
+        out.rear_kpa = static_cast<uint16_t>(tire_u32[3]);
+        out.rear_c = static_cast<int16_t>(static_cast<int32_t>(tire_u32[2]) - 40);
+        out.valid_bits |= 16u;
+    }
+    return out;
+}
+
+static inline HkTireDecoded hk_ae7_decode_ble_tire(const HkAe7BleTireRaw *raw,
+                                                   uint32_t raw_tire_out[10])
+{
+    HkTireDecoded out;
+    memset(&out, 0, sizeof(out));
+    if (!raw) {
+        if (raw_tire_out) memset(raw_tire_out, 0, 40u);
+        return out;
+    }
+    if (raw->front_is_learn != 0u && raw->front_is_lose == 0u &&
+        raw->front_data >= 30 && raw->front_data <= 450) {
+        out.front_kpa = static_cast<uint16_t>(raw->front_data);
+        out.front_c = (raw->front_temp != 255 && raw->front_temp >= -40 && raw->front_temp <= 125)
+                    ? static_cast<int16_t>(raw->front_temp) : 0;
+        out.valid_bits |= 8u;
+    }
+    if (raw->rear_is_learn != 0u && raw->rear_is_lose == 0u &&
+        raw->rear_data >= 30 && raw->rear_data <= 450) {
+        out.rear_kpa = static_cast<uint16_t>(raw->rear_data);
+        out.rear_c = (raw->rear_temp != 255 && raw->rear_temp >= -40 && raw->rear_temp <= 125)
+                   ? static_cast<int16_t>(raw->rear_temp) : 0;
+        out.valid_bits |= 16u;
+    }
+    if (raw_tire_out) {
+        raw_tire_out[0] = static_cast<uint32_t>(raw->front_temp);
+        raw_tire_out[1] = static_cast<uint32_t>(raw->front_data);
+        raw_tire_out[2] = static_cast<uint32_t>(raw->rear_temp);
+        raw_tire_out[3] = static_cast<uint32_t>(raw->rear_data);
+        raw_tire_out[4] = HK_AE7_BLET_RAW_MAGIC;
+        raw_tire_out[5] = (raw->front_is_learn ? 1u : 0u) |
+                          (raw->front_is_lose  ? 2u : 0u) |
+                          (raw->rear_is_learn  ? 4u : 0u) |
+                          (raw->rear_is_lose   ? 8u : 0u) |
+                          (static_cast<uint32_t>(raw->flags) << 4);
+        raw_tire_out[6] = raw->front_is_learn ? 1u : 0u;
+        raw_tire_out[7] = raw->rear_is_learn  ? 1u : 0u;
+        raw_tire_out[8] = raw->front_is_lose  ? 1u : 0u;
+        raw_tire_out[9] = raw->rear_is_lose   ? 1u : 0u;
+    }
+    return out;
+}
+
 /* tmp file + rename; deliberately NO fsync/sync (kernel write-back protects NAND life). */
 static inline bool hk_ecu_write_atomic_raw(const char *tmp_path, const char *dst_path,
                                            const void *data, size_t len, bool ensure_dir)
