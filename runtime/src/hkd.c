@@ -62,7 +62,7 @@
 #define HKD_MAX_PKG_SIZE      (8U * 1024U * 1024U)
 #define HKD_MAX_FILE_SIZE     (8U * 1024U * 1024U)
 #define HKD_MIN_FREE_HEADROOM (8ULL * 1024ULL * 1024ULL)
-#define HKD_MAX_REL_PATH      160U
+#define HKD_MAX_REL_PATH      256U
 
 static char g_root[256] = "/media/flash/userdata/harukaze";
 static char g_installer_override[256] = "";
@@ -103,8 +103,8 @@ typedef struct {
     int active;
     int out_fd;
     char rel_path[HKD_MAX_REL_PATH + 1];
-    char part_path[400];
-    char final_path[480];
+    char part_path[640];
+    char final_path[640];
     uint64_t expected_size;
     uint64_t received_size;
     uint8_t expected_sha[32];
@@ -355,17 +355,9 @@ static int send_exact(int fd, const uint8_t *buf, size_t len) {
     return 0;
 }
 
-static int send_rsp_json(int fd, uint32_t req_cmd, const char *fmt, ...) {
-    char json[8192];
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(json, sizeof(json), fmt, ap);
-    va_end(ap);
-    if (n < 0) return -1;
-    if ((size_t)n >= sizeof(json)) n = (int)(sizeof(json) - 1);
-
+static int send_rsp_raw(int fd, uint32_t req_cmd, const char *json, size_t plen) {
+    if (plen >= HKTP_MAX_FRAME_LEN) plen = HKTP_MAX_FRAME_LEN - 1;
     uint32_t rsp_cmd = req_cmd | RSP_MASK;
-    uint32_t plen = (uint32_t)n;
     uint8_t hdr[10];
     hdr[0] = HKTP_MAGIC;
     hdr[1] = HKTP_CHAN_RSP;
@@ -381,6 +373,17 @@ static int send_rsp_json(int fd, uint32_t req_cmd, const char *fmt, ...) {
     if (send_exact(fd, hdr, sizeof(hdr)) != 0) return -1;
     if (plen > 0 && send_exact(fd, (const uint8_t *)json, plen) != 0) return -1;
     return 0;
+}
+
+static int send_rsp_json(int fd, uint32_t req_cmd, const char *fmt, ...) {
+    char json[8192];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(json, sizeof(json), fmt, ap);
+    va_end(ap);
+    if (n < 0) return -1;
+    if ((size_t)n >= sizeof(json)) n = (int)(sizeof(json) - 1);
+    return send_rsp_raw(fd, req_cmd, json, (size_t)n);
 }
 
 static const char *find_json_value(const char *json, const char *key) {
@@ -485,7 +488,7 @@ static int valid_app_id(const char *s) {
     return 1;
 }
 
-/* Write/delete blacklist: core runtime paths and all hidden names. */
+/* Delete-only safeguard for core runtime paths and hidden names. */
 static int path_is_protected(const char *rel) {
     if (rel == NULL || rel[0] == '\0') return 1;
     char first[HKD_MAX_REL_PATH + 1];
@@ -512,22 +515,22 @@ static int path_is_protected(const char *rel) {
     return 0;
 }
 
-static int has_dot_component(const char *rel) {
-    char cursor[HKD_MAX_REL_PATH + 1];
-    snprintf(cursor, sizeof(cursor), "%s", rel);
-    char *p = cursor;
+static int valid_path_segments(const char *rel) {
+    const char *p = rel;
     while (*p != '\0') {
-        char *s = strchr(p, '/');
-        int last = (s == NULL);
-        if (s != NULL) *s = '\0';
-        if (strcmp(p, ".") == 0 || strcmp(p, "..") == 0) return 1;
-        if (last) break;
+        const char *s = strchr(p, '/');
+        size_t seg_len = s ? (size_t)(s - p) : strlen(p);
+        if (seg_len == 0 || seg_len > 64) return 0;
+        if ((seg_len == 1 && p[0] == '.') ||
+            (seg_len == 2 && p[0] == '.' && p[1] == '.')) return 0;
+        if (!s) break;
         p = s + 1;
     }
-    return 0;
+    return 1;
 }
 
 static int valid_file_relative_path(const char *rel, int for_write) {
+    (void)for_write;
     if (rel == NULL) return 0;
     size_t len = strlen(rel);
     if (len == 0 || len >= HKD_MAX_REL_PATH) return 0;
@@ -542,9 +545,7 @@ static int valid_file_relative_path(const char *rel, int for_write) {
         if (c == '/' && i > 0 && rel[i - 1] == '/') return 0;
     }
 
-    if (has_dot_component(rel)) return 0;
-    if (for_write && path_is_protected(rel)) return 0;
-    return 1;
+    return valid_path_segments(rel);
 }
 
 static int resolve_file_path(const char *rel, int for_write, char *out, size_t cap) {
@@ -554,6 +555,8 @@ static int resolve_file_path(const char *rel, int for_write, char *out, size_t c
     int written = snprintf(out, cap, "%s", g_root);
     if (written < 0 || (size_t)written >= cap) return -1;
     size_t used = (size_t)written;
+    struct stat rst;
+    if (lstat(out, &rst) != 0 || S_ISLNK(rst.st_mode) || !S_ISDIR(rst.st_mode)) return -1;
 
     char *p = cursor;
     while (*p != '\0') {
@@ -561,8 +564,8 @@ static int resolve_file_path(const char *rel, int for_write, char *out, size_t c
         int last = (slash == NULL);
         if (slash != NULL) *slash = '\0';
         size_t comp_len = strlen(p);
-        if (comp_len == 0 || comp_len > 64) return -1;
-        if (for_write && p[0] == '.') return -1;
+        if (comp_len == 0 || comp_len > 64 ||
+            strcmp(p, ".") == 0 || strcmp(p, "..") == 0) return -1;
         int n = snprintf(out + used, cap - used, "/%s", p);
         if (n < 0 || (size_t)n >= cap - used) return -1;
         used += (size_t)n;
@@ -600,7 +603,7 @@ static int valid_file_rel_dir(const char *rel) {
         if (!ok) return 0;
         if (c == '/' && i > 0 && rel[i - 1] == '/') return 0;
     }
-    return !has_dot_component(rel);
+    return valid_path_segments(rel);
 }
 
 static int resolve_dir_path(const char *rel, char *out, size_t cap) {
@@ -651,7 +654,8 @@ static int resolve_dir_path_for_mkdir(const char *rel, char *out, size_t cap) {
         int last = (slash == NULL);
         if (slash != NULL) *slash = '\0';
         size_t comp_len = strlen(p);
-        if (comp_len == 0 || comp_len > 64 || p[0] == '.') return -1;
+        if (comp_len == 0 || comp_len > 64 ||
+            strcmp(p, ".") == 0 || strcmp(p, "..") == 0) return -1;
         int n = snprintf(out + used, cap - used, "/%s", p);
         if (n < 0 || (size_t)n >= cap - used) return -1;
         used += (size_t)n;
@@ -715,7 +719,7 @@ static int remove_tree_no_follow(const char *path) {
     int rc = 0;
     while ((de = readdir(d)) != NULL) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
-        char child[600];
+        char child[1024];
         int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
         if (n < 0 || (size_t)n >= sizeof(child)) { rc = -1; break; }
         rc = remove_tree_no_follow(child);
@@ -755,7 +759,7 @@ static int handle_file_list(int fd, const char *json) {
         json_get_str(json, "path", rel, sizeof(rel)) != 0) {
         return send_rsp_json(fd, CMD_FILE_LIST, "{\"code\":\"2\",\"msg\":\"invalid path\"}");
     }
-    char root[512];
+    char root[640];
     if (resolve_dir_path(rel, root, sizeof(root)) != 0) {
         return send_rsp_json(fd, CMD_FILE_LIST,
                              "{\"code\":\"5\",\"msg\":\"directory not found or unsafe\"}");
@@ -764,13 +768,13 @@ static int handle_file_list(int fd, const char *json) {
     if (dir == NULL) {
         return send_rsp_json(fd, CMD_FILE_LIST, "{\"code\":\"5\",\"msg\":\"opendir failed\"}");
     }
-    struct HkdListEntry entries[128];
+    static struct HkdListEntry entries[256];
     size_t count = 0;
     struct dirent *de;
-    while ((de = readdir(dir)) != NULL && count < 128) {
+    while ((de = readdir(dir)) != NULL && count < 256) {
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         if (strlen(de->d_name) >= sizeof(entries[0].name)) continue;
-        char full[600];
+        char full[720];
         int n = snprintf(full, sizeof(full), "%s/%s", root, de->d_name);
         if (n < 0 || (size_t)n >= sizeof(full)) continue;
         struct stat st;
@@ -784,49 +788,46 @@ static int handle_file_list(int fd, const char *json) {
     closedir(dir);
     qsort(entries, count, sizeof(entries[0]), cmp_hkd_list_entry);
 
-    char out[7800];
+    static char out[HKTP_MAX_FRAME_LEN];
     size_t used = 0;
-    memcpy(out, "{\"code\":\"1\",\"path\":\"", 20); used = 20;
-    json_append_escaped(out, sizeof(out), &used, rel);
+    const char *head = "{\"code\":\"1\",\"path\":\"";
+    size_t hlen = strlen(head);
+    memcpy(out, head, hlen); used = hlen;
+    json_append_escaped(out, sizeof(out) - 32, &used, rel);
     const char *tail = "\",\"entries\":[";
-    memcpy(out + used, tail, strlen(tail)); used += strlen(tail);
+    size_t tlen = strlen(tail);
+    memcpy(out + used, tail, tlen); used += tlen;
     for (size_t i = 0; i < count; ++i) {
-        const char *seg = i == 0 ? "" : ",";
-        memcpy(out + used, seg, strlen(seg)); used += strlen(seg);
-        memcpy(out + used, "{\"n\":\"", 6); used += 6;
-        json_append_escaped(out, sizeof(out), &used, entries[i].name);
-        int n = snprintf(out + used, sizeof(out) - used, "\",\"d\":%s,\"s\":%llu}",
+        char item[256];
+        size_t iused = 0;
+        if (i > 0) item[iused++] = ',';
+        memcpy(item + iused, "{\"n\":\"", 6); iused += 6;
+        json_append_escaped(item, sizeof(item) - 64, &iused, entries[i].name);
+        int n = snprintf(item + iused, sizeof(item) - iused, "\",\"d\":%s,\"s\":%llu}",
                          entries[i].dir ? "true" : "false",
                          (unsigned long long)entries[i].size);
-        if (n < 0 || (size_t)n >= sizeof(out) - used) break;
-        used += (size_t)n;
+        if (n < 0 || (size_t)n >= sizeof(item) - iused) break;
+        iused += (size_t)n;
+        if (used + iused + 3 >= sizeof(out)) break;
+        memcpy(out + used, item, iused);
+        used += iused;
     }
-    const char *end = "]}";
-    memcpy(out + used, end, strlen(end)); used += strlen(end);
+    out[used++] = ']';
+    out[used++] = '}';
     out[used] = '\0';
-    return send_rsp_json(fd, CMD_FILE_LIST, "%s", out);
+    return send_rsp_raw(fd, CMD_FILE_LIST, out, used);
 }
 
 static int handle_file_mkdir(int fd, const char *json) {
     char rel[HKD_MAX_REL_PATH + 1] = {0};
-    if (json_get_str(json, "path", rel, sizeof(rel)) != 0 || rel[0] == '\0' ||
-        path_is_protected(rel)) {
+    if (json_get_str(json, "path", rel, sizeof(rel)) != 0 || rel[0] == '\0') {
         return send_rsp_json(fd, CMD_FILE_MKDIR,
-                             "{\"code\":\"2\",\"msg\":\"invalid or protected directory\"}");
+                             "{\"code\":\"2\",\"msg\":\"invalid directory\"}");
     }
-    char full[512];
+    char full[640];
     if (resolve_dir_path_for_mkdir(rel, full, sizeof(full)) != 0) {
         return send_rsp_json(fd, CMD_FILE_MKDIR,
                              "{\"code\":\"2\",\"msg\":\"directory path unsafe\"}");
-    }
-    if (mkdir(full, 0755) != 0) {
-        if (errno == EEXIST) {
-            struct stat st;
-            if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode))
-                return send_rsp_json(fd, CMD_FILE_MKDIR, "{\"code\":\"1\",\"path\":\"%s\"}", rel);
-        }
-        return send_rsp_json(fd, CMD_FILE_MKDIR,
-                             "{\"code\":\"5\",\"msg\":\"mkdir failed\"}");
     }
     hkd_log("file mkdir path=%s", rel);
     return send_rsp_json(fd, CMD_FILE_MKDIR, "{\"code\":\"1\",\"path\":\"%s\"}", rel);
@@ -839,10 +840,10 @@ static int handle_file_delete(int fd, const char *json) {
         return send_rsp_json(fd, CMD_FILE_DELETE,
                              "{\"code\":\"2\",\"msg\":\"invalid or protected path\"}");
     }
-    char full[512];
+    char full[640];
     if (resolve_existing_path(rel, 1, full, sizeof(full)) != 0) {
         return send_rsp_json(fd, CMD_FILE_DELETE,
-                             "{\"code\":\"2\",\"msg\":\"path outside writable HaruKaze whitelist\"}");
+                             "{\"code\":\"2\",\"msg\":\"path invalid or unsafe\"}");
     }
     int rc = remove_tree_no_follow(full);
     if (rc == -2) {
@@ -1286,20 +1287,27 @@ static int handle_file_get(int fd, const char *json) {
         want = HKTP_MAX_FRAME_LEN;
     }
 
-    char full[480];
+    char full[640];
     if (resolve_file_path(rel, 0, full, sizeof(full)) != 0) {
         return send_rsp_json(fd, CMD_FILE_GET,
-                             "{\"code\":\"2\",\"msg\":\"path outside HaruKaze file whitelist\"}");
+                             "{\"code\":\"2\",\"msg\":\"path invalid or unsafe\"}");
+    }
+    int hfd = open(full, O_RDONLY | O_NOFOLLOW);
+    if (hfd < 0) {
+        return send_rsp_json(fd, CMD_FILE_GET, "{\"code\":\"5\",\"msg\":\"file not found or unsafe\"}");
     }
     struct stat st;
-    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (fstat(hfd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(hfd);
         return send_rsp_json(fd, CMD_FILE_GET, "{\"code\":\"5\",\"msg\":\"file not found\"}");
     }
     uint64_t size = (uint64_t)st.st_size;
     if (size > HKD_MAX_FILE_SIZE) {
+        close(hfd);
         return send_rsp_json(fd, CMD_FILE_GET, "{\"code\":\"3\",\"msg\":\"file exceeds 8 MiB\"}");
     }
     if (offset > size) {
+        close(hfd);
         return send_rsp_json(fd, CMD_FILE_GET, "{\"code\":\"6\",\"msg\":\"offset beyond EOF\"}");
     }
     uint64_t avail = size - offset;
@@ -1307,10 +1315,6 @@ static int handle_file_get(int fd, const char *json) {
     size_t len = (size_t)len64;
 
     size_t got = 0;
-    int hfd = open(full, O_RDONLY);
-    if (hfd < 0) {
-        return send_rsp_json(fd, CMD_FILE_GET, "{\"code\":\"5\",\"msg\":\"open failed\"}");
-    }
     if (lseek(hfd, (off_t)offset, SEEK_SET) >= 0) {
         while (got < len) {
             ssize_t r = read(hfd, g_tx_payload + got, len - got);
@@ -1345,7 +1349,7 @@ static int handle_file_put_start(int fd, FileSession *s, const char *json) {
     }
     if (resolve_file_path(rel, 1, s->final_path, sizeof(s->final_path)) != 0) {
         return send_rsp_json(fd, CMD_FILE_PUT_START,
-                             "{\"code\":\"2\",\"msg\":\"path outside writable HaruKaze whitelist\"}");
+                             "{\"code\":\"2\",\"msg\":\"path invalid or unsafe\"}");
     }
     uint64_t total = 0, used = 0, avail = 0;
     get_disk_stats(&total, &used, &avail);
@@ -1421,16 +1425,27 @@ static int handle_file_put_end(int fd, FileSession *s) {
         return send_rsp_json(fd, CMD_FILE_PUT_END, "{\"code\":\"7\",\"msg\":\"sha256 mismatch\"}");
     }
 
+    mode_t target_mode = 0644;
     struct stat st;
-    if (lstat(s->final_path, &st) == 0 && S_ISLNK(st.st_mode)) {
+    if (lstat(s->final_path, &st) == 0) {
+        if (S_ISLNK(st.st_mode)) {
+            reset_file_upload(s);
+            return send_rsp_json(fd, CMD_FILE_PUT_END, "{\"code\":\"2\",\"msg\":\"symlink target rejected\"}");
+        }
+        if (!S_ISREG(st.st_mode)) {
+            reset_file_upload(s);
+            return send_rsp_json(fd, CMD_FILE_PUT_END, "{\"code\":\"2\",\"msg\":\"target is not a regular file\"}");
+        }
+        target_mode = (mode_t)(st.st_mode & 0777);
+    }
+    if (chmod(s->part_path, target_mode) != 0) {
         reset_file_upload(s);
-        return send_rsp_json(fd, CMD_FILE_PUT_END, "{\"code\":\"2\",\"msg\":\"symlink target rejected\"}");
+        return send_rsp_json(fd, CMD_FILE_PUT_END, "{\"code\":\"5\",\"msg\":\"chmod failed\"}");
     }
     if (rename(s->part_path, s->final_path) != 0) {
         reset_file_upload(s);
         return send_rsp_json(fd, CMD_FILE_PUT_END, "{\"code\":\"5\",\"msg\":\"rename failed\"}");
     }
-    (void)chmod(s->final_path, 0644);
     char path_copy[HKD_MAX_REL_PATH + 1];
     snprintf(path_copy, sizeof(path_copy), "%s", s->rel_path);
     reset_file_upload(s);
@@ -1619,6 +1634,8 @@ int main(int argc, char **argv) {
             bind_ip = argv[++i];
         } else if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) {
             snprintf(g_root, sizeof(g_root), "%s", argv[++i]);
+            size_t rlen = strlen(g_root);
+            while (rlen > 1 && g_root[rlen - 1] == '/') g_root[--rlen] = '\0';
         } else if (strcmp(argv[i], "--pubkey-file") == 0 && i + 1 < argc) {
             snprintf(g_pubkey_file, sizeof(g_pubkey_file), "%s", argv[++i]);
         } else if (strcmp(argv[i], "--installer") == 0 && i + 1 < argc) {

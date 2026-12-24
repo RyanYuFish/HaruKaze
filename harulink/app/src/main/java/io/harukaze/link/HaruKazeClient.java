@@ -246,10 +246,10 @@ public final class HaruKazeClient {
         }
     }
 
-    /** Client-side mirror of hkd's relative-path whitelist. Server enforces the final decision. */
+    /** Client-side mirror of hkd's safe relative-path check. Server enforces the final decision. */
     private static void guardRemoteFilePath(String path, boolean forWrite) throws IOException {
-        if (path == null || path.isEmpty() || path.length() > 160) {
-            throw new IOException("远端路径长度须为 1..160");
+        if (path == null || path.isEmpty() || path.length() >= 256) {
+            throw new IOException("远端路径长度须为 1..255");
         }
         if (path.startsWith("/") || path.endsWith("/") || path.contains("..")
                 || path.contains("\\") || path.contains(":") || path.contains("//")) {
@@ -264,20 +264,14 @@ public final class HaruKazeClient {
                 throw new IOException("远端路径含非法字符：" + c);
             }
         }
-        if (forWrite && isProtectedPath(path)) {
-            throw new IOException("核心运行时路径禁止写入或删除：" + path);
-        }
-        for (String comp : path.split("/")) {
-            if (comp.isEmpty() || comp.equals(".") || comp.equals("..")) {
+        for (String comp : path.split("/", -1)) {
+            if (comp.isEmpty() || comp.length() > 64 || comp.equals(".") || comp.equals("..")) {
                 throw new IOException("远端路径含非法目录段：" + comp);
-            }
-            if (forWrite && comp.startsWith(".")) {
-                throw new IOException("隐藏文件/目录禁止写入：" + comp);
             }
         }
     }
 
-    /** Client-side mirror of hkd's write/delete blacklist. */
+    /** Client-side mirror of hkd's delete-only safeguard for core runtime paths. */
     private static boolean isProtectedPath(String path) {
         int slash = path.indexOf('/');
         String root = slash < 0 ? path : path.substring(0, slash);
@@ -299,7 +293,7 @@ public final class HaruKazeClient {
      * required by hkd. Any other absolute path is rejected; no shell or extra channel is used.
      */
     public static String normalizeRemotePath(String input, boolean forWrite) throws IOException {
-        String p = input == null ? "" : input.trim().replace('\\', '/');
+        String p = input == null ? "" : input.trim();
         String prefix = HARUKAZE_ROOT_ABS.substring(0, HARUKAZE_ROOT_ABS.length() - 1);
         if (p.equals(prefix) || p.startsWith(prefix + "/")) {
             p = p.substring(prefix.length());
@@ -314,20 +308,14 @@ public final class HaruKazeClient {
 
     /** Same mapping for directories; hkd exposes HaruKaze root as the empty relative path. */
     public static String normalizeRemoteDir(String input) throws IOException {
-        String p = input == null ? "" : input.trim().replace('\\', '/');
+        String p = input == null ? "" : input.trim();
         String prefix = HARUKAZE_ROOT_ABS.substring(0, HARUKAZE_ROOT_ABS.length() - 1);
         if (p.equals(prefix) || p.startsWith(prefix + "/")) p = p.substring(prefix.length());
         while (p.startsWith("./")) p = p.substring(2);
         while (p.startsWith("/")) p = p.substring(1);
         while (p.endsWith("/") && p.length() > 0) p = p.substring(0, p.length() - 1);
         if (p.isEmpty()) return p;
-        if (p.length() > 160 || p.contains("..") || p.contains("\\") || p.contains(":") ||
-            p.contains("//")) throw new IOException("目录路径不在 HaruKaze 白名单内");
-        for (String comp : p.split("/")) {
-            if (comp.isEmpty() || comp.equals(".") || comp.equals("..")) {
-                throw new IOException("目录含非法段：" + comp);
-            }
-        }
+        guardRemoteFilePath(p, false);
         return p;
     }
 
@@ -656,8 +644,8 @@ public final class HaruKazeClient {
                                    Signer signer, Log log) throws IOException {
         guardPort(port);
         String rel = normalizeRemoteDir(remoteDir);
-        if (rel.isEmpty() || isProtectedPath(rel)) {
-            throw new IOException("禁止创建该目录：" + rel);
+        if (rel.isEmpty()) {
+            throw new IOException("目录路径不能为空");
         }
         try (Socket s = openAuthenticatedSocket(host, port, signer)) {
             String req = "{\"path\":\"" + escapeJson(rel) + "\"}";
