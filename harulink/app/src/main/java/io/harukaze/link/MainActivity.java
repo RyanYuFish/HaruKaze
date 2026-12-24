@@ -65,7 +65,9 @@ public final class MainActivity extends AppCompatActivity {
     private LinearProgressIndicator storageBar;
     private TextView keyStatusText;
     private TextView logText;
+    private TextView p2pStatusText;
     private LinearLayout peersBox;
+    private List<WifiP2pDevice> lastPeers;
     private MaterialButton scanButton;
     private MaterialButton disconnectButton;
 
@@ -89,6 +91,7 @@ public final class MainActivity extends AppCompatActivity {
         storageBar = findViewById(R.id.pb_storage);
         keyStatusText = findViewById(R.id.tv_key_status);
         logText = findViewById(R.id.tv_log);
+        p2pStatusText = findViewById(R.id.tv_p2p_status);
         peersBox = findViewById(R.id.box_peers);
         scanButton = findViewById(R.id.btn_scan);
         disconnectButton = findViewById(R.id.btn_disconnect);
@@ -104,8 +107,10 @@ public final class MainActivity extends AppCompatActivity {
             if (p2p == null) return;
             if (p2p.isScanning()) {
                 p2p.stopScan();
+                setP2pStatus("已停止扫描");
                 log("已停止扫描");
             } else {
+                setP2pStatus("扫描中，等待仪表发现结果…");
                 p2p.scan();
             }
             updateP2pButtons();
@@ -114,9 +119,11 @@ public final class MainActivity extends AppCompatActivity {
             if (p2p == null) return;
             if (p2p.isConnecting()) {
                 p2p.stopConnect();
+                setP2pStatus("已停止连接，可重新扫描后再连");
                 log("已停止连接");
             } else {
                 p2p.disconnect();
+                setP2pStatus("已请求断开 P2P 组");
                 log("已断开 Wi-Fi Direct");
             }
             p2pConnected = false;
@@ -124,6 +131,7 @@ public final class MainActivity extends AppCompatActivity {
             groupOwner = null;
             selectedPeer = null;
             updateP2pButtons();
+            showPeers(lastPeers);
         });
 
         findViewById(R.id.btn_import_pub).setOnClickListener(v -> openFile(REQ_PUBKEY));
@@ -156,12 +164,18 @@ public final class MainActivity extends AppCompatActivity {
         });
 
         refreshKeyStatus();
-        log("HaruLink 1.2.4 · 仅 10088 公开通道；内置公版默认密钥。");
+        log("HaruLink 1.5 · 仅 10088 公开通道；内置公版默认密钥。");
         updateP2pButtons();
 
         try {
             p2p = new CarP2p(this, main, new CarP2p.Listener() {
-                @Override public void onLine(String line) { log(line); }
+                @Override public void onLine(String line) {
+                    log(line);
+                    if (!p2pConnected && (line.contains("缺少权限") || line.contains("扫描结束")
+                            || line.contains("扫描失败") || line.contains("通道已断开"))) {
+                        setP2pStatus(line);
+                    }
+                }
                 @Override public void onPeers(List<WifiP2pDevice> devices) {
                     main.post(() -> showPeers(devices));
                 }
@@ -190,6 +204,7 @@ public final class MainActivity extends AppCompatActivity {
                             status("未建组");
                         }
                         updateP2pButtons();
+                        showPeers(lastPeers);
                     });
                 }
             });
@@ -271,8 +286,10 @@ public final class MainActivity extends AppCompatActivity {
         return h;
     }
 
+    /** 参考 SpeedHunter Wi-Fi Direct 列表：设备名 / MAC / 状态 + 连接按钮，整行可点。 */
     private void showPeers(List<WifiP2pDevice> devices) {
-        peers = devices == null ? new ArrayList<>() : new ArrayList<>(devices);
+        lastPeers = devices == null ? new ArrayList<>() : new ArrayList<>(devices);
+        peers = new ArrayList<>(lastPeers);
         Collections.sort(peers, (a, b) -> {
             boolean ac = CarP2p.isCarName(a.deviceName);
             boolean bc = CarP2p.isCarName(b.deviceName);
@@ -280,32 +297,56 @@ public final class MainActivity extends AppCompatActivity {
             return String.valueOf(a.deviceName).compareTo(String.valueOf(b.deviceName));
         });
         peersBox.removeAllViews();
+        boolean scanning = p2p != null && p2p.isScanning();
+        boolean connecting = p2p != null && p2p.isConnecting();
         if (peers.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText("未发现设备；确认仪表处于 OTA Update 窗口。");
-            empty.setTextSize(12);
-            peersBox.addView(empty);
+            selectedPeer = null;
+            setP2pStatus(connecting ? "正在连接仪表，请稍候…（可点「停止连接」取消）"
+                    : p2pConnected ? "已建组 · 周围未列出其他设备"
+                    : scanning ? "扫描中，等待仪表发现结果…"
+                    : "尚未扫描设备；确认仪表处于 OTA Update 窗口。");
+            updateP2pButtons();
             return;
         }
-        int pad = dp(10);
-        for (WifiP2pDevice d : peers) {
+        // 重绘时保留用户选过的设备；目标消失则优先预选车辆
+        boolean stillThere = false;
+        if (selectedPeer != null && selectedPeer.deviceAddress != null) {
+            for (WifiP2pDevice d : peers) {
+                if (selectedPeer.deviceAddress.equalsIgnoreCase(d.deviceAddress)) {
+                    stillThere = true;
+                    break;
+                }
+            }
+        }
+        if (!stillThere) {
+            selectedPeer = null;
+            for (WifiP2pDevice d : peers) {
+                if (CarP2p.isCarName(d.deviceName)) {
+                    selectedPeer = d;
+                    break;
+                }
+            }
+            if (selectedPeer == null) selectedPeer = peers.get(0);
+        }
+        final WifiP2pDevice target = selectedPeer;
+        for (final WifiP2pDevice d : peers) {
             final boolean isCar = CarP2p.isCarName(d.deviceName);
             final boolean connectedThis = p2pConnected && d.deviceAddress != null
                     && d.deviceAddress.equalsIgnoreCase(connectedPeerMac);
-            final boolean connectingThis = p2p != null && p2p.isConnecting()
-                    && d == selectedPeer && !connectedThis;
-            String name = d.deviceName == null ? "未命名设备" : d.deviceName;
-            String state = connectedThis ? "已连接" : connectingThis ? "连接中…"
-                    : isCar ? "车辆" : "设备";
-            MaterialButton b = new MaterialButton(this, null,
-                    com.google.android.material.R.attr.materialButtonOutlinedStyle);
-            b.setText(name + " · " + state + " (" + d.deviceAddress + ")");
-            b.setPadding(pad, pad, pad, pad);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            lp.topMargin = dp(6);
-            b.setLayoutParams(lp);
-            b.setOnClickListener(v -> {
+            final boolean connectingThis = connecting && d == target && !connectedThis;
+            View row = getLayoutInflater().inflate(R.layout.view_peer_row, peersBox, false);
+            ((TextView) row.findViewById(R.id.peer_name)).setText(
+                    d.deviceName == null ? "(无名设备)" : d.deviceName);
+            ((TextView) row.findViewById(R.id.peer_mac)).setText(
+                    d.deviceAddress == null ? "MAC 未知" : d.deviceAddress);
+            ((TextView) row.findViewById(R.id.peer_state)).setText(
+                    connectedThis ? "已连接"
+                            : connectingThis ? "连接中…"
+                            : isCar ? "仪表设备 · 优先连接" : "可用");
+            MaterialButton btn = row.findViewById(R.id.peer_connect);
+            btn.setText(connectedThis ? "断开" : connectingThis ? "停止连接"
+                    : d == target ? "连接" : "选择");
+            View.OnClickListener act = v -> {
                 if (p2p == null || access == null) return;
                 if (connectedThis) {
                     p2p.disconnect();
@@ -313,16 +354,36 @@ public final class MainActivity extends AppCompatActivity {
                     connectedPeerMac = null;
                     groupOwner = null;
                     selectedPeer = null;
+                    setP2pStatus("已请求断开 P2P 组");
+                    main.postDelayed(() -> showPeers(lastPeers), 400);
                 } else if (connectingThis) {
                     p2p.stopConnect();
+                    setP2pStatus("已停止连接，可重新扫描后再连");
                 } else {
                     selectedPeer = d;
-                    access.run(() -> p2p.connect(d));
+                    access.run(() -> {
+                        p2p.connect(d);
+                        setP2pStatus("已请求连接 "
+                                + (d.deviceName == null ? d.deviceAddress : d.deviceName)
+                                + "，等待系统建组…（可点「停止连接」取消）");
+                    });
+                    main.postDelayed(MainActivity.this::updateP2pButtons, 300);
                 }
                 updateP2pButtons();
-            });
-            peersBox.addView(b);
+            };
+            row.setOnClickListener(act);
+            btn.setOnClickListener(act);
+            peersBox.addView(row);
         }
+        setP2pStatus("发现 " + peers.size() + " 台，已选 "
+                + (target.deviceName == null ? target.deviceAddress : target.deviceName));
+        updateP2pButtons();
+    }
+
+    private void setP2pStatus(String text) {
+        main.post(() -> {
+            if (p2pStatusText != null) p2pStatusText.setText(text);
+        });
     }
 
     private void updateP2pButtons() {
@@ -331,6 +392,7 @@ public final class MainActivity extends AppCompatActivity {
             boolean scanning = p2p != null && p2p.isScanning();
             boolean connecting = p2p != null && p2p.isConnecting();
             scanButton.setText(scanning ? "停止扫描" : "扫描车辆");
+            scanButton.setIconResource(scanning ? R.drawable.ic_clear : R.drawable.ic_search);
             disconnectButton.setText(connecting ? "停止连接" : "断开 P2P");
             disconnectButton.setEnabled(scanning || connecting || p2pConnected);
         });
@@ -420,10 +482,6 @@ public final class MainActivity extends AppCompatActivity {
             }
         }
         return out;
-    }
-
-    private int dp(int v) {
-        return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
     private interface KeyTask { void run(AuthKey.Key key) throws Exception; }
