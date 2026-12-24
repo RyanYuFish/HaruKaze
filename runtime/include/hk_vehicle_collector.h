@@ -5,6 +5,7 @@
 #include "hk_imu_engine.h"
 #include "hk_bridge_shm.h"
 #include "hk_charge_guard.h"
+#include "hk_can_bridge.h"
 
 #include <QtCore/qcoreapplication.h>
 #include <QtCore/qobject.h>
@@ -65,11 +66,17 @@ public:
         threadStarted_ = (pthread_create(&writerThread_, nullptr, &Collector::writerMain, this) == 0);
         imuStarted_ = false; // Legacy 20 Hz sysfs IMU thread retired; hk_imu::Engine owns IMU.
         timerId_ = startTimer(100); // 10 Hz steady sampling on Launcher main thread
+        if (isAe7_) {
+            hk_can::ensureInitialized(dlHandle_);
+            canTxTimerId_ = startTimer(10); // 100 Hz zero-alloc check for AE7 CAN1 bridge TX
+        }
     }
 
     ~Collector() override
     {
+        if (canTxTimerId_) killTimer(canTxTimerId_);
         if (timerId_) killTimer(timerId_);
+        if (isAe7_) hk_can::shutdown();
         imuStop_ = 1;
         if (imuStarted_) {
             pthread_join(imuThread_, nullptr);
@@ -96,8 +103,12 @@ public:
     }
 
 protected:
-    void timerEvent(QTimerEvent *) override
+    void timerEvent(QTimerEvent *ev) override
     {
+        if (canTxTimerId_ && ev && ev->timerId() == canTxTimerId_) {
+            if (isAe7_) hk_can::pollTxFast();
+            return;
+        }
         if (!shm_) return;
         // 1000 ms hot reload of shared configuration mirrors from tmpfs (zero NAND I/O).
         if ((++tickCount_ % 10u) == 0u) {
@@ -125,6 +136,7 @@ protected:
                 }
             }
             if (!hk_guard::isInstalled()) hk_guard::ensureInstalled();
+            if (isAe7_) hk_can::ensureInitialized(dlHandle_);
             if (!isAe7_) {
                 HkImuCalConfig imc;
                 if (hk_imu_cal_load_shm(&imc)) {
@@ -1140,6 +1152,7 @@ private:
     bool symsReady_ = false;
     uint32_t resolveRetry_ = 0;
     int timerId_ = 0;
+    int canTxTimerId_ = 0;
 
     FnSret fnVi1_ = nullptr, fnVi2_ = nullptr, fnVi3_ = nullptr;
     FnSret fnLamp_ = nullptr, fnBatt_ = nullptr, fnTripTot_ = nullptr;
