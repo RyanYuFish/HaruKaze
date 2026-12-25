@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  日志区底色：M3 tonal 阶梯 colorSurfaceContainerHigh（比页面 surface 高一档），
+  浅色 = 微灰、深色 = 微亮，夜间模式自动跟随（原先硬编码 #EFE7E7 在夜间刺眼）。
+  日志文字用 ?attr/colorOnSurface（原先硬编码 #1A1111）。
+-->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="?attr/colorSurfaceContainerHigh" />
+    <corners android:radius="18dp" />
+</shape>

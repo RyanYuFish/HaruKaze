@@ -14,9 +14,22 @@ import java.util.Arrays;
  * for signing and is wiped when the key is released.</p>
  */
 final class AuthKey {
-    /** Public key embedded in the HaruKaze hkd build used by the vehicle. */
+    /** Public key embedded in the public v1.0 HaruKaze hkd build. */
     static final String DEFAULT_PUBLIC_B64 =
-            "AAAAC3NzaC1lZDI1NTE5AAAAIAA7cDFYthKc6socpC3eYW65te73Oy7PavZnrFsC13WN";
+            "AAAAC3NzaC1lZDI1NTE5AAAAIPOrzBDX/N9B8inWdtYHPNM6+x39/Ak6ZxSg384cETz3";
+
+    /** Matching 32-byte Ed25519 seed for the public v1.0 out-of-the-box key pair. */
+    private static final byte[] DEFAULT_PUBLIC_SEED = {
+            (byte) 0xff, (byte) 0xf7, (byte) 0x96, (byte) 0xc0, (byte) 0xb4, (byte) 0xbd, (byte) 0xae, (byte) 0xec,
+            (byte) 0x30, (byte) 0x07, (byte) 0xe7, (byte) 0x9c, (byte) 0xbb, (byte) 0xb9, (byte) 0x13, (byte) 0x57,
+            (byte) 0x44, (byte) 0xb3, (byte) 0x68, (byte) 0x6d, (byte) 0xcb, (byte) 0x20, (byte) 0x09, (byte) 0x42,
+            (byte) 0xab, (byte) 0x3d, (byte) 0x2c, (byte) 0x05, (byte) 0x04, (byte) 0xda, (byte) 0x1e, (byte) 0x89
+    };
+
+    static Key defaultPublicKey() throws IOException {
+        return new Key(Arrays.copyOf(DEFAULT_PUBLIC_SEED, DEFAULT_PUBLIC_SEED.length),
+                parseVerifierPublic(DEFAULT_PUBLIC_B64));
+    }
 
     private static final byte[] MAGIC = "openssh-key-v1\0".getBytes(StandardCharsets.US_ASCII);
     private static final String PEM_BEGIN = "-----BEGIN OPENSSH PRIVATE KEY-----";

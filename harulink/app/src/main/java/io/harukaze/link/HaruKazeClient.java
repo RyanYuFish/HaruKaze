@@ -93,6 +93,8 @@ public final class HaruKazeClient {
     private static final int CMD_FILE_PUT_START = 0x10000031;
     private static final int CMD_FILE_PUT_END   = 0x10000032;
     private static final int CMD_FILE_LIST      = 0x10000033;
+    private static final int CMD_FILE_MKDIR     = 0x10000034;
+    private static final int CMD_FILE_DELETE    = 0x10000035;
     private static final int RSP_MASK      = 0x80000000;
 
     private static final int CONNECT_TIMEOUT_MS = 5000;
@@ -244,10 +246,10 @@ public final class HaruKazeClient {
         }
     }
 
-    /** Client-side mirror of hkd's relative-path whitelist. Server enforces the final decision. */
+    /** Client-side mirror of hkd's safe relative-path check. Server enforces the final decision. */
     private static void guardRemoteFilePath(String path, boolean forWrite) throws IOException {
-        if (path == null || path.isEmpty() || path.length() > 160) {
-            throw new IOException("远端路径长度须为 1..160");
+        if (path == null || path.isEmpty() || path.length() >= 256) {
+            throw new IOException("远端路径长度须为 1..255");
         }
         if (path.startsWith("/") || path.endsWith("/") || path.contains("..")
                 || path.contains("\\") || path.contains(":") || path.contains("//")) {
@@ -262,24 +264,28 @@ public final class HaruKazeClient {
                 throw new IOException("远端路径含非法字符：" + c);
             }
         }
-        int slash = path.indexOf('/');
-        if (slash < 0) {
-            if (forWrite) throw new IOException("写入只允许 logs/、tmp/、inbox/、data/ 子目录");
-            if (!(path.equals("launch.log") || path.equals("launch.log.1")
-                    || path.equals("apps.json") || path.equals("runtime.version"))) {
-                throw new IOException("顶层文件只允许 launch.log / launch.log.1 / apps.json / runtime.version");
+        for (String comp : path.split("/", -1)) {
+            if (comp.isEmpty() || comp.length() > 64 || comp.equals(".") || comp.equals("..")) {
+                throw new IOException("远端路径含非法目录段：" + comp);
             }
-            return;
         }
-        String root = path.substring(0, slash);
-        boolean ok;
-        if (forWrite) {
-            ok = root.equals("logs") || root.equals("tmp") || root.equals("inbox") || root.equals("data");
-        } else {
-            ok = root.equals("logs") || root.equals("run") || root.equals("tmp")
-                    || root.equals("inbox") || root.equals("res") || root.equals("data");
+    }
+
+    /** Client-side mirror of hkd's delete-only safeguard for core runtime paths. */
+    private static boolean isProtectedPath(String path) {
+        int slash = path.indexOf('/');
+        String root = slash < 0 ? path : path.substring(0, slash);
+        if (root.equals("bin") || root.equals("lib") || root.equals("run") || root.equals("apps")) {
+            return true;
         }
-        if (!ok) throw new IOException("远端路径根目录不在 HaruKaze 文件白名单内：" + root);
+        if (slash < 0 && (path.equals("libharukaze.so") || path.equals("apps.json")
+                || path.equals("runtime.version"))) {
+            return true;
+        }
+        for (String comp : path.split("/")) {
+            if (comp.startsWith(".")) return true;
+        }
+        return false;
     }
 
     /**
@@ -287,7 +293,7 @@ public final class HaruKazeClient {
      * required by hkd. Any other absolute path is rejected; no shell or extra channel is used.
      */
     public static String normalizeRemotePath(String input, boolean forWrite) throws IOException {
-        String p = input == null ? "" : input.trim().replace('\\', '/');
+        String p = input == null ? "" : input.trim();
         String prefix = HARUKAZE_ROOT_ABS.substring(0, HARUKAZE_ROOT_ABS.length() - 1);
         if (p.equals(prefix) || p.startsWith(prefix + "/")) {
             p = p.substring(prefix.length());
@@ -302,20 +308,14 @@ public final class HaruKazeClient {
 
     /** Same mapping for directories; hkd exposes HaruKaze root as the empty relative path. */
     public static String normalizeRemoteDir(String input) throws IOException {
-        String p = input == null ? "" : input.trim().replace('\\', '/');
+        String p = input == null ? "" : input.trim();
         String prefix = HARUKAZE_ROOT_ABS.substring(0, HARUKAZE_ROOT_ABS.length() - 1);
         if (p.equals(prefix) || p.startsWith(prefix + "/")) p = p.substring(prefix.length());
         while (p.startsWith("./")) p = p.substring(2);
         while (p.startsWith("/")) p = p.substring(1);
         while (p.endsWith("/") && p.length() > 0) p = p.substring(0, p.length() - 1);
         if (p.isEmpty()) return p;
-        if (p.length() > 160 || p.contains("..") || p.contains("\\") || p.contains(":") ||
-            p.contains("//")) throw new IOException("目录路径不在 HaruKaze 白名单内");
-        String root = p.indexOf('/') < 0 ? p : p.substring(0, p.indexOf('/'));
-        if (!(root.equals("logs") || root.equals("run") || root.equals("tmp") ||
-              root.equals("inbox") || root.equals("res") || root.equals("data"))) {
-            throw new IOException("目录根目录不在 HaruKaze 白名单内：" + root);
-        }
+        guardRemoteFilePath(p, false);
         return p;
     }
 
@@ -639,6 +639,52 @@ public final class HaruKazeClient {
         }
     }
 
+    /** Create a directory (including parents) inside the vehicle HaruKaze root. */
+    public static FileResult mkdir(String host, int port, String remoteDir,
+                                   Signer signer, Log log) throws IOException {
+        guardPort(port);
+        String rel = normalizeRemoteDir(remoteDir);
+        if (rel.isEmpty()) {
+            throw new IOException("目录路径不能为空");
+        }
+        try (Socket s = openAuthenticatedSocket(host, port, signer)) {
+            String req = "{\"path\":\"" + escapeJson(rel) + "\"}";
+            sendFrame(s, CHAN_CTRL, CMD_FILE_MKDIR, req.getBytes(StandardCharsets.UTF_8));
+            String rsp = recvRspJson(s, CMD_FILE_MKDIR);
+            if (!"1".equals(jsonString(rsp, "code"))) {
+                throw new IOException("车端拒绝新建目录：" + rsp);
+            }
+            if (log != null) log.line("✓ 已创建目录 " + absPath(rel));
+            return new FileResult(rel, 0, 0);
+        }
+    }
+
+    /** Backward-compatible alias for mkdir(). */
+    public static FileResult mkdirDir(String host, int port, String remoteDir,
+                                      Signer signer, Log log) throws IOException {
+        return mkdir(host, port, remoteDir, signer, log);
+    }
+
+    /** Delete a file or directory tree inside the vehicle HaruKaze root. */
+    public static FileResult deletePath(String host, int port, String remotePath,
+                                        Signer signer, Log log) throws IOException {
+        guardPort(port);
+        String rel = normalizeRemotePath(remotePath, true);
+        if (rel.isEmpty() || isProtectedPath(rel)) {
+            throw new IOException("核心运行时路径禁止删除：" + rel);
+        }
+        try (Socket s = openAuthenticatedSocket(host, port, signer)) {
+            String req = "{\"path\":\"" + escapeJson(rel) + "\"}";
+            sendFrame(s, CHAN_CTRL, CMD_FILE_DELETE, req.getBytes(StandardCharsets.UTF_8));
+            String rsp = recvRspJson(s, CMD_FILE_DELETE);
+            if (!"1".equals(jsonString(rsp, "code"))) {
+                throw new IOException("车端拒绝删除：" + rsp);
+            }
+            if (log != null) log.line("✓ 已删除 " + absPath(rel));
+            return new FileResult(rel, 0, 0);
+        }
+    }
+
     /**
      * Read a whitelisted regular file under the vehicle HaruKaze root through port 10088.
      * The response is a flat JSON header followed by one DATA frame per 64 KiB chunk.
@@ -751,7 +797,9 @@ public final class HaruKazeClient {
             remainingReadMillis(deadline);
             sendFrame(s, CHAN_CTRL, CMD_AUTH, signature);
             Map<String, String> ack = recvControlObject(s, CMD_AUTH, deadline);
-            if (!"\"1\"".equals(ack.get("code"))) throw new IOException("HaruKaze 认证失败");
+            if (!"\"1\"".equals(ack.get("code"))) {
+                throw new IOException("HaruKaze 认证失败（车机 hkd 公钥与当前客户端密钥不匹配，请确认车端已切换公版默认密钥或导入对应公私钥）");
+            }
             authenticated = true;
             return s;
         } finally {

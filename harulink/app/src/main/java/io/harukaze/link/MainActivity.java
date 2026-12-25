@@ -1,28 +1,33 @@
 package io.harukaze.link;
 
-import android.Manifest;
-import android.app.Activity;
-import android.content.ContentResolver;
-import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.net.Uri;
 import android.net.wifi.p2p.WifiP2pDevice;
 import android.net.wifi.p2p.WifiP2pGroup;
 import android.net.wifi.p2p.WifiP2pInfo;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.TextUtils;
-import android.view.Gravity;
+import android.text.method.ScrollingMovementMethod;
 import android.view.View;
-import android.widget.Button;
-import android.widget.EditText;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
+
+import com.google.android.material.button.MaterialButton;
+import com.google.android.material.progressindicator.LinearProgressIndicator;
+import com.google.android.material.textfield.TextInputEditText;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -30,11 +35,11 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 
-/** HaruLink public debug client: Wi-Fi Direct + HaruKaze HKTP/1 on TCP 10088. */
-public final class MainActivity extends Activity {
+/** HaruLink Material You client: Wi-Fi Direct + HaruKaze HKTP/1 on TCP 10088 only. */
+public final class MainActivity extends AppCompatActivity {
     private static final int REQ_KEY = 1;
     private static final int REQ_HKP = 2;
     private static final int REQ_PUBKEY = 3;
@@ -50,25 +55,127 @@ public final class MainActivity extends Activity {
     private volatile String connectedPeerMac;
     private volatile String groupOwner;
 
-    private EditText hostEdit;
-    private EditText appIdEdit;
+    private TextInputEditText hostEdit;
+    private TextInputEditText appIdEdit;
+    private TextView hostChip;
+    private TextView keyChip;
+    private TextView versionText;
     private TextView statusText;
+    private TextView storageText;
+    private LinearProgressIndicator storageBar;
     private TextView keyStatusText;
     private TextView logText;
+    private TextView p2pStatusText;
     private LinearLayout peersBox;
-    private Button scanButton;
-    private Button disconnectButton;
+    private List<WifiP2pDevice> lastPeers;
+    private MaterialButton scanButton;
+    private MaterialButton disconnectButton;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        applyEdgeToEdgeWindow();
+        setContentView(R.layout.activity_main);
+        applyInsets(findViewById(R.id.root_harulink));
+
         prefs = getSharedPreferences("harulink", MODE_PRIVATE);
         access = new P2pAccess(this, this::log);
-        buildUi();
+
+        hostEdit = findViewById(R.id.et_host);
+        appIdEdit = findViewById(R.id.et_app_id);
+        hostChip = findViewById(R.id.tv_host_chip);
+        keyChip = findViewById(R.id.tv_key_chip);
+        versionText = findViewById(R.id.tv_version);
+        statusText = findViewById(R.id.tv_status);
+        storageText = findViewById(R.id.tv_storage);
+        storageBar = findViewById(R.id.pb_storage);
+        keyStatusText = findViewById(R.id.tv_key_status);
+        logText = findViewById(R.id.tv_log);
+        p2pStatusText = findViewById(R.id.tv_p2p_status);
+        peersBox = findViewById(R.id.box_peers);
+        scanButton = findViewById(R.id.btn_scan);
+        disconnectButton = findViewById(R.id.btn_disconnect);
+
+        logText.setMovementMethod(new ScrollingMovementMethod());
+        hostEdit.setText(prefs.getString("host", "192.168.0.1"));
+        appIdEdit.setText(prefs.getString("appId", ""));
+        hostChip.setText(prefs.getString("host", "192.168.0.1"));
+
+        findViewById(R.id.btn_clear_log).setOnClickListener(v -> logText.setText(""));
+        findViewById(R.id.btn_refresh).setOnClickListener(v -> queryStatusNow());
+        scanButton.setOnClickListener(v -> access.run(() -> {
+            if (p2p == null) return;
+            if (p2p.isScanning()) {
+                p2p.stopScan();
+                setP2pStatus("已停止扫描");
+                log("已停止扫描");
+            } else {
+                setP2pStatus("扫描中，等待仪表发现结果…");
+                p2p.scan();
+            }
+            updateP2pButtons();
+        }));
+        disconnectButton.setOnClickListener(v -> {
+            if (p2p == null) return;
+            if (p2p.isConnecting()) {
+                p2p.stopConnect();
+                setP2pStatus("已停止连接，可重新扫描后再连");
+                log("已停止连接");
+            } else {
+                p2p.disconnect();
+                setP2pStatus("已请求断开 P2P 组");
+                log("已断开 Wi-Fi Direct");
+            }
+            p2pConnected = false;
+            connectedPeerMac = null;
+            groupOwner = null;
+            selectedPeer = null;
+            updateP2pButtons();
+            showPeers(lastPeers);
+        });
+
+        findViewById(R.id.btn_import_pub).setOnClickListener(v -> openFile(REQ_PUBKEY));
+        findViewById(R.id.btn_import_priv).setOnClickListener(v -> openFile(REQ_KEY));
+        findViewById(R.id.btn_reset_key).setOnClickListener(v -> {
+            AuthStore.clear(this);
+            refreshKeyStatus();
+            log("✓ 已恢复内置公版默认密钥");
+        });
+
+        findViewById(R.id.btn_install_hkp).setOnClickListener(v -> openFile(REQ_HKP));
+        findViewById(R.id.btn_uninstall).setOnClickListener(v -> runWithKey(key -> {
+            String id = textOf(appIdEdit);
+            prefs.edit().putString("appId", id).apply();
+            String result = HaruKazeClient.uninstallApp(
+                    host(), HaruKazeClient.DEFAULT_PORT, id, AuthStore.signer(this, key), this::log);
+            log("卸载返回：" + result);
+        }));
+        findViewById(R.id.btn_file_manager).setOnClickListener(v -> {
+            String h;
+            try {
+                h = host();
+            } catch (RuntimeException e) {
+                toast(e.getMessage());
+                return;
+            }
+            Intent intent = new Intent(this, FileManagerActivity.class);
+            intent.putExtra("host", h);
+            startActivity(intent);
+        });
+
+        refreshKeyStatus();
+        log("HaruLink 1.5 · 仅 10088 公开通道；内置公版默认密钥。");
+        updateP2pButtons();
 
         try {
             p2p = new CarP2p(this, main, new CarP2p.Listener() {
-                @Override public void onLine(String line) { log(line); }
+                @Override public void onLine(String line) {
+                    log(line);
+                    if (!p2pConnected && (line.contains("缺少权限") || line.contains("扫描结束")
+                            || line.contains("扫描失败") || line.contains("通道已断开"))) {
+                        setP2pStatus(line);
+                    }
+                }
                 @Override public void onPeers(List<WifiP2pDevice> devices) {
                     main.post(() -> showPeers(devices));
                 }
@@ -83,208 +190,106 @@ public final class MainActivity extends Activity {
                             if (group != null && group.getOwner() != null) {
                                 connectedPeerMac = group.getOwner().deviceAddress;
                             }
-                            status(sameGroup ? "Wi-Fi Direct：组主 " + go + "（已连接）"
-                                    : "Wi-Fi Direct：已建组，组主 " + go);
+                            status(sameGroup ? "已连接 · 组主 " + go : "已建组 · 组主 " + go);
                             if (go != null && !go.isEmpty()) {
                                 hostEdit.setText(go);
+                                hostChip.setText(go);
                                 prefs.edit().putString("host", go).apply();
-                                log("组主地址：" + go + "（已填入车机地址）");
+                                if (!sameGroup) log("组主地址：" + go);
                             }
                         } else {
                             p2pConnected = false;
                             connectedPeerMac = null;
                             groupOwner = null;
-                            status("Wi-Fi Direct：未建组");
+                            status("未建组");
                         }
                         updateP2pButtons();
+                        showPeers(lastPeers);
                     });
                 }
             });
+            p2p.refreshGroup();
         } catch (RuntimeException e) {
             log("Wi-Fi Direct 初始化失败：" + e.getMessage());
         }
     }
 
-    private void buildUi() {
-        ScrollView scroll = new ScrollView(this);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(12);
-        root.setPadding(pad, pad, pad, pad);
-        scroll.addView(root, new ScrollView.LayoutParams(
-                ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT));
-        setContentView(scroll);
+    private void applyEdgeToEdgeWindow() {
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        getWindow().setStatusBarColor(Color.TRANSPARENT);
+        getWindow().setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= 29) {
+            getWindow().setNavigationBarContrastEnforced(false);
+        }
+        boolean night = (getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        WindowInsetsControllerCompat c = WindowCompat.getInsetsController(
+                getWindow(), getWindow().getDecorView());
+        c.setAppearanceLightStatusBars(!night);
+        c.setAppearanceLightNavigationBars(!night);
+    }
 
-        TextView title = new TextView(this);
-        title.setText("HaruLink · HaruKaze 10088 调试通道");
-        title.setTextSize(19);
-        title.setTextColor(Color.rgb(27, 94, 32));
-        title.setPadding(0, 0, 0, dp(10));
-        root.addView(title);
-
-        statusText = new TextView(this);
-        statusText.setText("状态：未连接");
-        statusText.setTextSize(14);
-        root.addView(fullWidth(statusText));
-
-        hostEdit = edit(root, "车机地址", prefs.getString("host", "192.168.0.1"), "扫描建组后自动填写");
-        appIdEdit = edit(root, "应用 ID（卸载用）", prefs.getString("appId", ""), "例如 koharu");
-
-        LinearLayout p2pRow = row();
-        scanButton = button("扫描车辆", v -> access.run(() -> {
-            if (p2p == null) return;
-            if (p2p.isScanning()) {
-                p2p.stopScan();
-                log("已停止扫描");
-            } else {
-                p2p.scan();
-            }
-            updateP2pButtons();
-        }));
-        disconnectButton = button("断开 P2P", v -> {
-            if (p2p == null) return;
-            if (p2p.isConnecting()) {
-                p2p.stopConnect();
-                log("已停止连接");
-            } else {
-                p2p.disconnect();
-                log("已断开 Wi-Fi Direct");
-            }
-            p2pConnected = false;
-            connectedPeerMac = null;
-            groupOwner = null;
-            selectedPeer = null;
-            updateP2pButtons();
+    private void applyInsets(View root) {
+        final int top = root.getPaddingTop();
+        final int bottom = root.getPaddingBottom();
+        ViewCompat.setOnApplyWindowInsetsListener(root, (v, insets) -> {
+            Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars()
+                    | WindowInsetsCompat.Type.displayCutout());
+            v.setPadding(v.getPaddingLeft(), top + bars.top,
+                    v.getPaddingRight(), bottom + bars.bottom);
+            return insets;
         });
-        p2pRow.addView(scanButton);
-        p2pRow.addView(disconnectButton);
-        root.addView(p2pRow);
+        ViewCompat.requestApplyInsets(root);
+    }
 
-        peersBox = new LinearLayout(this);
-        peersBox.setOrientation(LinearLayout.VERTICAL);
-        root.addView(fullWidth(peersBox));
+    @Override
+    public void onConfigurationChanged(Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        applyEdgeToEdgeWindow();
+    }
 
-        LinearLayout keyRow = row();
-        keyRow.addView(button("导入公钥", v -> openFile(REQ_PUBKEY)));
-        keyRow.addView(button("导入私钥", v -> openFile(REQ_KEY)));
-        keyRow.addView(button("清除密钥", v -> {
-            AuthStore.clear(this);
-            refreshKeyStatus();
-            log("✓ 已清除本机密钥引用");
-        }));
-        root.addView(keyRow);
-
-        keyStatusText = new TextView(this);
-        keyStatusText.setTextSize(12);
-        keyStatusText.setTextColor(Color.rgb(27, 94, 32));
-        root.addView(fullWidth(keyStatusText));
-        refreshKeyStatus();
-
-        LinearLayout linkRow = row();
-        linkRow.addView(button("查询状态", v -> runWithKey(key -> {
+    private void queryStatusNow() {
+        runWithKey(key -> {
+            String h = host();
             HaruKazeClient.Status st = HaruKazeClient.queryStatus(
-                    host(), HaruKazeClient.DEFAULT_PORT, AuthStore.signer(this, key), this::log);
-            log("HKTP/1 版本 " + st.version + " · 端口 " + st.port
-                    + " · 可用 " + st.availBytes + " B");
-            log("inbox：" + st.inboxFiles);
+                    h, HaruKazeClient.DEFAULT_PORT, AuthStore.signer(this, key), this::log);
+            main.post(() -> {
+                hostChip.setText(h);
+                versionText.setText("v" + st.version);
+                if (st.totalBytes > 0) {
+                    int pct = (int) Math.min(100, (st.usedBytes * 100L) / st.totalBytes);
+                    storageBar.setProgress(pct);
+                    storageText.setText(String.format(Locale.ROOT,
+                            "存储 %.1f / %.1f MiB（可用 %.1f MiB）",
+                            st.usedBytes / 1048576.0, st.totalBytes / 1048576.0,
+                            st.availBytes / 1048576.0));
+                } else {
+                    storageText.setText("可用 " + st.availBytes + " B");
+                }
+            });
+            log("HKTP/1 v" + st.version + " · 端口 " + st.port + " · 应用 " + st.apps.size()
+                    + " · 收件箱 " + st.inboxFiles.size());
             for (HaruKazeClient.InstalledApp a : st.apps) {
-                log("已安装：" + a.id + " v" + a.version + " · " + a.name);
+                log("  " + a.id + " v" + a.version + " · " + a.name);
             }
-        })));
-        root.addView(linkRow);
-
-        LinearLayout hkpRow = row();
-        hkpRow.addView(button("安装 HKP", v -> openFile(REQ_HKP)));
-        hkpRow.addView(button("卸载应用", v -> runWithKey(key -> {
-            String id = appIdEdit.getText().toString().trim();
-            String result = HaruKazeClient.uninstallApp(
-                    host(), HaruKazeClient.DEFAULT_PORT, id, AuthStore.signer(this, key), this::log);
-            log("卸载返回：" + result);
-        })));
-        root.addView(hkpRow);
-
-        root.addView(fullWidth(button("文件管理（10088）", v -> {
-            String host;
-            try {
-                host = host();
-            } catch (RuntimeException e) {
-                toast(e.getMessage());
-                return;
-            }
-            Intent intent = new Intent(this, FileManagerActivity.class);
-            intent.putExtra("host", host);
-            startActivity(intent);
-        })));
-
-        TextView helper = new TextView(this);
-        helper.setText("仅使用 HaruKaze 预留 10088 端口。公钥可导入固件整合时导出的文件；"
-                + "未导入时使用车机内置默认公钥。私钥由车主提供，也可用于车机内置 SSH（若已启用并授权）。"
-                + "文件管理默认打开 " + HaruKazeClient.HARUKAZE_ROOT_ABS + "，支持绝对路径。");
-        helper.setTextSize(12);
-        helper.setTextColor(Color.rgb(90, 90, 90));
-        helper.setPadding(0, dp(6), 0, dp(8));
-        root.addView(fullWidth(helper));
-
-        logText = new TextView(this);
-        logText.setTextSize(12);
-        logText.setTextIsSelectable(true);
-        logText.setBackgroundColor(Color.rgb(245, 245, 245));
-        logText.setPadding(dp(8), dp(8), dp(8), dp(8));
-        log("HaruLink 1.2.1 · 仅 10088；支持导入公钥/私钥。");
-        log("步骤：扫描车辆 → 连接车机 → 按固件导出的密钥导入公钥/私钥 → 查询/安装/文件管理。");
-        root.addView(fullWidth(logText));
-        updateP2pButtons();
+        });
     }
 
-    private LinearLayout row() {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        return row;
-    }
-
-    private <T extends View> T fullWidth(T view) {
-        view.setLayoutParams(new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        return view;
-    }
-
-    private EditText edit(LinearLayout parent, String label, String value, String hint) {
-        TextView tv = new TextView(this);
-        tv.setText(label);
-        tv.setTextSize(13);
-        tv.setPadding(0, dp(6), 0, dp(2));
-        parent.addView(fullWidth(tv));
-        EditText et = new EditText(this);
-        et.setText(value == null ? "" : value);
-        et.setHint(hint);
-        et.setSingleLine(true);
-        parent.addView(fullWidth(et));
-        return et;
-    }
-
-    private Button button(String text, View.OnClickListener listener) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setOnClickListener(listener);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        lp.setMargins(dp(2), dp(4), dp(2), dp(4));
-        b.setLayoutParams(lp);
-        return b;
-    }
-
-    private int dp(int v) {
-        return Math.round(v * getResources().getDisplayMetrics().density);
+    private String textOf(TextInputEditText et) {
+        return et == null || et.getText() == null ? "" : et.getText().toString().trim();
     }
 
     private String host() {
-        String host = hostEdit.getText().toString().trim();
-        if (host.isEmpty()) throw new IllegalArgumentException("请扫描车辆或填写车机地址");
-        return host;
+        String h = textOf(hostEdit);
+        if (h.isEmpty()) throw new IllegalArgumentException("请扫描车辆或填写车机地址");
+        hostChip.setText(h);
+        return h;
     }
 
+    /** 参考 SpeedHunter Wi-Fi Direct 列表：设备名 / MAC / 状态 + 连接按钮，整行可点。 */
     private void showPeers(List<WifiP2pDevice> devices) {
-        peers = devices == null ? new ArrayList<>() : new ArrayList<>(devices);
+        lastPeers = devices == null ? new ArrayList<>() : new ArrayList<>(devices);
+        peers = new ArrayList<>(lastPeers);
         Collections.sort(peers, (a, b) -> {
             boolean ac = CarP2p.isCarName(a.deviceName);
             boolean bc = CarP2p.isCarName(b.deviceName);
@@ -292,26 +297,56 @@ public final class MainActivity extends Activity {
             return String.valueOf(a.deviceName).compareTo(String.valueOf(b.deviceName));
         });
         peersBox.removeAllViews();
+        boolean scanning = p2p != null && p2p.isScanning();
+        boolean connecting = p2p != null && p2p.isConnecting();
         if (peers.isEmpty()) {
-            TextView empty = new TextView(this);
-            empty.setText("未发现设备；仪表需处于 OTA Update 窗口。");
-            empty.setTextSize(12);
-            peersBox.addView(fullWidth(empty));
+            selectedPeer = null;
+            setP2pStatus(connecting ? "正在连接仪表，请稍候…（可点「停止连接」取消）"
+                    : p2pConnected ? "已建组 · 周围未列出其他设备"
+                    : scanning ? "扫描中，等待仪表发现结果…"
+                    : "尚未扫描设备；确认仪表处于 OTA Update 窗口。");
+            updateP2pButtons();
             return;
         }
-        for (WifiP2pDevice d : peers) {
+        // 重绘时保留用户选过的设备；目标消失则优先预选车辆
+        boolean stillThere = false;
+        if (selectedPeer != null && selectedPeer.deviceAddress != null) {
+            for (WifiP2pDevice d : peers) {
+                if (selectedPeer.deviceAddress.equalsIgnoreCase(d.deviceAddress)) {
+                    stillThere = true;
+                    break;
+                }
+            }
+        }
+        if (!stillThere) {
+            selectedPeer = null;
+            for (WifiP2pDevice d : peers) {
+                if (CarP2p.isCarName(d.deviceName)) {
+                    selectedPeer = d;
+                    break;
+                }
+            }
+            if (selectedPeer == null) selectedPeer = peers.get(0);
+        }
+        final WifiP2pDevice target = selectedPeer;
+        for (final WifiP2pDevice d : peers) {
             final boolean isCar = CarP2p.isCarName(d.deviceName);
             final boolean connectedThis = p2pConnected && d.deviceAddress != null
                     && d.deviceAddress.equalsIgnoreCase(connectedPeerMac);
-            final boolean connectingThis = p2p != null && p2p.isConnecting()
-                    && d == selectedPeer && !connectedThis;
-            String name = d.deviceName == null ? "未命名设备" : d.deviceName;
-            String state = connectedThis ? "✔ 已连接" : connectingThis ? "连接中…"
-                    : isCar ? "车辆" : "设备";
-            Button b = new Button(this);
-            b.setText(name + " · " + state + "\n" + d.deviceAddress);
-            b.setGravity(Gravity.CENTER);
-            b.setOnClickListener(v -> {
+            final boolean connectingThis = connecting && d == target && !connectedThis;
+            View row = getLayoutInflater().inflate(R.layout.view_peer_row, peersBox, false);
+            ((TextView) row.findViewById(R.id.peer_name)).setText(
+                    d.deviceName == null ? "(无名设备)" : d.deviceName);
+            ((TextView) row.findViewById(R.id.peer_mac)).setText(
+                    d.deviceAddress == null ? "MAC 未知" : d.deviceAddress);
+            ((TextView) row.findViewById(R.id.peer_state)).setText(
+                    connectedThis ? "已连接"
+                            : connectingThis ? "连接中…"
+                            : isCar ? "仪表设备 · 优先连接" : "可用");
+            MaterialButton btn = row.findViewById(R.id.peer_connect);
+            btn.setText(connectedThis ? "断开" : connectingThis ? "停止连接"
+                    : d == target ? "连接" : "选择");
+            View.OnClickListener act = v -> {
                 if (p2p == null || access == null) return;
                 if (connectedThis) {
                     p2p.disconnect();
@@ -319,16 +354,36 @@ public final class MainActivity extends Activity {
                     connectedPeerMac = null;
                     groupOwner = null;
                     selectedPeer = null;
+                    setP2pStatus("已请求断开 P2P 组");
+                    main.postDelayed(() -> showPeers(lastPeers), 400);
                 } else if (connectingThis) {
                     p2p.stopConnect();
+                    setP2pStatus("已停止连接，可重新扫描后再连");
                 } else {
                     selectedPeer = d;
-                    access.run(() -> p2p.connect(d));
+                    access.run(() -> {
+                        p2p.connect(d);
+                        setP2pStatus("已请求连接 "
+                                + (d.deviceName == null ? d.deviceAddress : d.deviceName)
+                                + "，等待系统建组…（可点「停止连接」取消）");
+                    });
+                    main.postDelayed(MainActivity.this::updateP2pButtons, 300);
                 }
                 updateP2pButtons();
-            });
-            peersBox.addView(fullWidth(b));
+            };
+            row.setOnClickListener(act);
+            btn.setOnClickListener(act);
+            peersBox.addView(row);
         }
+        setP2pStatus("发现 " + peers.size() + " 台，已选 "
+                + (target.deviceName == null ? target.deviceAddress : target.deviceName));
+        updateP2pButtons();
+    }
+
+    private void setP2pStatus(String text) {
+        main.post(() -> {
+            if (p2pStatusText != null) p2pStatusText.setText(text);
+        });
     }
 
     private void updateP2pButtons() {
@@ -337,16 +392,22 @@ public final class MainActivity extends Activity {
             boolean scanning = p2p != null && p2p.isScanning();
             boolean connecting = p2p != null && p2p.isConnecting();
             scanButton.setText(scanning ? "停止扫描" : "扫描车辆");
+            scanButton.setIconResource(scanning ? R.drawable.ic_clear : R.drawable.ic_search);
             disconnectButton.setText(connecting ? "停止连接" : "断开 P2P");
             disconnectButton.setEnabled(scanning || connecting || p2pConnected);
         });
     }
 
     private void refreshKeyStatus() {
-        if (keyStatusText == null) return;
-        String pub = AuthStore.hasPublicKey(this) ? "已导入公钥" : "内置默认公钥";
+        if (AuthStore.isUsingDefaultKey(this)) {
+            keyChip.setText("公版默认");
+            keyStatusText.setText("当前密钥：公版默认密钥（开箱即连）");
+            return;
+        }
+        keyChip.setText("自定义密钥");
+        String pub = AuthStore.hasPublicKey(this) ? "已导入公钥" : "默认公钥";
         String priv = AuthStore.hasPrivateKey(this) ? "已导入私钥" : "未导入私钥";
-        keyStatusText.setText("密钥状态：" + pub + " · " + priv);
+        keyStatusText.setText("当前密钥：自定义（" + pub + " · " + priv + "）");
     }
 
     private void openFile(int requestCode) {
@@ -372,16 +433,12 @@ public final class MainActivity extends Activity {
             try {
                 getContentResolver().takePersistableUriPermission(
                         uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
-            } catch (Exception e) {
-                toast("无法获得文件访问权限：" + e.getMessage());
-                return;
-            }
+            } catch (Exception ignored) { }
             runTask(() -> {
                 if (isPublic) AuthStore.savePublicKeyUri(this, uri);
                 else AuthStore.saveKeyUri(this, uri);
                 main.post(this::refreshKeyStatus);
-                log(isPublic ? "✓ 已保存公钥引用（不使用未导入文件的内容显示）"
-                        : "✓ 已保存 Ed25519 私钥引用（内容不复制到公开工程）");
+                log(isPublic ? "✓ 已导入自定义公钥" : "✓ 已导入自定义 Ed25519 私钥");
             });
             return;
         }
@@ -390,13 +447,13 @@ public final class MainActivity extends Activity {
                 File local = copyToCache(uri, "incoming.hkp", HaruKazeClient.MAX_HKP_BYTES);
                 HaruKazeClient.LocalHkpInfo info = HaruKazeClient.inspectLocalHkp(
                         local, fileName(uri.getPath()));
-                log("本地 HKP 预检通过：" + info.id + " v" + info.version + " · " + info.kind);
+                log("预检通过：" + info.id + " v" + info.version + " · " + info.kind);
                 AuthKey.Key key = AuthStore.load(this);
                 try {
                     HaruKazeClient.InstallResult res = HaruKazeClient.pushHkp(
                             host(), HaruKazeClient.DEFAULT_PORT, local,
                             fileName(uri.getPath()), true, AuthStore.signer(this, key), null, this::log);
-                    log("安装结果：" + (res.installed ? "成功" : "仅暂存") + " · " + res.detail);
+                    log("安装结果：" + (res.installed ? "成功" : "已暂存") + " · " + res.detail);
                 } finally {
                     key.destroy();
                 }
@@ -427,23 +484,14 @@ public final class MainActivity extends Activity {
         return out;
     }
 
-    private interface KeyTask {
-        void run(AuthKey.Key key) throws Exception;
-    }
+    private interface KeyTask { void run(AuthKey.Key key) throws Exception; }
+    private interface Task { void run() throws Exception; }
 
     private void runWithKey(KeyTask task) {
         runTask(() -> {
             AuthKey.Key key = AuthStore.load(this);
-            try {
-                task.run(key);
-            } finally {
-                key.destroy();
-            }
+            try { task.run(key); } finally { key.destroy(); }
         });
-    }
-
-    private interface Task {
-        void run() throws Exception;
     }
 
     private void runTask(Task task) {

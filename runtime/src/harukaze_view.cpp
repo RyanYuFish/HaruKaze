@@ -1,4 +1,4 @@
-// HaruKaze v0.7.3 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
+// HaruKaze v0.7.10 — Multi-zone Qt view loaded in-process from /media/flash/userdata/harukaze/libharukaze.so.
 // C++11, no Q_OBJECT / moc / signals-slots. QWidget subclass with virtual overrides only.
 //
 // Firmware operator routing (F23 + F24):
@@ -58,7 +58,8 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.7.3";
+const char *kRuntimeVersion = "0.8.17";
+constexpr int kExitZeeLinkNoFrame = -1000;
 static quint32 hkFbPartialCopies = 0, hkFbFullCopies = 0;
 
 void logLine(const QString &s);
@@ -136,8 +137,15 @@ static void playAppSfx(const QString &appDir, int event)
 }
 constexpr int kZeeLinkLongPressMs = 2000;
 constexpr int kZeeLinkExitHoldMs = 5000;
+constexpr int kZeeLinkStopGraceMs = 2000;
 constexpr int kRawExitHoldMs = 5000;
 constexpr int kRawSetCallbackWindowMs = 250;
+// WA_OpaquePaintEvent widgets are never background-erased by Qt.  On the AE5i
+// firmware the compositor can grab the page before the first queued paint is
+// delivered, leaving the safe area black until a key triggers another paint.
+// Repaint synchronously on show and across the first-frame window.
+constexpr int kStartupRepaintMs = 40;
+constexpr int kStartupRepaintCount = 8;
 struct ZeeLinkKey { int qtKey; char tap; char hold; int holdMs; };
 constexpr ZeeLinkKey kZeeLinkKeys[] = {
     {0x1100227, 'u', 'U', kZeeLinkLongPressMs},
@@ -270,7 +278,7 @@ QString appIpcId(const QString &appId)
 // its launcher resolves the receiver as "$HK_APP_DIR/bin/zeelink-widget" and
 // then requires realpath() + S_ISREG + access(X_OK).  Keep a lowercase sibling
 // that resolves to the same binary so both package layouts launch.
-bool ensureZeeLinkReceiverAlias(const QString &execPath, QString &launchPath, QString &launchArg0)
+bool ensureZeeLinkReceiverAlias(const QString &execPath)
 {
     const QFileInfo exe(execPath);
     if (exe.fileName() == QLatin1String("zeelink-widget")) return false;
@@ -312,18 +320,35 @@ bool ensureZeeLinkReceiverAlias(const QString &execPath, QString &launchPath, QS
         }
     }
 
-    launchPath = alias;
-    launchArg0 = alias;
+    // Do not exec through the alias: the launcher treats a slash-bearing
+    // argv[0] as the receiver executable, so the real path keeps the process
+    // identity identical to the reference runtimes.
     logLine(QString::fromLatin1("[HK] ZeeLink receiver alias=%1").arg(alias));
     return true;
 }
 
 // ZeeLink keeps a fixed lowercase state namespace (receiver.conf, identity/,
-// diagnostic.log).  Pass it explicitly so an uppercase app id cannot move the
-// data directory in future launcher builds.
+// diagnostic.log).  HK_ROOT already makes the app resolve the same path; we do
+// not override ZEELINK_STATE_DIR so the launch environment stays identical to
+// the reference runtimes.
 QString zeeLinkStateDir()
 {
     return QString::fromLatin1("/media/flash/userdata/harukaze/zeelink-widget");
+}
+
+// ZeeLink rejects receiver.conf if it is accessible to group or others.
+void restrictZeeLinkConfigPermissions()
+{
+    const QByteArray path = (zeeLinkStateDir() + QLatin1String("/receiver.conf")).toUtf8();
+    const int fd = ::open(path.constData(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return;
+    struct stat st;
+    if (::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        st.st_uid == ::geteuid() && (st.st_mode & 0077) != 0 &&
+        ::fchmod(fd, st.st_mode & 0700) != 0) {
+        logLine(QString::fromLatin1("[HK] ZeeLink receiver.conf chmod failed errno=%1").arg(errno));
+    }
+    ::close(fd);
 }
 
 void logZeeLinkState()
@@ -331,9 +356,45 @@ void logZeeLinkState()
     const QString state = zeeLinkStateDir();
     ::mkdir(state.toUtf8().constData(), 0700);
     const QString ident = state + QLatin1String("/identity/identity.pk8");
-    logLine(QString::fromLatin1("[HK] ZeeLink state=%1 identity=%2")
-            .arg(state, QFile::exists(ident) ? QString::fromLatin1("ok")
-                                             : QString::fromLatin1("missing")));
+    const QString conf = state + QLatin1String("/receiver.conf");
+    logLine(QString::fromLatin1("[HK] ZeeLink state=%1 identity=%2 conf=%3 btlib=%4 binder=%5 nvmbt=%6")
+            .arg(state,
+                 QFile::exists(ident) ? QString::fromLatin1("ok") : QString::fromLatin1("missing"),
+                 QFile::exists(conf) ? QString::fromLatin1("ok") : QString::fromLatin1("default"),
+                 QFile::exists(QString::fromLatin1("/usr/local/lib/libspbluetooth.so"))
+                     ? QString::fromLatin1("ok") : QString::fromLatin1("missing"),
+                 QFile::exists(QString::fromLatin1("/dev/binder"))
+                     ? QString::fromLatin1("ok") : QString::fromLatin1("missing"),
+                 QFile::exists(QString::fromLatin1("/media/flash/nvm/btlib.ini"))
+                     ? QString::fromLatin1("ok") : QString::fromLatin1("missing")));
+}
+
+// ZeeLink prints the reason for a preflight stop (BLUETOOTH_REQUIRED and
+// friends) to stdout, not to diagnostic.log.  Keep that text in a bounded
+// sidecar: one 256 KiB backup, then truncate.
+int openZeeLinkRunLog()
+{
+    const QString state = zeeLinkStateDir();
+    ::mkdir(state.toUtf8().constData(), 0700);
+    const QString path = state + QLatin1String("/zeelink-run.log");
+    const QByteArray p = path.toUtf8();
+    struct stat st;
+    if (::stat(p.constData(), &st) == 0 && st.st_size > 256 * 1024) {
+        const QByteArray prev = (path + QLatin1String(".1")).toUtf8();
+        ::unlink(prev.constData());
+        ::rename(p.constData(), prev.constData());
+    }
+    const int fd = ::open(p.constData(),
+                          O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    if (fd <= STDERR_FILENO) {
+        const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        const int saved = errno;
+        ::close(fd);
+        errno = saved;
+        return moved;
+    }
+    return fd;
 }
 
 void cleanupAppIpc(const QString &appId)
@@ -717,8 +778,17 @@ public:
     bool handleLongBack()
     {
         if (!isVisible()) return false;
-        if (zeeLinkForeground() > 0) return true;
+        if (runningZeeLinkIndex() >= 0) return true;
         if (rawKeyForeground() >= 0) return true;
+        // Purser: long BACK is reserved by the vehicle (reverse gear).
+        // Ignore the host force-exit; use Settings > Exit Purser instead.
+        for (const AppItem& app : apps_) {
+            if (app.running && (app.id.contains("purser", Qt::CaseInsensitive) ||
+                                app.execPath.contains("purser", Qt::CaseInsensitive))) {
+                logLine(QString::fromLatin1("[HK] op=back_long -> ignored (purser)"));
+                return true;
+            }
+        }
         for (int i = 0; i < apps_.size(); ++i) {
             if (apps_[i].running && apps_[i].pid > 0) {
                 terminateApp(apps_[i], false);
@@ -736,12 +806,18 @@ public:
     void timerEvent(QTimerEvent *event)
     {
         if (event->timerId() == startupPaintTimer_) {
-            killTimer(startupPaintTimer_);
-            startupPaintTimer_ = 0;
             if (isVisible()) {
                 fbNeedFullPaint_ = true;
-                update(rect());
+                // Synchronous repaint: an async update() can be coalesced or
+                // delivered after the compositor's first frame grab.  Paint
+                // straight through so the opaque safe area is never shown black.
+                repaint(rect());
+                if (++startupPaintStage_ < kStartupRepaintCount) {
+                    return;  // keep the staged timer running
+                }
             }
+            killTimer(startupPaintTimer_);
+            startupPaintTimer_ = 0;
             return;
         }
         if (event->timerId() == keyHoldTimer_) {
@@ -770,16 +846,24 @@ public:
             if (!apps_[i].running || apps_[i].pid <= 0) continue;
             int st = 0;
             pid_t r = waitpid(apps_[i].pid, &st, WNOHANG);
-            if (r == apps_[i].pid) {
+            const bool reaped = r == apps_[i].pid;
+            if (reaped || (r < 0 && errno == ECHILD)) {
+                const bool zeeLink = usesZeeLinkIpc(apps_[i].id);
+                const bool exitedZero = reaped && WIFEXITED(st) && WEXITSTATUS(st) == 0;
+                const bool zeeLinkNoFrame = zeeLink && exitedZero &&
+                    fbFrame_ == 0 && !hasPublishedZeeLinkFrame();
                 apps_[i].running = false;
                 apps_[i].pid = -1;
-                apps_[i].exitedOk = WIFEXITED(st) && WEXITSTATUS(st) == 0;
-                apps_[i].exitStatus = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+                apps_[i].exitedOk = exitedZero && !zeeLinkNoFrame;
+                apps_[i].exitStatus = zeeLinkNoFrame ? kExitZeeLinkNoFrame :
+                    reaped && WIFEXITED(st) ? WEXITSTATUS(st) :
+                    reaped && WIFSIGNALED(st) ? -WTERMSIG(st) : -1;
                 cleanupAppIpc(apps_[i].id);
-                if (usesZeeLinkIpc(apps_[i].id)) setZeeLinkVideoPaint(false);
+                if (zeeLink) setZeeLinkVideoPaint(false);
                 resetFbCache();
-                logLine(QString::fromLatin1("[HK] app exited %1 status=%2")
-                        .arg(apps_[i].id).arg(apps_[i].exitStatus));
+                logLine(QString::fromLatin1("[HK] app exited %1 status=%2%3")
+                        .arg(apps_[i].id).arg(apps_[i].exitStatus)
+                        .arg(zeeLinkNoFrame ? QString::fromLatin1(" reason=no-frame") : QString()));
                 changed = true;
             }
         }
@@ -990,12 +1074,17 @@ protected:
         watchSig_ = computeWatchSignature();
         syncTimerRate();
         fbNeedFullPaint_ = true;
-        update();
-        // The firmware can show this widget before its first compositor paint.
-        // Requeue a full paint on the next event-loop turn so the opaque widget
-        // cannot leave the safe area black until a key happens to trigger paint.
+        // Paint synchronously before returning from show(): the AE5i compositor
+        // may grab this page's frame immediately after show(), and an opaque
+        // widget (WA_OpaquePaintEvent, no auto-fill) has nothing to show until
+        // paintEvent actually runs.  update() only queues, which lost the race.
+        repaint(rect());
+        // A few more staged synchronous paints cover the compositor's subsequent
+        // grabs/first anim frame (where the early paint can be discarded/reset).
+        // Stops on its own; no key press required.
+        startupPaintStage_ = 0;
         if (startupPaintTimer_) killTimer(startupPaintTimer_);
-        startupPaintTimer_ = startTimer(1, Qt::PreciseTimer);
+        startupPaintTimer_ = startTimer(kStartupRepaintMs, Qt::PreciseTimer);
     }
 
     void paintEvent(QPaintEvent *event)
@@ -1239,9 +1328,13 @@ protected:
                     const AppItem &app = apps_.at(catAppIndices.at(visIdx));
                     rowName = app.name;
                     if (app.running) stText = QString::fromUtf8("运行中");
-                    else if (app.launched)
-                        stText = app.exitedOk ? QString::fromUtf8("已完成")
-                                              : QString::fromUtf8("异常(%1)").arg(app.exitStatus);
+                    else if (app.launched) {
+                        if (app.exitStatus == kExitZeeLinkNoFrame)
+                            stText = QString::fromUtf8("未进入画面");
+                        else
+                            stText = app.exitedOk ? QString::fromUtf8("已完成")
+                                                  : QString::fromUtf8("异常(%1)").arg(app.exitStatus);
+                    }
                 }
 
                 p.setFont(midFont);
@@ -1688,6 +1781,11 @@ private:
                         p.drawText(QRect(kCardX + 20, kSafeTop + 334, kCardW - 40, 22),
                                    Qt::AlignHCenter | Qt::AlignVCenter,
                                    QString::fromUtf8("正在运行 (PID %1)").arg(app.pid));
+                    } else if (app.exitStatus == kExitZeeLinkNoFrame) {
+                        p.setPen(QColor(200, 40, 40));
+                        p.drawText(QRect(kCardX + 20, kSafeTop + 334, kCardW - 40, 22),
+                                   Qt::AlignHCenter | Qt::AlignVCenter,
+                                   QString::fromUtf8("未进入画面，请检查 ZeeLink 诊断日志"));
                     } else if (app.exitedOk) {
                         p.setPen(QColor(16, 124, 65));
                         p.drawText(QRect(kCardX + 20, kSafeTop + 334, kCardW - 40, 22),
@@ -1921,16 +2019,17 @@ private:
 
     void loadManifest()
     {
-        QList<AppItem> old = apps_;
-        apps_.clear();
-
         QFile f(QString::fromLatin1(kAppsJson));
         if (!f.open(QIODevice::ReadOnly)) return;
         QJsonParseError err;
         const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
         if (err.error != QJsonParseError::NoError || !doc.isObject()) return;
+        const QJsonValue entries = doc.object().value(QLatin1String("apps"));
+        if (!entries.isArray()) return;
 
-        const QJsonArray arr = doc.object().value(QLatin1String("apps")).toArray();
+        QList<AppItem> old;
+        old.swap(apps_);
+        const QJsonArray arr = entries.toArray();
         for (int i = 0; i < arr.size(); ++i) {
             const QJsonObject o = arr.at(i).toObject();
             AppItem a;
@@ -1959,10 +2058,16 @@ private:
                     a.exitedOk = old[j].exitedOk;
                     a.pid = old[j].pid;
                     a.exitStatus = old[j].exitStatus;
+                    old[j].running = false;
                     break;
                 }
             }
             apps_.append(a);
+        }
+        // A remote update can replace the manifest entry while its receiver
+        // still owns the shared FIFO, framebuffer and Bluetooth session.
+        for (AppItem &app : old) {
+            if (app.running && usesZeeLinkIpc(app.id)) terminateApp(app, false);
         }
     }
 
@@ -2183,12 +2288,17 @@ private:
     {
         if (!app.running || app.pid <= 0) return;
         const pid_t pid = app.pid;
-        ::kill(-pid, SIGTERM);
+        const bool zeeLink = usesZeeLinkIpc(app.id);
+        // The ZeeLink launcher shuts down its receiver via its private socket.
+        // Let that receiver close the RFCOMM session before forcing the group.
+        if (!zeeLink) ::kill(-pid, SIGTERM);
         ::kill(pid, SIGTERM);
         int st = 0;
         bool reaped = false;
-        for (int i = 0; i < 10; ++i) {
-            if (::waitpid(pid, &st, WNOHANG) == pid) {
+        const int graceMs = zeeLink ? kZeeLinkStopGraceMs : 200;
+        for (int elapsed = 0; elapsed < graceMs; elapsed += 20) {
+            const pid_t result = ::waitpid(pid, &st, WNOHANG);
+            if (result == pid || (result < 0 && errno == ECHILD)) {
                 reaped = true;
                 break;
             }
@@ -2197,11 +2307,12 @@ private:
         if (!reaped) {
             ::kill(-pid, SIGKILL);
             ::kill(pid, SIGKILL);
-            ::waitpid(pid, &st, 0);
+            while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         }
         cleanupAppIpc(app.id);
-        if (usesZeeLinkIpc(app.id)) setZeeLinkVideoPaint(false);
-        logLine(QString::fromLatin1("[HK] stopped %1 pid=%2").arg(app.id).arg(pid));
+        if (zeeLink) setZeeLinkVideoPaint(false);
+        logLine(QString::fromLatin1("[HK] stopped %1 pid=%2 forced=%3")
+                .arg(app.id).arg(pid).arg(int(!reaped)));
         app.running = false;
         app.pid = -1;
         app.exitedOk = false;
@@ -2366,8 +2477,39 @@ private:
         return true;
     }
 
+    int runningZeeLinkIndex() const
+    {
+        for (int i = 0; i < apps_.size(); ++i) {
+            if (apps_[i].running && apps_[i].pid > 0 && usesZeeLinkIpc(apps_[i].id))
+                return i;
+        }
+        return -1;
+    }
+
+    bool hasPublishedZeeLinkFrame() const
+    {
+        const int fd = ::open("/tmp/hk-zeelink-widget.fb", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0) return false;
+        struct stat st;
+        quint32 header[4] = {0, 0, 0, 0};
+        const ssize_t bytes = ::pread(fd, header, sizeof(header), 0);
+        const bool valid = ::fstat(fd, &st) == 0 &&
+            S_ISREG(st.st_mode) && bytes == ssize_t(sizeof(header)) &&
+            header[0] == kFbMagic && header[1] > 0 && header[1] <= kScreenW &&
+            header[2] > 0 && header[2] <= kSafeH && header[3] != 0 &&
+            st.st_size >= 16 &&
+            st.st_size <= 16 + qint64(kScreenW) * kSafeH * 4 + 4096 &&
+            quint64(st.st_size) >= 16 + quint64(header[1]) * quint64(header[2]) * 4;
+        ::close(fd);
+        return valid;
+    }
+
     int foregroundFbApp() const
     {
+        const int zeeLink = runningZeeLinkIndex();
+        if (zeeLink >= 0) {
+            return ::access("/tmp/hk-zeelink-widget.fb", F_OK) == 0 ? zeeLink : -1;
+        }
         for (int i = 0; i < apps_.size(); ++i) {
             if (!apps_[i].running || apps_[i].pid <= 0) continue;
             if (fbMap_ && appIpcId(apps_[i].id) == fbMapId_ && apps_[i].pid == fbMapPid_) return i;
@@ -2521,6 +2663,18 @@ private:
 
     bool forwardToForegroundApp(KeyOp op)
     {
+        const int zeeLink = runningZeeLinkIndex();
+        if (zeeLink >= 0) {
+            // Back is handled by the physical-key filter. Keep other apps
+            // from receiving keys while ZeeLink sets up its own FIFO.
+            if (op == OpUp) sendZeeLinkKey(apps_[zeeLink].pid, 'U');
+            else if (op == OpDown) sendZeeLinkKey(apps_[zeeLink].pid, 'D');
+            else if (op == OpSet) sendZeeLinkKey(apps_[zeeLink].pid, 'S');
+            else if (op == OpSetLong) sendZeeLinkKey(apps_[zeeLink].pid, 'L');
+            else if (op == OpLeft) sendZeeLinkKey(apps_[zeeLink].pid, '<');
+            else if (op == OpRight) sendZeeLinkKey(apps_[zeeLink].pid, '>');
+            return true;
+        }
         const int rawIdx = rawKeyForeground();
         if (rawIdx >= 0) {
             // Real-vehicle thunk path: raw-key app consumes the vehicle key.
@@ -2533,7 +2687,6 @@ private:
             // Consume only a callback arriving immediately after the raw Set release.
             if (age >= 0 && age <= kRawSetCallbackWindowMs) return true;
         }
-        if (op == OpBack && zeeLinkForeground() > 0) return true;
         for (int i = 0; i < apps_.size(); ++i) {
             AppItem &a = apps_[i];
             if (!a.running || a.pid <= 0) continue;
@@ -2577,14 +2730,11 @@ private:
             notice_ = QString::fromUtf8("%1 正在运行中").arg(app.name);
             return;
         }
-        if (usesZeeLinkIpc(app.id)) {
-            for (const AppItem &other : apps_) {
-                if (other.running && usesZeeLinkIpc(other.id)) {
-                    noticeOk_ = false;
-                    notice_ = QString::fromUtf8("请先退出正在运行的 ZeeLink");
-                    return;
-                }
-            }
+        const bool zeeLink = usesZeeLinkIpc(app.id);
+        if (zeeLink && runningZeeLinkIndex() >= 0) {
+            noticeOk_ = false;
+            notice_ = QString::fromUtf8("请先退出正在运行的 ZeeLink");
+            return;
         }
         if (!QFile::exists(app.execPath)) {
             noticeOk_ = false;
@@ -2596,22 +2746,17 @@ private:
         cleanupAppIpc(app.id);
         resetFbCache();
 
-        QString launchPath = app.execPath;
-        QString launchArg0 = app.execPath;
-        if (usesZeeLinkIpc(app.id))
-            ensureZeeLinkReceiverAlias(app.execPath, launchPath, launchArg0);
+        if (zeeLink) ensureZeeLinkReceiverAlias(app.execPath);
 
-        const QByteArray path = launchPath.toUtf8();
-        const QByteArray workDir = QFileInfo(launchPath).absolutePath().toUtf8();
+        const QByteArray path = app.execPath.toUtf8();
+        const QByteArray workDir = QFileInfo(app.execPath).absolutePath().toUtf8();
         const QString ipcId = appIpcId(app.id);
         const QByteArray envAppId = (QString::fromLatin1("HK_APP_ID=") + ipcId).toUtf8();
         const QByteArray envAppDir = (QString::fromLatin1("HK_APP_DIR=") + app.appDir).toUtf8();
         const QByteArray envFbPath = QString::fromLatin1("HK_FB_PATH=/tmp/hk-%1.fb").arg(ipcId).toLatin1();
         const QByteArray envKeyFifo = QString::fromLatin1("HK_KEY_FIFO=/tmp/hk-%1.key").arg(ipcId).toLatin1();
 
-        char arg0[512];
-        ::snprintf(arg0, sizeof(arg0), "%s", launchArg0.toUtf8().constData());
-        char *argv[2] = { arg0, 0 };
+        char *argv[2] = { const_cast<char *>(path.constData()), nullptr };
 
         // Firmware GUI environment (init.gui.rc / init.environ.rc) + HaruKaze HKFB context.
         char *envp[] = {
@@ -2629,27 +2774,47 @@ private:
             0, 0, 0, 0, 0 };
         size_t envCount = sizeof(envp) / sizeof(envp[0]) - 5;
 
-        if (usesZeeLinkIpc(app.id)) {
+        int runLog = -1;
+        if (zeeLink) {
+            restrictZeeLinkConfigPermissions();
             logZeeLinkState();
-            const QByteArray envState =
-                (QString::fromLatin1("ZEELINK_STATE_DIR=") + zeeLinkStateDir()).toUtf8();
             setZeeLinkVideoPaint(true);
             envp[envCount++] = const_cast<char*>("HK_VIDEO_APERTURE=1");
             // Keep ZeeLink diagnostics in its own data directory; do not create
             // a growing zeelink-widget.log in the HaruKaze root.
             envp[envCount++] = const_cast<char*>("ZEELINK_LOG=debug");
-            envp[envCount++] = const_cast<char*>(envState.constData());
+            runLog = openZeeLinkRunLog();
+            if (runLog < 0) {
+                logLine(QString::fromLatin1("[HK] ZeeLink run log open failed errno=%1").arg(errno));
+            } else {
+                const QByteArray marker = QString::fromLatin1("\n[HK] runtime=%1 launch id=%2 version=%3\n")
+                    .arg(QString::fromLatin1(kRuntimeVersion), app.id, app.version).toUtf8();
+                (void)::write(runLog, marker.constData(), marker.size());
+            }
         }
 
         pid_t pid = ::fork();
         if (pid == 0) {
             ::setsid();
+            if (runLog >= 0) {
+                if (::dup2(runLog, STDOUT_FILENO) < 0 || ::dup2(runLog, STDERR_FILENO) < 0)
+                    _exit(126);
+            }
             for (int fd = 3; fd < 256; ++fd) ::close(fd);
-            if (::chdir(workDir.constData()) != 0) {}
+            if (::chdir(workDir.constData()) != 0 && zeeLink) {
+                const char message[] = "[HK] ZeeLink chdir failed\n";
+                (void)::write(STDERR_FILENO, message, sizeof(message) - 1);
+                _exit(126);
+            }
             ::execve(path.constData(), argv, envp);
+            if (zeeLink) {
+                const char message[] = "[HK] ZeeLink execve failed\n";
+                (void)::write(STDERR_FILENO, message, sizeof(message) - 1);
+            }
             _exit(127);
         }
         const int forkError = errno;
+        if (runLog >= 0) ::close(runLog);
         if (pid > 0) {
             app.running = true;
             app.launched = true;
@@ -2659,7 +2824,7 @@ private:
             logLine(QString::fromLatin1("[HK] launch %1 pid=%2 %3")
                     .arg(app.id).arg(pid).arg(app.execPath));
         } else {
-            if (usesZeeLinkIpc(app.id)) setZeeLinkVideoPaint(false);
+            if (zeeLink) setZeeLinkVideoPaint(false);
             noticeOk_ = false;
             notice_ = QString::fromUtf8("启动失败 (errno=%1)").arg(forkError);
             logLine(QString::fromLatin1("[HK] launch failed %1 errno=%2")
@@ -2684,6 +2849,7 @@ private:
     bool fbDirtyValid_ = false;
     bool fbNeedFullPaint_ = true;
     int startupPaintTimer_ = 0;
+    int startupPaintStage_ = 0;
     qint64 lastFullRepaintMs_ = 0;
     QRegion fbPendingDirty_;
     QImage cardTheme_;

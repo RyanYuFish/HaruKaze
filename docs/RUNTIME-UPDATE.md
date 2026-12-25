@@ -1,4 +1,4 @@
-# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.3）
+# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.10）
 
 > 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
 > 不是 OTA，不写系统分区、MCU、CAN/485 或车控接口。
@@ -27,6 +27,26 @@ lib/libharukaze.so
 ```
 
 `manifest.json` 使用 `schema=1`、`id="harukaze-runtime"`、`kind="runtime"`、`category="system"`，不含 `exec`；`files[]` 的 size/SHA-256 由构建脚本自动计算。`hkd` 与本包无关，保持原版本。
+
+0.7.10 在启动 ZeeLink 前收紧当前用户所有的普通 `receiver.conf` 的权限，移除组和其他用户的访问权限。ZeeLink 0.6.26 会拒绝读取这些权限过宽的配置文件并报告 `CONFIG_REQUIRED`。保留配置内容与原有所有者权限，跳过符号链接。AE5i 日志未记录文件模式，尚待实车确认是否命中本次修复。
+
+0.7.9 变化：ZeeLink 以退出码 0 结束、但没有留下有效 HKFB 首帧时，状态显示“未进入画面”，详情提示检查 ZeeLink 诊断日志，运行日志记录 `reason=no-frame`。其他应用和已经发布首帧的 ZeeLink 保持原有退出状态规则。包位于 `dist/runtime-update/harukaze-runtime-0.7.9.hkp`，安装后重启仪表。
+
+AE5i 本次日志显示，0.6.26 进程已成功启动，随后以退出码 0 结束，未发布 HKFB 首帧；其 `diagnostic.log` 记录 `CONFIG_REQUIRED`。目前证据只能确认接收端报告了该事件，尚不能确定它具体缺少哪项配置或车辆状态。运行时会将此情况显示为“未进入画面”，实际启动原因仍需结合 ZeeLink 专有诊断日志和接收端配置排查。此前归档中的 Binder 崩溃来自另一份日志，不能用来解释本次退出。
+
+ARM 仿真对照中，0.6.25 在运行时 0.6.15、0.7.7、0.7.8 均发布 HKFB 首帧。两份 0.6.26 的接收端二进制完全相同，包 ID 不同。在无身份材料的环境里，兼容包在三个运行时均到达 `AUTH_REQUIRED`，公开包在 0.7.7 和 0.7.8 也到达同一状态。模拟助手测试验证了首帧前长按拦截及注册表移除时的协作式退出。AE5i Pro 和 AE7 的真实蓝牙配对、CarPlay 会话和退回原厂蓝牙均待实车验证。
+
+车主另报告，AE5i Pro 在一次完整断电再上电后，首次进入 HaruKaze 时车辆所有警报灯点亮。该现象标记为待查问题，本次 0.7.9 不包含相关改动，也尚无证据确认它与 ZeeLink 启动有关。
+
+0.7.8 变化：ZeeLink 自启动起独占前台按键路由，首帧前屏蔽原生长按 BACK 的强制退出。停止或注册表替换时，先向启动器发送 SIGTERM，最多等待 2 秒让接收端清理，再强制结束进程组。启动日志记录运行时版本、包 ID、应用版本和工作目录或执行失败；0.7.7 的真实可执行路径和小写 IPC 名沿用。包位于 `dist/runtime-update/harukaze-runtime-0.7.8.hkp`，安装后重启仪表。
+
+0.7.7 变化：修复 SH 实车日志中「大写 `ZeeLink` 启动后立即 `status=0`、无 `hkfb first frame`」的问题。反编译确认：启动器只要 `argv[0]` 含 `/` 就把 `argv[0]` 当 receiver 可执行文件解析，`$HK_APP_DIR/bin/zeelink-widget` 仅是 argv[0] 无斜杠时的回退。0.7.1–0.7.6 把别名路径同时当作 exec 路径与 `argv[0]`，进程身份与参考运行时不同。现改为始终用真实 `bin/ZeeLink` 与其绝对路径作 `argv[0]` 启动，别名只作为回退文件保留。包：`dist/runtime-update/harukaze-runtime-0.7.7.hkp`，安装后重启仪表。
+
+0.7.6 变化：解决 AE5i 上 ZeeLink 停在 `BLUETOOTH_REQUIRED` 且无法定位原因的问题。① 不再注入 `ZEELINK_STATE_DIR`：该值本来就等于 `HK_ROOT/zeelink-widget`，去掉后启动环境与社区参考运行时一致，排除环境差异。② 把 ZeeLink 的 stdout/stderr 重新落到 `zeelink-widget/zeelink-run.log`（超过 256 KiB 轮转为 `.1`），应用自己的失败原因（`Failed: …`、SDP/RFCOMM 文本）由此可见；0.6.18 起该输出被丢弃，只剩 `diagnostic.log` 的事件码。③ 触发时记录 `[HK] ZeeLink state=… identity=… conf=… btlib=… binder=… nvmbt=…`，可一眼区分身份/配置/蓝牙库/`/dev/binder`/`btlib.ini` 哪一项缺失。包：`dist/runtime-update/harukaze-runtime-0.7.6.hkp`，安装后重启仪表。
+
+0.7.5 变化：修复进入 HaruKaze 页首帧安全区黑屏。0.7.3 在 `showEvent` 中只用单次异步 `update()` 补绘，AE5i 固件合成器仍可能在首个 paint 事件投递前抓取该页帧；主视图自 0.6.17 起为 `WA_OpaquePaintEvent` + 关闭 auto-fill，Qt 不擦背景，首帧即呈黑色，要按一次键触发重绘才恢复。现改为：`showEvent` 内同步 `repaint(rect())` 立即画满，再用 40 ms × 8 的分阶段同步重绘覆盖合成器后续抓取窗口，自动停止、无需按键；绘制仍走原有零拷贝/整块安全区路径，不改变稳态性能。包：`dist/runtime-update/harukaze-runtime-0.7.5.hkp`，安装后重启仪表。
+
+0.7.4 变化：修复 0.7.3 引入的 `ZEELINK_STATE_DIR` 生命周期缺陷。该变量原为 ZeeLink 启动块内的局部 `QByteArray`，块结束时即释放，而 `envp` 仍持有其指针，`fork/execve` 在块之后执行，子进程环境可能读到已释放内存。现改为在函数作用域声明，存活至 `execve` 之后。除该修复外与 0.7.3 行为一致。包：`dist/runtime-update/harukaze-runtime-0.7.4.hkp`，安装后重启仪表。
 
 0.7.3 变化：社区 `ZeeLink` 0.6.26 包只带 `bin/ZeeLink`，其启动器按 `$HK_APP_DIR/bin/zeelink-widget` 解析 receiver，并强制 `realpath()`、普通文件与 `access(X_OK)` 三项检查。运行时启动前按同一判据校验该别名，缺失时依次尝试 symlink、hardlink、复制可执行文件；同时显式传入 `ZEELINK_STATE_DIR=/media/flash/userdata/harukaze/zeelink-widget`，并在日志输出 `[HK] ZeeLink state=... identity=ok|missing`，便于区分「未带 MFi 身份」和「蓝牙未配对」。另修正首次显示时的整屏补绘。包：`dist/runtime-update/harukaze-runtime-0.7.3.hkp`，安装后重启仪表。
 

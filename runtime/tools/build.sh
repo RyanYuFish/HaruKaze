@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build HaruKaze v0.7 armhf artifacts from the local Qt 5.3.2 header tree.
+# Build HaruKaze v0.8.0+ out-of-process armhf artifacts.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
@@ -13,27 +13,28 @@ OUT=${OUT:-$ROOT/HaruKaze/dist/koharu-e2e}
 ZIG=${ZIG:-zig}
 TARGET=arm-linux-gnueabihf.2.30
 OPT=${OPT:--Os}
-COMMON="-target $TARGET -mcpu=cortex_a7 -std=gnu++11 -DQT_POINTER_SIZE=4 -DQT_ARCH_ARM -DQT_NO_WHEELEVENT -DQT_NO_CONTEXTMENU -DQT_COORD_TYPE=float $OPT -ffunction-sections -fdata-sections"
+EXTRA_CFLAGS=${EXTRA_CFLAGS:-}
+COMMON="-target $TARGET -mcpu=cortex_a7 -std=gnu++11 -DQT_POINTER_SIZE=4 -DQT_ARCH_ARM -DQT_NO_WHEELEVENT -DQT_NO_CONTEXTMENU -DQT_COORD_TYPE=float $OPT $EXTRA_CFLAGS -ffunction-sections -fdata-sections"
 incs=(-I"$HERE/../include" -I"$QTINC" -I"$QTINC/QtCore" -I"$QTINC/QtGui" -I"$QTINC/QtWidgets" -I/opt/homebrew/opt/zlib/include)
 mkdir -p "$OUT"
 
-echo "[1/7] libharukaze.so"
+echo "[1/7] libharukaze.so (ultra-thin zero-blocking Launcher bridge)"
 $ZIG c++ $COMMON -fPIC -shared -DQT_WIDGETS_LIB -DQT_GUI_LIB -DQT_CORE_LIB \
-  "${incs[@]}" "$HERE/../src/harukaze_view.cpp" \
-  -L"$QTLIB" -L"$SPLIB" -lQt5Widgets -lQt5Gui -lQt5Core -lz -Wl,--gc-sections,--strip-all -o "$OUT/libharukaze.so"
+  "${incs[@]}" "$HERE/../src/hk_bridge.cpp" \
+  -L"$QTLIB" -L"$SPLIB" -lQt5Widgets -lQt5Gui -lQt5Core -lpthread -ldl -lm -Wl,--gc-sections,--strip-all -o "$OUT/libharukaze.so"
 
 echo "[2/7] hk-entry"
 $ZIG c++ $COMMON -fPIC -DQT_WIDGETS_LIB -DQT_GUI_LIB -DQT_CORE_LIB "${incs[@]}" \
-  "$HERE/../src/hk_entry.cpp" "$HERE/../src/harukaze_view.cpp" \
-  -L"$QTLIB" -L"$SPLIB" -lQt5Widgets -lQt5Gui -lQt5Core -lz -Wl,--gc-sections,--strip-all -o "$OUT/hk-entry"
+  "$HERE/../src/hk_entry.cpp" "$HERE/../src/hk_bridge.cpp" \
+  -L"$QTLIB" -L"$SPLIB" -lQt5Widgets -lQt5Gui -lQt5Core -lpthread -ldl -lm -Wl,--gc-sections,--strip-all -o "$OUT/hk-entry"
 
-echo "[3/7] hk-install"
-$ZIG c++ $COMMON -DQT_CORE_LIB "${incs[@]}" \
-  "$HERE/../src/hk_install.cpp" \
-  -L"$QTLIB" -L"$SPLIB" -lQt5Core -lz -Wl,--gc-sections,--strip-all -o "$OUT/hk-install"
+echo "[3/7] hk-install (multi-call installer + out-of-process hk-shell host)"
+$ZIG c++ $COMMON -DQT_GUI_LIB -DQT_CORE_LIB "${incs[@]}" \
+  "$HERE/../src/hk_install.cpp" "$HERE/../src/hk_shell.cpp" \
+  -L"$QTLIB" -L"$SPLIB" -lQt5Widgets -lQt5Gui -lQt5Core -lz -Wl,--gc-sections,--strip-all -o "$OUT/hk-install"
 
-echo "[4/7] hkd (dedicated port 10088 daemon)"
-$ZIG cc -target $TARGET -mcpu=cortex_a7 -std=gnu11 $OPT -ffunction-sections -fdata-sections -I"$HERE/../include" -Wl,--gc-sections,--strip-all \
+echo "[4/7] hkd (dedicated port 10088 daemon + hk-shell supervisor, public v1.0 default key)"
+$ZIG cc -target $TARGET -mcpu=cortex_a7 -std=gnu11 $OPT -DHK_PUBLIC_V1_DEFAULTS $EXTRA_CFLAGS -ffunction-sections -fdata-sections -I"$HERE/../include" -Wl,--gc-sections,--strip-all \
   "$HERE/../src/hkd.c" -o "$OUT/hkd"
 
 echo "[5/7] hk-netcheck (ARMv7 HKTP/1 self-test)"

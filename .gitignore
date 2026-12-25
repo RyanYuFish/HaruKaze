@@ -52,5 +52,7 @@ Thumbs.db
 .env.local
 *.key
 *.pem
+*.jks
+*.keystore
 *.log
 
