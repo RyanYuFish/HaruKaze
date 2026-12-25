@@ -797,7 +797,9 @@ public final class HaruKazeClient {
             remainingReadMillis(deadline);
             sendFrame(s, CHAN_CTRL, CMD_AUTH, signature);
             Map<String, String> ack = recvControlObject(s, CMD_AUTH, deadline);
-            if (!"\"1\"".equals(ack.get("code"))) throw new IOException("HaruKaze 认证失败");
+            if (!"\"1\"".equals(ack.get("code"))) {
+                throw new IOException("HaruKaze 认证失败（车机 hkd 公钥与当前客户端密钥不匹配，请确认车端已切换公版默认密钥或导入对应公私钥）");
+            }
             authenticated = true;
             return s;
         } finally {

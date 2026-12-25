@@ -33,8 +33,8 @@ $ZIG c++ $COMMON -DQT_GUI_LIB -DQT_CORE_LIB "${incs[@]}" \
   "$HERE/../src/hk_install.cpp" "$HERE/../src/hk_shell.cpp" \
   -L"$QTLIB" -L"$SPLIB" -lQt5Widgets -lQt5Gui -lQt5Core -lz -Wl,--gc-sections,--strip-all -o "$OUT/hk-install"
 
-echo "[4/7] hkd (dedicated port 10088 daemon + hk-shell supervisor)"
-$ZIG cc -target $TARGET -mcpu=cortex_a7 -std=gnu11 $OPT $EXTRA_CFLAGS -ffunction-sections -fdata-sections -I"$HERE/../include" -Wl,--gc-sections,--strip-all \
+echo "[4/7] hkd (dedicated port 10088 daemon + hk-shell supervisor, public v1.0 default key)"
+$ZIG cc -target $TARGET -mcpu=cortex_a7 -std=gnu11 $OPT -DHK_PUBLIC_V1_DEFAULTS $EXTRA_CFLAGS -ffunction-sections -fdata-sections -I"$HERE/../include" -Wl,--gc-sections,--strip-all \
   "$HERE/../src/hkd.c" -o "$OUT/hkd"
 
 echo "[5/7] hk-netcheck (ARMv7 HKTP/1 self-test)"
