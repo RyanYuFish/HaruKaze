@@ -138,10 +138,10 @@ struct AppItem {
     QString id, name, version, category, description, execPath, appDir, iconPath;
     QImage iconImg;
     AppCardTheme::Asset cardTheme;
-    bool running, launched, exitedOk, framePublished;
+    bool running, launched, exitedOk, framePublished, videoAperture;
     pid_t pid;
     int exitStatus;
-    AppItem() : running(false), launched(false), exitedOk(false), framePublished(false), pid(-1), exitStatus(0) {}
+    AppItem() : running(false), launched(false), exitedOk(false), framePublished(false), videoAperture(false), pid(-1), exitStatus(0) {}
 };
 
 struct InboxPkg {
@@ -577,6 +577,7 @@ void enrichFromManifest(AppItem &a, const QString &appDir)
                 if (!relIcon.isEmpty()) a.iconPath = appDir + QLatin1String("/") + relIcon;
             }
             a.cardTheme = AppCardTheme::fromManifest(mo);
+            a.videoAperture = mo.value(QLatin1String("video_aperture")).toBool();
         }
     }
     if (a.iconPath.isEmpty())
@@ -807,6 +808,13 @@ private:
             if (usesZeeLinkIpc(app.id)) {
                 mode = HK_INPUT_ZEELINK;
                 flags |= HK_FLAG_VIDEO_APERTURE;
+            } else if (app.videoAperture) {
+                // Manifest-declared hardware-video aperture (generic .hkp).
+                flags |= HK_FLAG_VIDEO_APERTURE;
+                if (QFile::exists(QString::fromLatin1("/tmp/hk-%1.rawkey").arg(ipcId))) {
+                    mode = HK_INPUT_RAWKEY;
+                    pollMs = QFile::exists(QString::fromLatin1("/tmp/hk-%1.fps60").arg(ipcId)) ? 16 : 33;
+                }
             } else {
                 if (QFile::exists(QString::fromLatin1("/tmp/hk-%1.rawkey").arg(ipcId))) {
                     mode = HK_INPUT_RAWKEY;
@@ -2391,6 +2399,8 @@ private:
         size_t envCount = sizeof(envp) / sizeof(envp[0]) - 5;
 
         int runLog = -1;
+        if (app.videoAperture && !zeeLink)
+            envp[envCount++] = const_cast<char*>("HK_VIDEO_APERTURE=1");
         if (zeeLink) {
             restrictZeeLinkConfigPermissions();
             envp[envCount++] = const_cast<char*>("HK_VIDEO_APERTURE=1");

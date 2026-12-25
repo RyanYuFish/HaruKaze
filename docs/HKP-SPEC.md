@@ -37,6 +37,7 @@
 | `exec` | `process` 必填：`bin/` 下的包内相对路径，并出现在 `files`；`runtime` 必须省略 |
 | `files` | 非空数组；每项 `{path,size,sha256}`，SHA-256 为 64 位小写十六进制 |
 | `icon` | 可选；包内相对路径，推荐 `res/icon.png` |
+| `video_aperture` | 可选布尔；`true` 时宿主注入 `HK_VIDEO_APERTURE=1` 并接受 HKFB 开洞帧（硬解视频平面透出 1024×456 安全区）；缺省 `false`。ZeeLink 为历史兼容不声明也开洞 |
 
 自运行时 0.7.0 起，应用 ID 支持 ASCII 大写字母，并区分大小写；HaruLink、JeeTerm 与 `hkd` 的 ID/包名校验同步允许大写。清单中的入口使用 `bin/` 下的相对路径，目录分隔符为 `/`。
 

@@ -232,10 +232,10 @@ struct AppItem {
     QString id, name, version, category, description, execPath, appDir, iconPath;
     QImage iconImg;
     AppCardTheme::Asset cardTheme;
-    bool running, launched, exitedOk;
+    bool running, launched, exitedOk, videoAperture;
     pid_t pid;
     int exitStatus;
-    AppItem() : running(false), launched(false), exitedOk(false), pid(-1), exitStatus(0) {}
+    AppItem() : running(false), launched(false), exitedOk(false), videoAperture(false), pid(-1), exitStatus(0) {}
 };
 
 struct InboxPkg {
@@ -622,6 +622,7 @@ void enrichFromManifest(AppItem &a, const QString &appDir)
                 if (!relIcon.isEmpty()) a.iconPath = appDir + QLatin1String("/") + relIcon;
             }
             a.cardTheme = AppCardTheme::fromManifest(mo);
+            a.videoAperture = mo.value(QLatin1String("video_aperture")).toBool();
         }
     }
     if (a.iconPath.isEmpty())
@@ -2546,7 +2547,8 @@ private:
         if (!videoAperture || !(frame & kFbVideoFlag))
             loadDirtySidecar(fbId_, pid, frame);
         if (videoAperture && (frame & kFbVideoFlag) &&
-            w == kScreenW && h == kSafeH && usesZeeLinkIpc(apps_[i].id)) {
+            w == kScreenW && h == kSafeH &&
+            (usesZeeLinkIpc(apps_[i].id) || apps_[i].videoAperture)) {
             if (fbMapSize_ != 16 + want) return 0;
             *videoAperture = true;
             fbCacheFrame_ = 0;
@@ -2775,6 +2777,8 @@ private:
         size_t envCount = sizeof(envp) / sizeof(envp[0]) - 5;
 
         int runLog = -1;
+        if (app.videoAperture && !zeeLink)
+            envp[envCount++] = const_cast<char*>("HK_VIDEO_APERTURE=1");
         if (zeeLink) {
             restrictZeeLinkConfigPermissions();
             logZeeLinkState();
