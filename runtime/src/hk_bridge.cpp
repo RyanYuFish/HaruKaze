@@ -926,9 +926,11 @@ private:
         fbH_ = int(h);
         const quint32 frame = rawFrame ? rawFrame : 1;
 
+        // Shell sets HK_FLAG_VIDEO_APERTURE only for ZeeLink and for apps
+        // whose manifest declares "video_aperture": true.
         const bool isZeeLinkVideo = ((frame & kFbVideoFlag) || (snap_.flags & HK_FLAG_VIDEO_APERTURE)) &&
                                     w == kScreenW && h == kSafeH &&
-                                    std::strcmp(id, "zeelink-widget") == 0;
+                                    (snap_.flags & HK_FLAG_VIDEO_APERTURE) != 0;
         if (videoAperture) *videoAperture = isZeeLinkVideo;
         if (isZeeLinkVideo) {
             if (fbMapSize_ != 16 + want) return 0;
