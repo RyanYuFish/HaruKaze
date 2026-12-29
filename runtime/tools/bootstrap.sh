@@ -16,26 +16,26 @@ rm -f "$U/.hk_probe"
 mkdir -p "$R/apps" "$R/bin" "$R/tmp" "$R/inbox" "$R/run"
 
 if [ -f "$SRC/payload.tar.xz" ]; then
-  want_sz=$(wc -c < "$SRC/payload.tar.xz")
-  cur_sz=""
-  [ -f "$R/.payload.sz" ] && cur_sz=$(cat "$R/.payload.sz" 2>/dev/null)
-  if [ "$cur_sz" = "$want_sz" ] && [ -f "$R/libharukaze.so" ] && [ -x "$R/bin/hkd" ] && [ -x "$R/bin/hk-install" ]; then
-    log "payload present ($want_sz bytes)"
+  # Seed-once: never overwrite an existing userdata runtime so wirelessly
+  # hot-updated runtimes (hk-install kind=runtime via 10088) survive OTA & reboots.
+  if [ -f "$R/libharukaze.so" ] && [ -x "$R/bin/hkd" ] && [ -x "$R/bin/hk-install" ]; then
+    log "runtime present in userdata (seed-once, skipping payload.tar.xz)"
   else
+    want_sz=$(wc -c < "$SRC/payload.tar.xz")
     rm -rf "$R/tmp/unpack"
     mkdir -p "$R/tmp/unpack"
     if unxz -c "$SRC/payload.tar.xz" | tar -xf - -C "$R/tmp/unpack"; then
       if [ -f "$R/tmp/unpack/libharukaze.so" ]; then
-        mv -f "$R/tmp/unpack/libharukaze.so" "$R/libharukaze.so"
+        mv -f "$R/tmp/unpack/libharukaze.so" "$R/libharukaze.so.tmp" && mv -f "$R/libharukaze.so.tmp" "$R/libharukaze.so"
       fi
       for b in hk-install hkd hk-netcheck; do
         if [ -f "$R/tmp/unpack/$b" ]; then
           chmod 0755 "$R/tmp/unpack/$b"
-          mv -f "$R/tmp/unpack/$b" "$R/bin/$b"
+          mv -f "$R/tmp/unpack/$b" "$R/bin/$b.tmp" && mv -f "$R/bin/$b.tmp" "$R/bin/$b"
         fi
       done
       rm -f "$R/runtime.version" /tmp/hk-reboot.flag
-      echo "$want_sz" > "$R/.payload.sz"
+      echo "$want_sz" > "$R/.payload.sz.tmp" && mv -f "$R/.payload.sz.tmp" "$R/.payload.sz"
       log "unpacked payload ($want_sz bytes)"
     else
       log "payload unpack failed"

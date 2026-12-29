@@ -43,7 +43,13 @@ def main():
 
     artifacts = os.path.abspath(args.artifact_dir)
     out = os.path.abspath(args.out_dir)
-    version = args.version or source_version()
+    sv = source_version()
+    if args.version and args.version != sv:
+        raise SystemExit(
+            "E_VERSION: --version %s does not match hk_shell.cpp kRuntimeVersion %s"
+            % (args.version, sv)
+        )
+    version = args.version or sv
     if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         raise SystemExit("E_VERSION: expected three-part SemVer")
 
@@ -73,6 +79,18 @@ def main():
         "description": "HaruKaze 独立进程隔离架构 v%s；支持在线热更新。" % version,
         "files": files,
     }
+    def utf16_len(s):
+        return len(s.encode("utf-16-le")) // 2
+    if manifest["schema"] != 1 or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{1,31}", manifest["id"]):
+        raise SystemExit("E_SCHEMA: invalid schema or id")
+    if not (1 <= utf16_len(manifest["name"].strip()) <= 24):
+        raise SystemExit("E_SCHEMA: name length out of 1..24")
+    if utf16_len(manifest["description"].strip()) > 120:
+        raise SystemExit("E_SCHEMA: description length > 120")
+    if manifest["category"] not in ("connect", "device", "tools", "system"):
+        raise SystemExit("E_SCHEMA: invalid category")
+    if manifest["kind"] != "runtime" or not manifest["files"]:
+        raise SystemExit("E_SCHEMA: invalid kind or empty files[]")
     mbytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
     os.makedirs(out, exist_ok=True)

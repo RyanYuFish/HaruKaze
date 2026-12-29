@@ -4,6 +4,8 @@
 #define _GNU_SOURCE
 #include "tweetnacl_ed25519.h"
 #include "hk_bridge_shm.h"
+#include "hk_theme_engine.hpp"
+#include "hk_anim_apply.hpp"
 
 #include <arpa/inet.h>
 #include <ctype.h>
@@ -18,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -67,22 +70,22 @@
 static char g_root[256] = "/media/flash/userdata/harukaze";
 static char g_installer_override[256] = "";
 static char g_pubkey_file[256] = "/media/flash/nvm/harukaze/authorized_ed25519.pub";
-#ifdef HK_PUBLIC_V1_DEFAULTS
+/* Unified default public v1.0 Ed25519 key (NVM authorized_ed25519.pub overrides when present). */
 static const uint8_t kOwnerPubKey[32] = {
     0xf3, 0xab, 0xcc, 0x10, 0xd7, 0xfc, 0xdf, 0x41, 0xf2, 0x29, 0xd6, 0x76, 0xd6, 0x07, 0x3c, 0xd3,
     0x3a, 0xfb, 0x1d, 0xfd, 0xfc, 0x09, 0x3a, 0x67, 0x14, 0xa0, 0xdf, 0xce, 0x1c, 0x11, 0x3c, 0xf7
 };
-#else
-static const uint8_t kOwnerPubKey[32] = {
-    0x00, 0x3b, 0x70, 0x31, 0x58, 0xb6, 0x12, 0x9c, 0xea, 0xca, 0x1c, 0xa4, 0x2d, 0xde, 0x61, 0x6e,
-    0xb9, 0xb5, 0xee, 0xf7, 0x3b, 0x2e, 0xcf, 0x6a, 0xf6, 0x67, 0xac, 0x5b, 0x02, 0xd7, 0x75, 0x8d
-};
-#endif
 static int g_port = HKD_DEFAULT_PORT;
 static int g_ctl_fd = -1;
 static int g_sfd = -1;
 static char **g_argv = NULL;
 static pid_t g_shell_pid = -1;
+static pid_t g_theme_pid = -1;
+static int g_theme_stopping = 0;
+static char g_theme_running_id[48] = "stock";
+static uint64_t g_theme_crash_ms[3] = { 0, 0, 0 };
+static int g_theme_crash_idx = 0;
+static uint64_t g_theme_respawn_at_ms = 0;
 static uint8_t g_rx_payload[HKTP_MAX_FRAME_LEN + 1];
 static uint8_t g_tx_payload[HKTP_MAX_FRAME_LEN];
 
@@ -162,12 +165,284 @@ static void resolve_installer(char *out, size_t cap) {
     snprintf(out, cap, "/application/harukaze/bin/hk-install");
 }
 
+static void clear_theme_bridge_shm(void) {
+    int fd = open(HK_BRIDGE_SHM_PATH, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) == 0 && (size_t)st.st_size >= sizeof(HkBridgeShm)) {
+        HkBridgeShm *shm = (HkBridgeShm *)mmap(NULL, sizeof(HkBridgeShm),
+                                               PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (shm != MAP_FAILED) {
+            uint32_t s = (shm->theme_state_seq + 1u) | 1u;
+            shm->theme_state_seq = s;
+            __sync_synchronize();
+            shm->theme_magic = HK_THEME_MAGIC;
+            shm->theme_pid = -1;
+            shm->theme_flags = 0u;
+            shm->theme_heartbeat_ms = 0ULL;
+            shm->theme_status_mask = 0u;
+            shm->theme_canvas_w = 0u;
+            shm->theme_canvas_h = 0u;
+            shm->theme_gear_x = -1;
+            shm->theme_gear_y = -1;
+            shm->theme_fb_active_slot = 0u;
+            snprintf(shm->active_theme_id, sizeof(shm->active_theme_id), "stock");
+            __sync_synchronize();
+            shm->theme_state_seq = s + 1u;
+            munmap(shm, sizeof(HkBridgeShm));
+        }
+    }
+    close(fd);
+}
+
+static void read_active_theme(char *out, size_t cap) {
+    snprintf(out, cap, "stock");
+    char p[320];
+    snprintf(p, sizeof(p), "%s/theme.cfg", g_root);
+    FILE *fp = fopen(p, "rb");
+    if (!fp) return;
+    char buf[96] = {0};
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    size_t s = 0;
+    while (s < n && isspace((unsigned char)buf[s])) ++s;
+    size_t e = n;
+    while (e > s && isspace((unsigned char)buf[e - 1])) --e;
+    if (e > s && (e - s) < cap) {
+        size_t len = e - s;
+        memcpy(out, buf + s, len);
+        out[len] = '\0';
+    }
+}
+
+static void write_active_theme(const char *id) {
+    char tmp[320], dst[320];
+    snprintf(tmp, sizeof(tmp), "%s/.th.tmp", g_root);
+    snprintf(dst, sizeof(dst), "%s/theme.cfg", g_root);
+    FILE *fp = fopen(tmp, "wb");
+    if (!fp) return;
+    fprintf(fp, "%s\n", (id && id[0]) ? id : "stock");
+    fclose(fp);
+    rename(tmp, dst);
+}
+
+static int resolve_theme_dir(const char *id, char *out, size_t cap) {
+    if (!id || !id[0] || strcmp(id, "stock") == 0) return -1;
+    char jp[320];
+    snprintf(jp, sizeof(jp), "%s/themes.json", g_root);
+    FILE *fp = fopen(jp, "rb");
+    if (fp) {
+        static char buf[8192];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+        fclose(fp);
+        buf[n] = '\0';
+        char needle[96];
+        snprintf(needle, sizeof(needle), "\"id\":\"%s\"", id);
+        const char *hit = strstr(buf, needle);
+        if (!hit) {
+            snprintf(needle, sizeof(needle), "\"id\": \"%s\"", id);
+            hit = strstr(buf, needle);
+        }
+        if (hit) {
+            /* QJsonDocument sorts object keys alphabetically ("dir" precedes "id"),
+             * so locate the enclosing JSON object {...} around `hit` before searching "dir". */
+            const char *obj_start = hit;
+            while (obj_start > buf && *obj_start != '{') --obj_start;
+            const char *obj_end = strchr(hit, '}');
+            const char *dp = strstr(obj_start, "\"dir\"");
+            if (dp && (!obj_end || dp < obj_end)) {
+                const char *q1 = strchr(dp + 5, '"');
+                if (q1 && (!obj_end || q1 < obj_end)) {
+                    const char *q2 = strchr(q1 + 1, '"');
+                    if (q2 && (!obj_end || q2 < obj_end) && (size_t)(q2 - q1 - 1) < cap) {
+                        size_t dlen = (size_t)(q2 - q1 - 1);
+                        memcpy(out, q1 + 1, dlen);
+                        out[dlen] = '\0';
+                        if (access(out, R_OK | X_OK) == 0) return 0;
+                    }
+                }
+            }
+        }
+    }
+    snprintf(out, cap, "%s/themes/%s", g_root, id);
+    if (access(out, R_OK | X_OK) == 0) return 0;
+    return -1;
+}
+
+static void stop_theme_process(void) {
+    g_theme_respawn_at_ms = 0;
+    if (g_theme_pid > 0) {
+        g_theme_stopping = 1;
+        kill(g_theme_pid, SIGTERM);
+        for (int i = 0; i < 15; ++i) {
+            int st = 0;
+            pid_t r = waitpid(g_theme_pid, &st, WNOHANG);
+            if (r == g_theme_pid || (r < 0 && errno == ECHILD)) { g_theme_pid = -1; break; }
+            struct timespec ts = { 0, 20000000L };
+            nanosleep(&ts, NULL);
+        }
+        if (g_theme_pid > 0) {
+            kill(g_theme_pid, SIGKILL);
+            int st = 0;
+            waitpid(g_theme_pid, &st, 0);
+            g_theme_pid = -1;
+        }
+        g_theme_stopping = 0;
+    }
+    snprintf(g_theme_running_id, sizeof(g_theme_running_id), "stock");
+    clear_theme_bridge_shm();
+}
+
+static void ensure_theme_running(int wake_sig) {
+    char want[48];
+    read_active_theme(want, sizeof(want));
+    if (strcmp(want, "stock") == 0 || want[0] == '\0') {
+        stop_theme_process();
+        return;
+    }
+    if (g_theme_pid > 0 && kill(g_theme_pid, 0) == 0) {
+        if (strcmp(g_theme_running_id, want) == 0) {
+            if (wake_sig) kill(g_theme_pid, SIGUSR1);
+            return;
+        }
+        stop_theme_process();
+    } else {
+        g_theme_pid = -1;
+    }
+
+    char tdir[384];
+    if (resolve_theme_dir(want, tdir, sizeof(tdir)) != 0) {
+        hkd_log("theme %s dir missing -> fallback stock", want);
+        write_active_theme("stock");
+        clear_theme_bridge_shm();
+        return;
+    }
+
+    char self_bin[320];
+    snprintf(self_bin, sizeof(self_bin), "%s/bin/hkd", g_root);
+    if (access(self_bin, X_OK) != 0) {
+        ssize_t slen = readlink("/proc/self/exe", self_bin, sizeof(self_bin) - 1);
+        if (slen <= 0) {
+            snprintf(self_bin, sizeof(self_bin), "%s/bin/hkd", g_root);
+        } else {
+            self_bin[slen] = '\0';
+        }
+    }
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        setsid();
+        setpriority(PRIO_PROCESS, 0, 2);
+        hk_close_fds_from(3);
+        setenv("LD_LIBRARY_PATH",
+               "/usr/local/lib:/usr/local/qt/lib:/lib:/usr/lib:/application/lib", 1);
+        setenv("HARUKAZE_ROOT", g_root, 1);
+        char *targv[] = { self_bin, "--theme", tdir, NULL };
+        execv(self_bin, targv);
+        _exit(127);
+    }
+    if (pid > 0) {
+        g_theme_pid = pid;
+        g_theme_stopping = 0;
+        snprintf(g_theme_running_id, sizeof(g_theme_running_id), "%s", want);
+        hkd_log("spawned hk-theme pid=%d id=%s dir=%s", (int)pid, want, tdir);
+    }
+}
+
+static void soft_restart_launcher_if_parked(void) {
+    /* Tier-2 hot-reload: hard park gate (gear == P && speed < 0.1 km/h) */
+    int fd = open("/tmp/hk-vehicle.shm", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size >= 64) {
+            uint8_t buf[64];
+            if (read(fd, buf, sizeof(buf)) == (ssize_t)sizeof(buf)) {
+                uint32_t magic = 0;
+                memcpy(&magic, buf, 4);
+                uint8_t gear = buf[28];
+                float spd = 0.0f;
+                memcpy(&spd, buf + 32, 4);
+                if (magic == 0x48564b48u && (gear != 0 || spd >= 0.1f)) {
+                    close(fd);
+                    hkd_log("soft-restart refused: gear=%u speed=%.1f (must be P & 0)",
+                            (unsigned)gear, (double)spd);
+                    return;
+                }
+            }
+        }
+        close(fd);
+    }
+
+    stop_theme_process();
+    if (g_shell_pid > 0) { kill(g_shell_pid, SIGTERM); }
+
+    /* Find exact Launcher PID via /proc/<pid>/comm (never broad pkill) */
+    DIR *pd = opendir("/proc");
+    if (!pd) return;
+    struct dirent *de;
+    pid_t target = -1;
+    while ((de = readdir(pd)) != NULL) {
+        if (!isdigit((unsigned char)de->d_name[0])) continue;
+        char cp[64];
+        snprintf(cp, sizeof(cp), "/proc/%s/comm", de->d_name);
+        FILE *cf = fopen(cp, "rb");
+        if (!cf) continue;
+        char comm[32] = {0};
+        if (fgets(comm, sizeof(comm), cf)) {
+            size_t cl = strlen(comm);
+            while (cl > 0 && (comm[cl - 1] == '\n' || comm[cl - 1] == '\r')) comm[--cl] = '\0';
+            if (strcmp(comm, "Launcher") == 0) {
+                target = (pid_t)atoi(de->d_name);
+            }
+        }
+        fclose(cf);
+        if (target > 1) break;
+    }
+    closedir(pd);
+    if (target > 1) {
+        hkd_log("Tier-2 P-gear soft-restart Launcher pid=%d", (int)target);
+        kill(target, SIGTERM);
+        for (int i = 0; i < 15; ++i) {
+            if (kill(target, 0) != 0 && errno == ESRCH) break;
+            struct timespec ts = { 0, 100000000L };
+            nanosleep(&ts, NULL);
+        }
+        if (kill(target, 0) == 0) kill(target, SIGKILL);
+    }
+}
+
 static void reap_children(void) {
     int st = 0;
     pid_t pid;
     while ((pid = waitpid(-1, &st, WNOHANG)) > 0) {
         if (pid == g_shell_pid) {
             g_shell_pid = -1;
+        } else if (pid == g_theme_pid) {
+            g_theme_pid = -1;
+            clear_theme_bridge_shm();
+            if (!g_theme_stopping && (!WIFEXITED(st) || WEXITSTATUS(st) != 0)) {
+                uint64_t now = hk_monotonic_ms();
+                g_theme_crash_ms[g_theme_crash_idx % 3] = now;
+                g_theme_crash_idx++;
+                int recent = 0;
+                for (int i = 0; i < 3; ++i) {
+                    if (g_theme_crash_ms[i] != 0 && now >= g_theme_crash_ms[i] &&
+                        (now - g_theme_crash_ms[i]) <= 30000ULL) {
+                        ++recent;
+                    }
+                }
+                if (recent >= 3) {
+                    hkd_log("theme %s crashed 3x in 30s -> auto fallback to stock", g_theme_running_id);
+                    write_active_theme("stock");
+                    snprintf(g_theme_running_id, sizeof(g_theme_running_id), "stock");
+                    g_theme_respawn_at_ms = 0;
+                } else {
+                    hkd_log("theme %s exited abnormally (%d/3 in 30s); will respawn after 800ms",
+                            g_theme_running_id, recent);
+                    g_theme_respawn_at_ms = now + 800ULL;
+                }
+            }
         }
     }
 }
@@ -255,27 +530,51 @@ static void drain_ctl_fifo(void) {
     char buf[32];
     ssize_t n;
     int want_start = 0, want_kill_fg = 0, want_hide = 0, want_restart = 0;
+    int want_theme_wake = 0, want_theme_pause = 0, want_launcher_restart = 0;
     while ((n = read(g_ctl_fd, buf, sizeof(buf))) > 0) {
         for (ssize_t i = 0; i < n; ++i) {
             if (buf[i] == 'S') want_start = 1;
             else if (buf[i] == 'K') want_kill_fg = 1;
             else if (buf[i] == 'H') want_hide = 1;
             else if (buf[i] == 'R') want_restart = 1;
+            else if (buf[i] == 'T') want_theme_wake = 1;
+            else if (buf[i] == 'P') want_theme_pause = 1;
+            else if (buf[i] == 'X') want_launcher_restart = 1;
         }
     }
     if (want_kill_fg) {
         pid_t p = read_shell_pid();
         if (p > 0) kill(p, SIGUSR2);
     }
+    if (want_launcher_restart) {
+        soft_restart_launcher_if_parked();
+        return;
+    }
     if (want_restart) {
-        hkd_log("hot restart requested via ctl fifo");
+        hkd_log("Tier-1 hot restart requested via ctl fifo");
+        stop_theme_process();
+        {
+            pid_t sp = read_shell_pid();
+            if (sp > 0) kill(sp, SIGTERM);
+        }
         if (g_sfd >= 0) { close(g_sfd); g_sfd = -1; }
         if (g_ctl_fd >= 0) { close(g_ctl_fd); g_ctl_fd = -1; }
         if (g_argv && g_argv[0]) {
+            char hkd_bin[320];
+            snprintf(hkd_bin, sizeof(hkd_bin), "%s/bin/hkd", g_root);
+            execv(hkd_bin, g_argv);
+            execv(g_argv[0], g_argv);
             execv("/proc/self/exe", g_argv);
             hkd_log("hot restart execv failed errno=%d", errno);
         }
         return;
+    }
+    if (want_theme_wake) {
+        g_theme_crash_ms[0] = g_theme_crash_ms[1] = g_theme_crash_ms[2] = 0;
+        g_theme_respawn_at_ms = 0;
+        ensure_theme_running(1);
+    } else if (want_theme_pause) {
+        if (g_theme_pid > 0) kill(g_theme_pid, SIGHUP);
     }
     if (want_start) {
         ensure_shell_running(1);
@@ -488,6 +787,37 @@ static int valid_app_id(const char *s) {
     return 1;
 }
 
+static int valid_theme_id(const char *s) {
+    size_t len = strlen(s);
+    if (len < 2 || len > 47) return 0;
+    if (strcmp(s, "stock") == 0 || strstr(s, "..") != NULL) return 0;
+    if (!((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z') ||
+          (s[0] >= '0' && s[0] <= '9'))) return 0;
+    for (size_t i = 0; i < len; ++i) {
+        char c = s[i];
+        int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static int json_file_has_id(const char *filename, const char *id) {
+    char p[320];
+    snprintf(p, sizeof(p), "%s/%s", g_root, filename);
+    FILE *fp = fopen(p, "rb");
+    if (!fp) return 0;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+    char needle[96];
+    snprintf(needle, sizeof(needle), "\"id\":\"%s\"", id);
+    if (strstr(buf, needle) != NULL) return 1;
+    snprintf(needle, sizeof(needle), "\"id\": \"%s\"", id);
+    return strstr(buf, needle) != NULL;
+}
+
 /* Delete-only safeguard for core runtime paths and hidden names. */
 static int path_is_protected(const char *rel) {
     if (rel == NULL || rel[0] == '\0') return 1;
@@ -496,10 +826,13 @@ static int path_is_protected(const char *rel) {
     char *slash = strchr(first, '/');
     if (slash != NULL) *slash = '\0';
     if (strcmp(first, "bin") == 0 || strcmp(first, "lib") == 0 ||
-        strcmp(first, "run") == 0 || strcmp(first, "apps") == 0) return 1;
+        strcmp(first, "run") == 0 || strcmp(first, "apps") == 0 ||
+        strcmp(first, "themes") == 0 || strcmp(first, "backup") == 0) return 1;
     if (slash == NULL &&
         (strcmp(first, "libharukaze.so") == 0 ||
          strcmp(first, "apps.json") == 0 ||
+         strcmp(first, "themes.json") == 0 ||
+         strcmp(first, "theme.cfg") == 0 ||
          strcmp(first, "runtime.version") == 0)) return 1;
     char cursor[HKD_MAX_REL_PATH + 1];
     snprintf(cursor, sizeof(cursor), "%s", rel);
@@ -933,9 +1266,54 @@ static int run_installer(const char *arg1, const char *arg2, char *out_msg, size
     return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
 }
 
+#ifndef HK_RUNTIME_VERSION
+#define HK_RUNTIME_VERSION ""
+#endif
+
+static void read_runtime_version(char *out, size_t cap) {
+    if (cap == 0) return;
+    out[0] = '\0';
+    char ver_path[320];
+    snprintf(ver_path, sizeof(ver_path), "%s/runtime.version", g_root);
+    FILE *vf = fopen(ver_path, "rb");
+    if (vf) {
+        char buf[64];
+        size_t n = fread(buf, 1, sizeof(buf) - 1, vf);
+        fclose(vf);
+        buf[n] = '\0';
+        size_t start = 0;
+        while (start < n && isspace((unsigned char)buf[start])) ++start;
+        size_t end = n;
+        while (end > start && isspace((unsigned char)buf[end - 1])) --end;
+        size_t w = 0;
+        int valid = (end > start);
+        for (size_t i = start; i < end && w + 1 < cap; ++i) {
+            unsigned char c = (unsigned char)buf[i];
+            if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') ||
+                (c >= 'A' && c <= 'Z') || c == '.' || c == '_' || c == '-') {
+                out[w++] = (char)c;
+            } else {
+                valid = 0;
+                break;
+            }
+        }
+        if (valid && w > 0) {
+            out[w] = '\0';
+            return;
+        }
+        out[0] = '\0';
+    }
+    if (HK_RUNTIME_VERSION[0] != '\0') {
+        snprintf(out, cap, "%s", HK_RUNTIME_VERSION);
+    }
+}
+
 static int handle_status(int fd) {
     uint64_t total = 0, used = 0, avail = 0;
     get_disk_stats(&total, &used, &avail);
+
+    char rt_ver[33];
+    read_runtime_version(rt_ver, sizeof(rt_ver));
 
     char inbox_json[2048];
     size_t ipos = 0;
@@ -980,17 +1358,50 @@ static int handle_status(int fd) {
         }
     }
 
+    char active_theme[48];
+    read_active_theme(active_theme, sizeof(active_theme));
+    char active_esc[96];
+    json_escape(active_theme, active_esc, sizeof(active_esc));
+
+    char themes_json[2048];
+    strcpy(themes_json, "[]");
+    char themes_path[320];
+    snprintf(themes_path, sizeof(themes_path), "%s/themes.json", g_root);
+    FILE *tf = fopen(themes_path, "rb");
+    if (tf) {
+        char raw_t[2048] = {0};
+        size_t tn = fread(raw_t, 1, sizeof(raw_t) - 1, tf);
+        fclose(tf);
+        raw_t[tn] = '\0';
+        const char *arr = strstr(raw_t, "\"themes\"");
+        if (arr) {
+            const char *lb = strchr(arr, '[');
+            const char *rb = lb ? strrchr(lb, ']') : NULL;
+            if (lb && rb && rb > lb && (size_t)(rb - lb + 1) < sizeof(themes_json)) {
+                size_t alen = (size_t)(rb - lb + 1);
+                memcpy(themes_json, lb, alen);
+                themes_json[alen] = '\0';
+                for (size_t i = 0; i < alen; ++i) {
+                    if (themes_json[i] == '\n' || themes_json[i] == '\r') themes_json[i] = ' ';
+                }
+            }
+        }
+    }
+
     return send_rsp_json(
         fd, CMD_STATUS,
-        "{\"code\":\"1\",\"protocol\":\"HKTP/1\",\"version\":\"1.2\",\"port\":%d,"
+        "{\"code\":\"1\",\"protocol\":\"HKTP/1\",\"version\":\"1.2\",\"runtime_version\":\"%s\",\"port\":%d,"
         "\"total_bytes\":%llu,\"used_bytes\":%llu,\"avail_bytes\":%llu,"
-        "\"inbox\":%s,\"registry\":%s}",
+        "\"inbox\":%s,\"registry\":%s,\"active_theme\":\"%s\",\"themes\":%s}",
+        rt_ver,
         g_port,
         (unsigned long long)total,
         (unsigned long long)used,
         (unsigned long long)avail,
         inbox_json,
-        reg_json);
+        reg_json,
+        active_esc,
+        themes_json);
 }
 
 static int handle_start(int fd, UploadSession *s, const char *json) {
@@ -1160,22 +1571,44 @@ static int handle_end(int fd, UploadSession *s) {
 
 static int handle_uninstall(int fd, const char *json) {
     char app_id[64] = {0};
-    if (json_get_str(json, "appId", app_id, sizeof(app_id)) != 0 || !valid_app_id(app_id)) {
+    char kind[24] = {0};
+    if (json_get_str(json, "appId", app_id, sizeof(app_id)) != 0) {
+        return send_rsp_json(fd, CMD_UNINSTALL, "{\"code\":\"2\",\"msg\":\"invalid appId\"}");
+    }
+    json_get_str(json, "kind", kind, sizeof(kind));
+    int is_theme = 0;
+    if (strcmp(kind, "theme") == 0) {
+        is_theme = 1;
+    } else if (kind[0] == '\0') {
+        if (strchr(app_id, '.') != NULL) {
+            is_theme = 1;
+        } else if (!json_file_has_id("apps.json", app_id) &&
+                   json_file_has_id("themes.json", app_id)) {
+            is_theme = 1;
+        }
+    } else if (strcmp(kind, "app") != 0 && strcmp(kind, "process") != 0) {
+        return send_rsp_json(fd, CMD_UNINSTALL, "{\"code\":\"2\",\"msg\":\"invalid kind\"}");
+    }
+
+    if (is_theme ? !valid_theme_id(app_id) : !valid_app_id(app_id)) {
         return send_rsp_json(fd, CMD_UNINSTALL, "{\"code\":\"2\",\"msg\":\"invalid appId\"}");
     }
     char msg[512] = {0};
-    int rc = run_installer("--uninstall", app_id, msg, sizeof(msg));
+    int rc = run_installer(is_theme ? "--uninstall-theme" : "--uninstall", app_id, msg, sizeof(msg));
+    if (rc == 0 && is_theme) {
+        ensure_theme_running(0);
+    }
     char esc[640];
     json_escape(msg, esc, sizeof(esc));
     uint64_t total = 0, used = 0, avail = 0;
     get_disk_stats(&total, &used, &avail);
-    hkd_log("uninstall %s rc=%d out=%s", app_id, rc, esc);
+    hkd_log("uninstall %s%s rc=%d out=%s", is_theme ? "theme:" : "", app_id, rc, esc);
     pid_t sp = read_shell_pid();
     if (sp > 0) kill(sp, SIGUSR1);
     if (rc == 0) {
         return send_rsp_json(fd, CMD_UNINSTALL,
-                             "{\"code\":\"1\",\"uninstalled\":\"%s\",\"detail\":\"%s\",\"avail_bytes\":%llu}",
-                             app_id, esc, (unsigned long long)avail);
+                             "{\"code\":\"1\",\"uninstalled\":\"%s\",\"kind\":\"%s\",\"detail\":\"%s\",\"avail_bytes\":%llu}",
+                             app_id, is_theme ? "theme" : "process", esc, (unsigned long long)avail);
     }
     return send_rsp_json(fd, CMD_UNINSTALL,
                          "{\"code\":\"8\",\"msg\":\"%s\"}", esc[0] ? esc : "uninstall failed");
@@ -1625,6 +2058,27 @@ static void serve_client(int cfd, const char *peer_ip) {
 }
 
 int main(int argc, char **argv) {
+    /* Multi-call subcommand dispatch (keeps 3-file runtime whitelist compatible
+     * with on-vehicle hk-install >= 0.6.2 while zero-Qt for daemon mode). */
+    const char *prog = (argc > 0 && argv[0]) ? strrchr(argv[0], '/') : NULL;
+    prog = prog ? (prog + 1) : ((argc > 0 && argv[0]) ? argv[0] : "hkd");
+    if (strcmp(prog, "hk-theme") == 0) {
+        return hk_theme_main(argc, argv);
+    }
+    if (strcmp(prog, "hk-anim-apply") == 0) {
+        return hk_anim_main(argc, argv);
+    }
+    if (argc >= 2) {
+        if (strcmp(argv[1], "--theme") == 0) {
+            return hk_theme_main(argc, argv);
+        }
+        if (strcmp(argv[1], "--anim-apply") == 0 || strcmp(argv[1], "--anim-restore") == 0 ||
+            strcmp(argv[1], "--shutdown-apply") == 0 || strcmp(argv[1], "--shutdown-restore") == 0 ||
+            strcmp(argv[1], "--wallpaper-apply") == 0 || strcmp(argv[1], "--wallpaper-restore") == 0) {
+            return hk_anim_main(argc, argv);
+        }
+    }
+
     const char *bind_ip = "0.0.0.0";
     g_argv = argv;
     for (int i = 1; i < argc; ++i) {
@@ -1683,12 +2137,20 @@ int main(int argc, char **argv) {
     hkd_log("listening on %s:%d protocol=HKTP/1 root=%s ctl_fifo=%d",
             bind_ip, g_port, g_root, g_ctl_fd);
 
+    /* Re-apply persisted shutdown.h264 bind-mount & launch active non-stock theme asynchronously */
+    (void)hk_anim_restore_boot_mounts(g_root);
+    ensure_theme_running(0);
+
     struct timespec boot_ts;
     clock_gettime(CLOCK_MONOTONIC, &boot_ts);
     int prewarm_done = 0;
 
     for (;;) {
         reap_children();
+        if (g_theme_respawn_at_ms != 0 && hk_monotonic_ms() >= g_theme_respawn_at_ms) {
+            g_theme_respawn_at_ms = 0;
+            ensure_theme_running(1);
+        }
         if (!prewarm_done) {
             struct timespec now_ts;
             clock_gettime(CLOCK_MONOTONIC, &now_ts);

@@ -596,11 +596,7 @@ static inline void hk_ecu_cal_sanitize(HkEcuCalConfig *c)
 {
     if (!c) return;
     c->magic = HK_VCAL_MAGIC;
-#ifdef HK_PUBLIC_V1_DEFAULTS
     if (c->preset > HK_CAL_CUSTOM) c->preset = HK_CAL_STOCK_1X;
-#else
-    if (c->preset > HK_CAL_CUSTOM) c->preset = HK_CAL_APT_DUAL;
-#endif
     if (c->curr_mode > HK_CURR_BUS_ONLY) c->curr_mode = HK_CURR_AUTO_PV;
     c->pwr_gain_low = hk_ecu_clampf(c->pwr_gain_low, 0.050f, 3.000f);
     c->pwr_knee_kw = hk_ecu_clampf(c->pwr_knee_kw, 0.0f, 80.0f);
@@ -612,11 +608,7 @@ static inline void hk_ecu_cal_sanitize(HkEcuCalConfig *c)
     c->speed_scale = hk_ecu_clampf(c->speed_scale, 0.500f, 1.500f);
 }
 
-#ifdef HK_PUBLIC_V1_DEFAULTS
 static inline bool hk_ecu_cal_load_nand(HkEcuCalConfig *c, uint8_t missing_default = HK_CAL_STOCK_1X)
-#else
-static inline bool hk_ecu_cal_load_nand(HkEcuCalConfig *c, uint8_t missing_default = HK_CAL_APT_DUAL)
-#endif
 {
     if (!c) return false;
     HkEcuCalConfig out;
@@ -630,7 +622,6 @@ static inline bool hk_ecu_cal_load_nand(HkEcuCalConfig *c, uint8_t missing_defau
         if (n > 0) {
             buf[n] = '\0';
             bool magic_ok = false;
-    uint32_t axis_ver = 0;
             bool parse_ok = true;
             char *line = buf;
             while (*line) {
@@ -838,7 +829,6 @@ static inline bool hk_guard_parse_text(const char *buf, HkGuardConfig *out)
     HkGuardConfig tmp;
     hk_guard_default(&tmp);
     bool magic_ok = false;
-    uint32_t axis_ver = 0;
     char *copy = strdup(buf);
     if (!copy) return false;
     char *line = copy;

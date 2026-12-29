@@ -767,7 +767,7 @@ inline void paintAndroidTvSettingsList(QPainter &p,
     const uint32_t hits  = vehSnap ? vehSnap->charge_guard_hits : 0u;
 
     struct RowSpec { QString title; QString sub; bool isToggle; bool checked; };
-    RowSpec rows[4];
+    RowSpec rows[5];
 
     rows[0].title    = QString::fromUtf8("IMU 水平零点校准");
     rows[0].sub      = imuCalibrating
@@ -802,12 +802,17 @@ inline void paintAndroidTvSettingsList(QPainter &p,
     rows[3].isToggle = false;
     rows[3].checked  = false;
 
+    rows[4].title    = QString::fromUtf8("重启仪表界面立即生效");
+    rows[4].sub      = QString::fromUtf8("仅 P 挡静止可用 · 免熄火热重载桥接库");
+    rows[4].isToggle = false;
+    rows[4].checked  = false;
+
     const QFont titleF = pxFont(fontFamily, 16, true);
     const QFont subF   = pxFont(fontFamily, 12, false);
     const QFontMetrics subFm(subF);
 
-    for (int i = 0; i < 4; ++i) {
-        const QRect rowRc(kCenterX + 12, 54 + i * 68, kCenterW - 24, 60);
+    for (int i = 0; i < 5; ++i) {
+        const QRect rowRc(kCenterX + 12, 52 + i * 64, kCenterW - 24, 58);
         const bool sel = showSelection && (i == selectedRow);
         const bool pri = sel && listHasFocus;
 

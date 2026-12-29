@@ -12,7 +12,11 @@
 ├── inbox/<id>-<version>.hkp
 ├── tmp/
 ├── apps.json
+├── themes.json              # 0.10.0+ 系统级全局主题注册表
+├── theme.cfg                # 0.10.0+ 当前激活主题 ID（stock = 原厂）
+├── backup/                  # 0.10.0+ 首次原厂 anm_logo.orig 与壁纸备份
 ├── runtime.version          # 0.6.2+ 框架热更新目标版本
+├── themes/<id>/             # 0.10.0+ 全局主题目录（home/、wallpaper/、anim/）
 └── apps/<id>/<version>/
     ├── manifest.json
     ├── bin/<entry>
@@ -28,13 +32,13 @@
 | 字段 | 约束 |
 |---|---|
 | `schema` | 整数 `1` |
-| `id` | `[A-Za-z0-9][A-Za-z0-9-]{1,31}`，与包文件名/目录一致 |
+| `id` | `[A-Za-z0-9][A-Za-z0-9-]{1,31}`（`kind="theme"` 允许反向域名点号 `[A-Za-z0-9][A-Za-z0-9._-]{1,47}`），与包文件名/目录一致 |
 | `name` | 1–24 个 Unicode 字符 |
 | `version` | 三段无前导零 SemVer，与文件名一致 |
-| `category` | `connect` / `device` / `tools` / `system` |
-| `kind` | `process`（普通应用）或 `runtime`（仅 `id="harukaze-runtime"` 的框架热更新） |
+| `category` | `connect` / `device` / `tools` / `system` / `themes` |
+| `kind` | `process`（普通应用）、`runtime`（仅 `id="harukaze-runtime"` 的框架热更新）或 `theme`（0.10.0+ 系统级全局主题） |
 | `description` | 可选，最多 120 个 Unicode 字符 |
-| `exec` | `process` 必填：`bin/` 下的包内相对路径，并出现在 `files`；`runtime` 必须省略 |
+| `exec` | `process` 必填：`bin/` 下的包内相对路径，并出现在 `files`；`runtime` / `theme` 必须省略 |
 | `files` | 非空数组；每项 `{path,size,sha256}`，SHA-256 为 64 位小写十六进制 |
 | `icon` | 可选；包内相对路径，推荐 `res/icon.png` |
 | `video_aperture` | 可选布尔；`true` 时宿主注入 `HK_VIDEO_APERTURE=1` 并接受 HKFB 开洞帧（硬解视频平面透出 1024×456 安全区）；缺省 `false`。ZeeLink 为历史兼容不声明也开洞 |
@@ -75,7 +79,8 @@
 3. `hk-install` 在短文件名 YAFFS2 暂存目录完成解析/校验，发布完整版本目录，再通过 `apps.json` 的原子 rename 提交；提交成功后只保留本次版本目录，删除同一 `id` 下的其他旧版本目录、残留/隐藏文件及符号链接。旧版本清理失败只输出警告，不回滚已提交的新版本。
 4. 默认拒绝降级；`--force` 仅由受信服务端管理操作调用。GUI 中长按 Set 可发起同版本重装、停止进程、卸载或清理 inbox 文件。
 5. 卸载先从清单移除，再回收版本目录；已启动进程先停止并确认退出。失败时不得删除正在使用的版本。
-6. 框架热更新包使用 `kind="runtime"` / `id="harukaze-runtime"`，只允许 `lib/libharukaze.so`、`bin/hk-install`、`bin/hkd`、`res/icon.png` 四个路径；必须包含 `lib/libharukaze.so`。由 0.6.2+ 的 `hk-install` 原子替换 userdata 运行时文件，写入 `runtime.version` 与 `/tmp/hk-reboot.flag`，拒绝降级和同版本重装（除非 `--force`）。正在运行的 Launcher 仍使用旧映射，须重启仪表后生效。旧安装器不识别该 kind，需先通过可信通道替换 `hk-install`；完整步骤见 [运行时热更新](RUNTIME-UPDATE.md)。
+6. 框架热更新包使用 `kind="runtime"` / `id="harukaze-runtime"`，兼容存量白名单（`lib/libharukaze.so`、`bin/hk-install`、`bin/hkd`、`res/icon.png`），0.10.0+ 同时前向放行 `bin/hk-theme`、`bin/hk-anim-apply`；必须包含 `lib/libharukaze.so`。升级时若 `libharukaze.so` SHA-256 未变则走**级别 1 热重载**（跳过重写 `.so`，`hkd` 优雅重启子进程后原地 `execv`，`<0.5 s` 不重启 Launcher）；若 `.so` 变化则原子替换磁盘 `.so` 并支持在 P 挡且车速为 0 时经**级别 2 软重启**（`hkd` 仅结束 `Launcher` 由系统 `init` 自动拉起）免熄火生效；完整步骤见 [运行时热更新](RUNTIME-UPDATE.md)。
+7. 系统级全局主题包使用 `kind="theme"`，内含 `theme.json`（支持 `schema: 2`、`fps60`）及可选 `home/layout.json`（或 `home/bin/<exec>`）、自定义分区图标 `home/icons/*.png`、字体 `home/*.ttf`、`wallpaper/home_bg.png`、`anim/boot.mkv`（`1024×600 @60fps`、`High@3.2`、无音频、`<=56,272 B`）、`anim/shutdown.h264`（`1024×600` Annex-B `IPPP` 零 B 帧）。安装时须通过安全门禁（声明式主页布局必须包含可见、不越界、未遮挡且 `>=48 px` 的 `speed.kmh` 与 `drive.gear`；启用 `keep_on_tabs` 时 `speed.kmh` 必须覆盖全部 6 个主页分区）。`tab_rail` 与 `visible_tabs` 允许主题完全自绘 6 分区图标与各分区版面（原厂仍保留按键循环、二级页进入与强干扰场景接管）。卸载可通过 `hk-install --uninstall-theme <id>` 或 `hk-shell`「主题」分类执行（若为当前激活主题则自动先退回 `stock`）。`STATUS 0x10000011` 响应在保持原有字段兼容的基础上追加 `active_theme` 与 `themes` 列表。完整设计规范与字段表见 [系统级全局主题设计与开发指南](THEME-DEV-GUIDE.md)。
 
 ## 6. 许可与安全
 

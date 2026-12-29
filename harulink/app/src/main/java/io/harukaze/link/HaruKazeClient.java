@@ -17,6 +17,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -69,7 +70,10 @@ public final class HaruKazeClient {
     private static final String RUNTIME_LIB = "lib/libharukaze.so";
     private static final String RUNTIME_INSTALLER = "bin/hk-install";
     private static final String RUNTIME_HKD = "bin/hkd";
+    private static final String RUNTIME_THEME = "bin/hk-theme";
+    private static final String RUNTIME_ANIM = "bin/hk-anim-apply";
     private static final String RUNTIME_ICON = "res/icon.png";
+    private static final String THEME_CONFIG_FILE = "theme.json";
     private static final int MAX_MANIFEST_BYTES = 64 * 1024;
     private static final int ELF_SAMPLE_BYTES = 64 * 1024;
     private static final String ARMHF_INTERPRETER = "/lib/ld-linux-armhf.so.3";
@@ -173,24 +177,67 @@ public final class HaruKazeClient {
         }
     }
 
+    public static final class InstalledTheme {
+        public final String id;
+        public final String name;
+        public final String version;
+        public final String description;
+        public final boolean hasHome;
+        public final boolean hasWallpaper;
+        public final boolean hasBootAnim;
+        public final boolean hasShutdownAnim;
+
+        public InstalledTheme(String id, String name, String version, String description,
+                              boolean hasHome, boolean hasWallpaper,
+                              boolean hasBootAnim, boolean hasShutdownAnim) {
+            this.id = id;
+            this.name = name;
+            this.version = version;
+            this.description = description == null ? "" : description;
+            this.hasHome = hasHome;
+            this.hasWallpaper = hasWallpaper;
+            this.hasBootAnim = hasBootAnim;
+            this.hasShutdownAnim = hasShutdownAnim;
+        }
+    }
+
     public static final class Status {
         public final String version;
+        public final String runtimeVersion;
         public final int port;
         public final long totalBytes;
         public final long usedBytes;
         public final long availBytes;
         public final List<String> inboxFiles;
         public final List<InstalledApp> apps;
+        public final String activeTheme;
+        public final List<InstalledTheme> themes;
 
         public Status(String version, int port, long totalBytes, long usedBytes, long availBytes,
                       List<String> inboxFiles, List<InstalledApp> apps) {
+            this(version, "", port, totalBytes, usedBytes, availBytes, inboxFiles, apps,
+                    "stock", Collections.emptyList());
+        }
+
+        public Status(String version, String runtimeVersion, int port, long totalBytes, long usedBytes,
+                      long availBytes, List<String> inboxFiles, List<InstalledApp> apps) {
+            this(version, runtimeVersion, port, totalBytes, usedBytes, availBytes, inboxFiles, apps,
+                    "stock", Collections.emptyList());
+        }
+
+        public Status(String version, String runtimeVersion, int port, long totalBytes, long usedBytes,
+                      long availBytes, List<String> inboxFiles, List<InstalledApp> apps,
+                      String activeTheme, List<InstalledTheme> themes) {
             this.version = version;
+            this.runtimeVersion = runtimeVersion == null ? "" : runtimeVersion;
             this.port = port;
             this.totalBytes = totalBytes;
             this.usedBytes = usedBytes;
             this.availBytes = availBytes;
             this.inboxFiles = inboxFiles;
             this.apps = apps;
+            this.activeTheme = (activeTheme == null || activeTheme.isEmpty()) ? "stock" : activeTheme;
+            this.themes = themes == null ? Collections.emptyList() : themes;
         }
     }
 
@@ -275,10 +322,12 @@ public final class HaruKazeClient {
     private static boolean isProtectedPath(String path) {
         int slash = path.indexOf('/');
         String root = slash < 0 ? path : path.substring(0, slash);
-        if (root.equals("bin") || root.equals("lib") || root.equals("run") || root.equals("apps")) {
+        if (root.equals("bin") || root.equals("lib") || root.equals("run")
+                || root.equals("apps") || root.equals("themes") || root.equals("backup")) {
             return true;
         }
         if (slash < 0 && (path.equals("libharukaze.so") || path.equals("apps.json")
+                || path.equals("themes.json") || path.equals("theme.cfg")
                 || path.equals("runtime.version"))) {
             return true;
         }
@@ -286,6 +335,15 @@ public final class HaruKazeClient {
             if (comp.startsWith(".")) return true;
         }
         return false;
+    }
+
+    public static boolean isValidAppId(String id) {
+        return id != null && id.matches("^[A-Za-z0-9][A-Za-z0-9-]{1,31}$");
+    }
+
+    public static boolean isValidThemeId(String id) {
+        return id != null && !"stock".equals(id) && !id.contains("..")
+                && id.matches("^[A-Za-z0-9][A-Za-z0-9._-]{1,46}$");
     }
 
     /**
@@ -387,7 +445,13 @@ public final class HaruKazeClient {
         String exec = jsonString(mjson, "exec");
         String description = jsonString(mjson, "description");
 
-        if (!id.matches("^[A-Za-z0-9][A-Za-z0-9-]{1,31}$")) {
+        boolean runtime = "runtime".equals(kind);
+        boolean process = "process".equals(kind);
+        boolean theme = "theme".equals(kind);
+        if (!runtime && !process && !theme) {
+            throw new IOException("manifest.json kind 必须为 process、runtime 或 theme（实际 " + kind + "）");
+        }
+        if (theme ? !isValidThemeId(id) : !isValidAppId(id)) {
             throw new IOException("manifest.json id 不合法：" + id);
         }
         if (!version.matches("^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)$")) {
@@ -399,16 +463,13 @@ public final class HaruKazeClient {
         if (description.length() > 120) {
             throw new IOException("manifest.json description 长度不能超过 120 字符");
         }
-        if (!("connect".equals(category) || "device".equals(category)
-                || "tools".equals(category) || "system".equals(category))) {
+        boolean catOk = "connect".equals(category) || "device".equals(category)
+                || "tools".equals(category) || "system".equals(category)
+                || (theme && "themes".equals(category));
+        if (!catOk) {
             throw new IOException("manifest.json category 不合法：" + category);
         }
 
-        boolean runtime = "runtime".equals(kind);
-        boolean process = "process".equals(kind);
-        if (!runtime && !process) {
-            throw new IOException("manifest.json kind 必须为 process 或 runtime（实际 " + kind + "）");
-        }
         if (runtime) {
             if (!RUNTIME_ID.equals(id)) {
                 throw new IOException("runtime 热更新包 id 必须为 " + RUNTIME_ID + "（实际 " + id + "）");
@@ -418,6 +479,10 @@ public final class HaruKazeClient {
             }
             if (!exec.isEmpty()) {
                 throw new IOException("runtime 热更新包不得声明 exec");
+            }
+        } else if (theme) {
+            if (!exec.isEmpty()) {
+                throw new IOException("theme 全局主题包不得声明 exec");
             }
         } else if (!exec.startsWith("bin/")) {
             throw new IOException("process 应用 exec 必须位于 bin/ 下：" + exec);
@@ -447,14 +512,19 @@ public final class HaruKazeClient {
             boolean hasLib = false;
             for (String path : wanted) {
                 if (!RUNTIME_LIB.equals(path) && !RUNTIME_INSTALLER.equals(path)
-                        && !RUNTIME_HKD.equals(path) && !RUNTIME_ICON.equals(path)) {
+                        && !RUNTIME_HKD.equals(path) && !RUNTIME_THEME.equals(path)
+                        && !RUNTIME_ANIM.equals(path) && !RUNTIME_ICON.equals(path)) {
                     throw new IOException("runtime 热更新包含非法路径：" + path
-                            + "（仅允许 lib/libharukaze.so、bin/hk-install、bin/hkd、res/icon.png）");
+                            + "（仅允许 lib/libharukaze.so、bin/hk-install、bin/hkd、bin/hk-theme、bin/hk-anim-apply、res/icon.png）");
                 }
                 hasLib |= RUNTIME_LIB.equals(path);
             }
             if (!hasLib) {
                 throw new IOException("runtime 热更新包必须包含 lib/libharukaze.so");
+            }
+        } else if (theme) {
+            if (!wanted.contains(THEME_CONFIG_FILE)) {
+                throw new IOException("theme 全局主题包必须包含 theme.json");
             }
         } else if (!wanted.contains(exec)) {
             throw new IOException("process 应用 exec 未出现在 files[]：" + exec);
@@ -475,12 +545,18 @@ public final class HaruKazeClient {
                 if (!isElf32Arm(e.head, 3)) {
                     throw new IOException("runtime 包 lib/libharukaze.so 不是 32-bit ARM ET_DYN 共享库");
                 }
-            } else if (runtime && (RUNTIME_INSTALLER.equals(f.path) || RUNTIME_HKD.equals(f.path))) {
+            } else if (runtime && (RUNTIME_INSTALLER.equals(f.path) || RUNTIME_HKD.equals(f.path)
+                    || RUNTIME_THEME.equals(f.path) || RUNTIME_ANIM.equals(f.path))) {
                 if (!isElf32Arm(e.head, 2) || !containsAscii(e.head, ARMHF_INTERPRETER)) {
                     throw new IOException("runtime 包 " + f.path + " 不是带 " + ARMHF_INTERPRETER
                             + " 解释器的 32-bit ARM 可执行文件");
                 }
-            } else if (!runtime && exec.equals(f.path)) {
+            } else if (theme && f.path.startsWith("home/bin/")) {
+                if (!isElf32Arm(e.head, 2) || !containsAscii(e.head, ARMHF_INTERPRETER)) {
+                    throw new IOException("theme 原生程序 " + f.path + " 不是带 " + ARMHF_INTERPRETER
+                            + " 解释器的 32-bit ARM 可执行文件");
+                }
+            } else if (process && exec.equals(f.path)) {
                 if (!isElf32Arm(e.head, 2) || !containsAscii(e.head, ARMHF_INTERPRETER)) {
                     throw new IOException("入口程序 " + exec + " 不是带 " + ARMHF_INTERPRETER
                             + " 解释器的 32-bit ARM 可执行文件");
@@ -504,14 +580,45 @@ public final class HaruKazeClient {
                 throw new IOException("车端返回状态异常 code=" + code + " rsp=" + rsp);
             }
             String ver = jsonString(rsp, "version");
+            String runtimeVer = sanitizeRuntimeVersion(jsonString(rsp, "runtime_version"));
+            if (runtimeVer.isEmpty()) {
+                runtimeVer = readRuntimeVersionFallback(s, deadlineAfter(RESPONSE_TIMEOUT_MS));
+            }
             int rport = (int) jsonLong(rsp, "port", port);
             long total = jsonLong(rsp, "total_bytes", 0);
             long used = jsonLong(rsp, "used_bytes", 0);
             long avail = jsonLong(rsp, "avail_bytes", 0);
             List<String> inbox = parseInboxArray(rsp);
             List<InstalledApp> apps = parseInstalledApps(rsp);
-            return new Status(ver.isEmpty() ? "0.6" : ver, rport, total, used, avail, inbox, apps);
+            String activeTheme = jsonString(rsp, "active_theme");
+            if (activeTheme.isEmpty()) activeTheme = "stock";
+            List<InstalledTheme> themes = parseInstalledThemes(rsp);
+            return new Status(ver.isEmpty() ? "0.6" : ver, runtimeVer, rport, total, used, avail,
+                    inbox, apps, activeTheme, themes);
         }
+    }
+
+    private static String readRuntimeVersionFallback(Socket s, long deadline) {
+        try {
+            byte[] req = "{\"path\":\"runtime.version\",\"offset\":0,\"max\":128}"
+                    .getBytes(StandardCharsets.UTF_8);
+            sendFrame(s, CHAN_CTRL, CMD_FILE_GET, req);
+            Map<String, String> ack = recvControlObject(s, CMD_FILE_GET, deadline);
+            if (!"\"1\"".equals(ack.get("code"))) return "";
+            long len = unsignedLongField(ack, "len");
+            if (len <= 0 || len > 128) return "";
+            byte[] data = recvFrame(s, CHAN_DATA, CMD_FILE_GET | RSP_MASK, 128, (int) len, deadline);
+            return sanitizeRuntimeVersion(new String(data, StandardCharsets.UTF_8));
+        } catch (IOException ignored) {
+            return "";
+        }
+    }
+
+    private static String sanitizeRuntimeVersion(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        if (t.isEmpty() || t.length() > 32 || !t.matches("[A-Za-z0-9._-]+")) return "";
+        return t;
     }
 
     /** 通过专有端口 10088 流式推送 .hkp 并触发车端原子校验安装。 */
@@ -525,7 +632,9 @@ public final class HaruKazeClient {
             log.line("  远端包名: " + info.remoteFileName + " · " + info.fileSize + " B");
             log.line("  SHA-256 : " + info.sha256Hex.substring(0, 16) + "…" + info.sha256Hex.substring(48));
             if ("runtime".equals(info.kind)) {
-                log.line("  ★ 框架热更新：车端须为 hk-install ≥0.6.2；安装后重启仪表生效。");
+                log.line("  ★ 框架热更新：车端须为 hk-install ≥0.6.2；纯进程外热重载免重启。");
+            } else if ("theme".equals(info.kind)) {
+                log.line("  ★ 系统主题：安装后可在仪表 HaruKaze「主题」分类中应用。");
             }
         }
 
@@ -598,13 +707,27 @@ public final class HaruKazeClient {
         }
     }
 
-    /** 通过专有端口 10088 远程卸载已安装的 HaruKaze 应用。 */
+    /** 通过专有端口 10088 远程卸载已安装的 HaruKaze 应用或主题。 */
     public static String uninstallApp(String host, int port, String appId, Signer signer, Log log) throws IOException {
-        if (appId == null || !appId.matches("^[A-Za-z0-9][A-Za-z0-9-]{1,31}$")) {
-            throw new IOException("无效的应用 ID：" + appId);
+        boolean dotted = appId != null && appId.indexOf('.') >= 0;
+        return uninstall(host, port, appId, dotted ? "theme" : null, signer, log);
+    }
+
+    /** 通过专有端口 10088 远程卸载已安装的系统级全局主题。 */
+    public static String uninstallTheme(String host, int port, String themeId, Signer signer, Log log) throws IOException {
+        return uninstall(host, port, themeId, "theme", signer, log);
+    }
+
+    /** 统一卸载入口；kind 为 "theme" 时走 --uninstall-theme（需车端 hkd ≥0.11.7）。 */
+    public static String uninstall(String host, int port, String id, String kind, Signer signer, Log log) throws IOException {
+        boolean isTheme = "theme".equals(kind);
+        if (isTheme ? !isValidThemeId(id) : !isValidAppId(id)) {
+            throw new IOException((isTheme ? "无效的主题 ID：" : "无效的应用 ID：") + id);
         }
         try (Socket s = openAuthenticatedSocket(host, port, signer)) {
-            String payload = "{\"appId\":\"" + escapeJson(appId) + "\"}";
+            String payload = isTheme
+                    ? ("{\"appId\":\"" + escapeJson(id) + "\",\"kind\":\"theme\"}")
+                    : ("{\"appId\":\"" + escapeJson(id) + "\"}");
             sendFrame(s, CHAN_CTRL, CMD_UNINSTALL, payload.getBytes(StandardCharsets.UTF_8));
             String rsp = recvRspJson(s, CMD_UNINSTALL);
             String code = jsonString(rsp, "code");
@@ -612,7 +735,7 @@ public final class HaruKazeClient {
                 throw new IOException("卸载失败（code=" + code + "）：" + jsonString(rsp, "msg"));
             }
             String detail = jsonString(rsp, "detail");
-            if (log != null) log.line("✓ 远端卸载完成：" + (detail.isEmpty() ? appId : detail));
+            if (log != null) log.line("✓ 远端卸载完成：" + (detail.isEmpty() ? id : detail));
             return detail;
         }
     }
@@ -1317,6 +1440,34 @@ public final class HaruKazeClient {
             } else if (c == ']' && depth == 0) {
                 break;
             }
+        }
+        return out;
+    }
+
+    private static List<InstalledTheme> parseInstalledThemes(String json) {
+        List<InstalledTheme> out = new ArrayList<>();
+        if (json == null || json.isEmpty()) return out;
+        try {
+            JSONObject root = new JSONObject(json);
+            JSONArray arr = root.optJSONArray("themes");
+            if (arr == null) return out;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject obj = arr.optJSONObject(i);
+                if (obj == null) continue;
+                String id = obj.optString("id", "").trim();
+                if (id.isEmpty()) continue;
+                out.add(new InstalledTheme(
+                        id,
+                        obj.optString("name", id),
+                        obj.optString("version", ""),
+                        obj.optString("description", ""),
+                        obj.optBoolean("has_home", false),
+                        obj.optBoolean("has_wallpaper", false),
+                        obj.optBoolean("has_boot_anim", false),
+                        obj.optBoolean("has_shutdown_anim", false)));
+            }
+        } catch (JSONException ignored) {
+            return out;
         }
         return out;
     }

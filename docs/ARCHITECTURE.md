@@ -1,5 +1,6 @@
 # HaruKaze · AE5i 仪表应用启动台架构
 
+> **2026-12-29 · 系统级全局主题架构（原生场景替换 + 60 Hz 高刷 + 分区图标/版面自绘）**。`DashTheme01` 主页通过独立 `themeScene_`（`view_->setScene(themeScene_)`）隔离原厂收放车动画与旧车速数字；Layer 2 迁移真实告警图标（`origZ == 0.0 && <= 56×56`）并三重钉死模式图标（`mode_pinned`），进出二级页采用 `pause_only` 避免闪回。`/tmp/hk-theme.fb` 为 `4,915,216 B` 双槽无锁 ping-pong 缓冲，`hkd --theme` 按单调时钟 `16 ms`（60 Hz）调度并在静止 10 拍后降回 `100 ms`，桥端间隔 `<= 20 ms` 时切换 `Qt::PreciseTimer`。主题可完全自绘 `tab_rail` 分区图标、滑动胶囊与 `visible_tabs`/`visible_groups` 分区版面（或 `home_mode: "elf"`），并可配置 `intro_anim` 启动扫表衔接末帧对齐的 `boot.mkv` / `IPPP` `shutdown.h264`（离 P 档或车速 `>= 0.5 km/h` 立即中断）。详见 [THEME-DEV-GUIDE.md](THEME-DEV-GUIDE.md)。
 > **v1.0 · 2026-12-08 · 阶段性验收**。HaruKaze 独立于 KitaKaze；在原 Launcher 的「设置」下方增加独立 Tab，保留其余原厂功能。F24 + 插件 v0.6、多级交互、HKP 安装管理、专有 `HKTP/1` 推包、JeeTerm v2.19 互联已经通过手工验收和两轮 headless QEMU；没有构建可刷写 OTA 包，也没有声称实车刷写验证。当前 v1.0 盘与归档索引见 [V1.0-RELEASE.md](V1.0-RELEASE.md) 和 [ARCHIVE-MAP.md](ARCHIVE-MAP.md)。独立 GUI HKP 是 v1.0 之后的下一阶段，见 [apps/gui-sysinfo/README.md](../apps/gui-sysinfo/README.md)。
 > 2026-12-04：P0 ③「独立 Tab 可新增」已由**补丁原型**在官方 1.01.15 仿真底座上验证（工具栏第 6 个 Tab，D,D,S 打开独立页面，B 返回；页面为原厂 `SystemUpgrade` 外壳，未加载 Activity，接入活动栈未做）。见 [研究 112](research/112-HaruKaze入口Tab仿真验证.md)。
 > 2026-12-04：**端到端仿真通过**——入口 Tab → 从 userdata 加载 HaruKaze 插件（F22 `QLibrary::resolve` 钩子）→ 页面内启动实验性 hkp（`hk-install` 提交，探针 fork/exec 退出 0）→ B 回仪表。spapp 内带开机自举（仿真器不回写 userdata 到 .spvd；2026-12-05 起统一前端另有持久化实例，本流程未改用）。未验证：有界面 App、颜色文字缺陷（黑/灰不显示）、真实设备。见 [研究 116](research/116-HaruKaze端到端仿真验证.md)。
@@ -102,6 +103,6 @@ P0 的 Qt / Activity 与 Tab 取证可并行。最小入口优先使用官方底
 
 ## 6. 证据索引
 
-- [应用包规范](HKP-SPEC.md) · [活动框架静态取证](research/111-HaruKaze-Activity框架静态取证.md) · [按键路由与界面形态决策](research/117-HaruKaze按键被顶掉根因与界面形态决策.md)
+- [应用包规范](HKP-SPEC.md) · [系统级全局主题设计与开发指南](THEME-DEV-GUIDE.md) · [活动框架静态取证](research/111-HaruKaze-Activity框架静态取证.md) · [按键路由与界面形态决策](research/117-HaruKaze按键被顶掉根因与界面形态决策.md)
 - [AE5i v24.5 构建报告](../../dist/flashpack/v24.5-release/README.md) · [AE5i SSH 取证](../../archive/research/firmware-production/91-AE5i-v240固件内嵌SSH可行性与产包.md)
 - [KitaKaze 对照方案](../../KitaKaze/DESIGN.md) · [Habe 协议矩阵](../habe-native/docs/PROTOCOL-MATRIX.md)

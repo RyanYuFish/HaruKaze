@@ -1,0 +1,458 @@
+{
+  "schema": 2,
+  "canvas_h": 600,
+  "background": "#000000",
+  "background_image": "wallpaper/home_bg.png",
+  "digit_font": "home/speed_digits.ttf",
+  "top_fade_px": 0,
+  "bottom_fade_px": 0,
+  "keep_on_tabs": true,
+  "custom_tab_bar": true,
+  "intro_anim": {
+    "enabled": true,
+    "duration_ms": 1150,
+    "sweep_speed": true,
+    "sweep_speed_max": 188,
+    "sweep_power": true,
+    "sweep_lean": true
+  },
+  "status_layer": {
+    "battery": "native",
+    "weather": "native",
+    "clock": "native",
+    "mode": "native",
+    "ready": "native",
+    "cruise": "native",
+    "gear": "theme",
+    "radar": "theme"
+  },
+  "cards": [
+    { "x": 108, "y": 276, "w": 342, "h": 236, "radius": 16, "color": "#E6050D11", "border_color": "#265260", "visible_tabs": ["cast"] },
+    { "x": 108, "y": 276, "w": 342, "h": 236, "radius": 16, "color": "#E6050D11", "border_color": "#265260", "visible_tabs": ["phone"] },
+    { "x": 108, "y": 276, "w": 342, "h": 236, "radius": 16, "color": "#E6050D11", "border_color": "#265260", "visible_tabs": ["music"] },
+    { "x": 108, "y": 276, "w": 342, "h": 236, "radius": 16, "color": "#E6050D11", "border_color": "#265260", "visible_tabs": ["settings"] },
+    { "x": 108, "y": 276, "w": 342, "h": 236, "radius": 16, "color": "#E6050D11", "border_color": "#265260", "visible_tabs": ["harukaze"] }
+  ],
+  "widgets": [
+    {
+      "id": "bottom_shelf",
+      "type": "image",
+      "src": "home/bottom_shelf.png",
+      "visible_tabs": ["home"],
+      "x": 74, "y": 424, "w": 946, "h": 100,
+      "color": "#FFFFFFFF"
+    },
+    { "id": "dot_g0_0", "type": "card", "visible_tabs": ["home"], "visible_groups": [0], "x": 982, "y": 510, "w": 6, "h": 6, "radius": 3, "color": "#00D4FF" },
+    { "id": "dot_g0_1", "type": "card", "visible_tabs": ["home"], "visible_groups": [0], "x": 994, "y": 510, "w": 6, "h": 6, "radius": 3, "color": "#3B5862" },
+    { "id": "dot_g0_2", "type": "card", "visible_tabs": ["home"], "visible_groups": [0], "x": 1006, "y": 510, "w": 6, "h": 6, "radius": 3, "color": "#3B5862" },
+    { "id": "dot_g1_0", "type": "card", "visible_tabs": ["home"], "visible_groups": [1], "x": 982, "y": 510, "w": 6, "h": 6, "radius": 3, "color": "#3B5862" },
+    { "id": "dot_g1_1", "type": "card", "visible_tabs": ["home"], "visible_groups": [1], "x": 994, "y": 510, "w": 6, "h": 6, "radius": 3, "color": "#00D4FF" },
+    { "id": "dot_g1_2", "type": "card", "visible_tabs": ["home"], "visible_groups": [1], "x": 1006, "y": 510, "w": 6, "h": 6, "radius": 3, "color": "#3B5862" },
+    { "id": "dot_g2_0", "type": "card", "visible_tabs": ["home"], "visible_groups": [2], "x": 982, "y": 510, "w": 6, "h": 6, "radius": 3, "color": "#3B5862" },
+    { "id": "dot_g2_1", "type": "card", "visible_tabs": ["home"], "visible_groups": [2], "x": 994, "y": 510, "w": 6, "h": 6, "radius": 3, "color": "#3B5862" },
+    { "id": "dot_g2_2", "type": "card", "visible_tabs": ["home"], "visible_groups": [2], "x": 1006, "y": 510, "w": 6, "h": 6, "radius": 3, "color": "#00D4FF" },
+
+    {
+      "id": "tick_m2", "type": "text", "label": "-2", "font": "digit",
+      "x": 114, "y": 140, "w": 44, "h": 22,
+      "font_size": 16, "align": "right", "color": "#00E5A0"
+    },
+    {
+      "id": "tick_0", "type": "text", "label": "0", "font": "digit",
+      "x": 240, "y": 66, "w": 36, "h": 24,
+      "font_size": 18, "align": "center", "color": "#EEF8FC"
+    },
+    {
+      "id": "tick_2", "type": "text", "label": "2", "font": "digit",
+      "x": 342, "y": 66, "w": 36, "h": 24,
+      "font_size": 18, "align": "center", "color": "#C6DCE4"
+    },
+    {
+      "id": "tick_4", "type": "text", "label": "4", "font": "digit",
+      "x": 444, "y": 66, "w": 36, "h": 24,
+      "font_size": 18, "align": "center", "color": "#C6DCE4"
+    },
+    {
+      "id": "tick_6", "type": "text", "label": "6", "font": "digit",
+      "x": 546, "y": 66, "w": 36, "h": 24,
+      "font_size": 18, "align": "center", "color": "#C6DCE4"
+    },
+    {
+      "id": "tick_8", "type": "text", "label": "8", "font": "digit",
+      "x": 649, "y": 66, "w": 36, "h": 24,
+      "font_size": 18, "align": "center", "color": "#C6DCE4"
+    },
+    {
+      "id": "tick_10", "type": "text", "label": "10", "font": "digit",
+      "x": 747, "y": 66, "w": 44, "h": 24,
+      "font_size": 18, "align": "center", "color": "#C6DCE4"
+    },
+    {
+      "id": "tick_12", "type": "text", "label": "12", "font": "digit",
+      "x": 849, "y": 66, "w": 44, "h": 24,
+      "font_size": 18, "align": "center", "color": "#FF2E40"
+    },
+    {
+      "id": "tick_15", "type": "text", "label": "15", "font": "digit",
+      "x": 974, "y": 66, "w": 46, "h": 24,
+      "font_size": 18, "align": "right", "color": "#FF2E40"
+    },
+    {
+      "id": "lbl_kw_unit", "type": "text", "label": "×1 kW", "font": "digit",
+      "x": 920, "y": 154, "w": 96, "h": 22,
+      "font_size": 14, "align": "right", "color": "#9CBBC6"
+    },
+
+    {
+      "id": "ic_lean",
+      "type": "image",
+      "src": "home/icons/ic_lean.png",
+      "tint": true,
+      "visible_tabs": ["home"],
+      "x": 186, "y": 268, "w": 30, "h": 30,
+      "color": "#FFDCEEF5"
+    },
+    {
+      "id": "ic_gforce",
+      "type": "image",
+      "src": "home/icons/ic_gforce.png",
+      "tint": true,
+      "visible_tabs": ["home"],
+      "x": 140, "y": 326, "w": 30, "h": 30,
+      "color": "#FF00E5A0"
+    },
+
+    {
+      "id": "tab_cast_icon", "type": "image", "src": "home/icons/tab_cast.png",
+      "visible_tabs": ["cast"], "x": 235, "y": 300, "w": 88, "h": 88, "color": "#FFFFFFFF"
+    },
+    {
+      "id": "tab_cast_title", "type": "text", "label": "手机投屏",
+      "visible_tabs": ["cast"], "x": 122, "y": 400, "w": 314, "h": 34,
+      "font_size": 26, "align": "center", "color": "#FFFFFF"
+    },
+
+    {
+      "id": "tab_phone_icon", "type": "image", "src": "home/icons/tab_phone.png",
+      "visible_tabs": ["phone"], "x": 235, "y": 300, "w": 88, "h": 88, "color": "#FFFFFFFF"
+    },
+    {
+      "id": "tab_phone_title", "type": "text", "label": "通话记录",
+      "visible_tabs": ["phone"], "x": 122, "y": 400, "w": 314, "h": 34,
+      "font_size": 26, "align": "center", "color": "#FFFFFF"
+    },
+
+    {
+      "id": "tab_music_icon", "type": "image", "src": "home/icons/tab_music.png",
+      "visible_tabs": ["music"], "x": 235, "y": 300, "w": 88, "h": 88, "color": "#FFFFFFFF"
+    },
+    {
+      "id": "tab_music_hint", "type": "text", "label": "按「SET」进入",
+      "visible_tabs": ["music"], "x": 122, "y": 446, "w": 314, "h": 26,
+      "font_size": 16, "align": "center", "color": "#8BB4C2"
+    },
+
+    {
+      "id": "tab_set_icon", "type": "image", "src": "home/icons/tab_settings.png",
+      "visible_tabs": ["settings"], "x": 235, "y": 300, "w": 88, "h": 88, "color": "#FFFFFFFF"
+    },
+    {
+      "id": "tab_set_title", "type": "text", "label": "设置",
+      "visible_tabs": ["settings"], "x": 122, "y": 400, "w": 314, "h": 34,
+      "font_size": 26, "align": "center", "color": "#FFFFFF"
+    },
+    {
+      "id": "tab_set_hint", "type": "text", "label": "按「SET」进入",
+      "visible_tabs": ["settings"], "x": 122, "y": 446, "w": 314, "h": 26,
+      "font_size": 16, "align": "center", "color": "#8BB4C2"
+    },
+
+    {
+      "id": "tab_hk_icon", "type": "image", "src": "home/icons/tab_harukaze.png",
+      "visible_tabs": ["harukaze"], "x": 235, "y": 300, "w": 88, "h": 88, "color": "#FFFFFFFF"
+    },
+    {
+      "id": "tab_hk_title", "type": "text", "label": "HaruKaze",
+      "visible_tabs": ["harukaze"], "x": 122, "y": 400, "w": 314, "h": 34,
+      "font_size": 26, "align": "center", "color": "#00D4FF"
+    },
+    {
+      "id": "tab_hk_hint", "type": "text", "label": "按「SET」进入",
+      "visible_tabs": ["harukaze"], "x": 122, "y": 446, "w": 314, "h": 26,
+      "font_size": 16, "align": "center", "color": "#8BB4C2"
+    },
+
+    {
+      "id": "left_tabs",
+      "type": "tab_rail",
+      "orientation": "v",
+      "x": 8, "y": 176, "w": 56, "h": 276,
+      "slot_size": 46,
+      "slide_ms": 140,
+      "show_labels": false,
+      "icon_size": 26,
+      "label_size": 11,
+      "radius": 12,
+      "color": "#00D4FF",
+      "color_neg": "#7B8E98",
+      "bg_color": "#880B242E",
+      "border_color": "#CC00D4FF",
+      "rail_bg": "#00000000",
+      "icons": {
+        "cast": "home/icons/rail_cast.png",
+        "phone": "home/icons/rail_phone.png",
+        "music": "home/icons/rail_music.png",
+        "home": "home/icons/rail_home.png",
+        "settings": "home/icons/rail_settings.png",
+        "harukaze": "home/icons/rail_harukaze.png"
+      },
+      "icons_active": {
+        "cast": "home/icons/rail_cast_active.png",
+        "phone": "home/icons/rail_phone_active.png",
+        "music": "home/icons/rail_music_active.png",
+        "home": "home/icons/rail_home_active.png",
+        "settings": "home/icons/rail_settings_active.png",
+        "harukaze": "home/icons/rail_harukaze_active.png"
+      }
+    },
+
+    {
+      "id": "power_ribbon",
+      "type": "bar",
+      "bind": "battery.power_w",
+      "src": "home/power_ribbon.png",
+      "bidirectional": true, "peak_hold": false,
+      "x": 70, "y": 68, "w": 954, "h": 236,
+      "min": -4000, "zero": 0, "max": 15000, "zero_frac": 0.1971, "crit_val": 12000,
+      "color": "#029BB4", "color_neg": "#00E5A0", "color_crit": "#FF2438", "bg_color": "#00000000"
+    },
+    {
+      "id": "power_scale_overlay",
+      "type": "image",
+      "src": "home/power_scale.png",
+      "x": 70, "y": 68, "w": 954, "h": 236,
+      "color": "#FFFFFFFF"
+    },
+
+    {
+      "id": "lean_bar",
+      "type": "lean_gauge",
+      "style": "minimal_bar",
+      "font": "digit",
+      "bind": "drive.lean_deg",
+      "visible_tabs": ["home"],
+      "x": 224, "y": 270, "w": 234, "h": 28,
+      "font_size": 15,
+      "max": 60, "warn_deg": 35, "crit_deg": 45,
+      "color": "#00D4FF", "color_warn": "#FFB020", "color_crit": "#FF2438",
+      "bg_color": "#2A3D46"
+    },
+    {
+      "id": "g_bar",
+      "type": "g_ball",
+      "style": "minimal_bar",
+      "font": "digit",
+      "bind": "drive.combined_g",
+      "visible_tabs": ["home"],
+      "x": 178, "y": 328, "w": 234, "h": 28,
+      "font_size": 15,
+      "max_g": 1.0,
+      "color": "#00E5A0", "color_warn": "#FFB020", "color_crit": "#FF2438",
+      "bg_color": "#2A3D46"
+    },
+
+    {
+      "id": "speed_num",
+      "type": "text",
+      "bind": "speed.kmh",
+      "fmt": "%.0f",
+      "font": "digit",
+      "x": 468, "y": 186, "w": 452, "h": 166,
+      "font_size": 156, "align": "right", "color": "#FFFFFF",
+      "thresholds": [
+        { "min": 80, "color": "#FFB020" },
+        { "min": 110, "color": "#FF2438" }
+      ]
+    },
+    {
+      "id": "speed_unit",
+      "type": "text",
+      "label": "km/h",
+      "font": "digit",
+      "x": 818, "y": 354, "w": 100, "h": 28,
+      "font_size": 22, "align": "right", "color": "#B8D0DA"
+    },
+
+    {
+      "id": "gear_rail",
+      "type": "gear_rail",
+      "orientation": "v",
+      "font": "digit",
+      "x": 946, "y": 198, "w": 68, "h": 196,
+      "font_size": 42,
+      "color": "#00E5A0"
+    },
+
+    {
+      "id": "d0_c1", "type": "adaptive_slot",
+      "visible_tabs": ["home"], "visible_groups": [0],
+      "x": 86, "y": 434, "w": 212, "h": 56, "font_size": 26, "label_size": 13, "align": "center",
+      "candidates": [{ "bind": "tire.front_bar", "label": "前轮胎压", "fmt": "%.2f", "unit": " bar", "color": "#00E5A0" }]
+    },
+    {
+      "id": "d0_c1_sub", "type": "text", "bind": "tire.front_c",
+      "visible_tabs": ["home"], "visible_groups": [0],
+      "fmt": "%.0f", "suffix": "°C",
+      "x": 86, "y": 492, "w": 212, "h": 18, "font_size": 12, "align": "center", "color": "#89A8B5"
+    },
+    {
+      "id": "d0_c2", "type": "adaptive_slot",
+      "visible_tabs": ["home"], "visible_groups": [0],
+      "x": 322, "y": 434, "w": 212, "h": 56, "font_size": 26, "label_size": 13, "align": "center",
+      "candidates": [{ "bind": "tire.rear_bar", "label": "后轮胎压", "fmt": "%.2f", "unit": " bar", "color": "#00E5A0" }]
+    },
+    {
+      "id": "d0_c2_sub", "type": "text", "bind": "tire.rear_c",
+      "visible_tabs": ["home"], "visible_groups": [0],
+      "fmt": "%.0f", "suffix": "°C",
+      "x": 322, "y": 492, "w": 212, "h": 18, "font_size": 12, "align": "center", "color": "#89A8B5"
+    },
+    {
+      "id": "d0_c3", "type": "adaptive_slot",
+      "visible_tabs": ["home"], "visible_groups": [0],
+      "x": 559, "y": 434, "w": 212, "h": 56, "font_size": 26, "label_size": 13, "align": "center",
+      "candidates": [{ "bind": "battery.voltage_v", "label": "电池母线", "fmt": "%.1f", "unit": " V", "color": "#00D4FF" }]
+    },
+    {
+      "id": "d0_c3_sub", "type": "text", "bind": "battery.current_a",
+      "visible_tabs": ["home"], "visible_groups": [0],
+      "fmt": "%+.1f", "suffix": " A",
+      "x": 559, "y": 492, "w": 212, "h": 18, "font_size": 12, "align": "center", "color": "#89A8B5"
+    },
+    {
+      "id": "d0_c4", "type": "adaptive_slot",
+      "visible_tabs": ["home"], "visible_groups": [0],
+      "x": 796, "y": 434, "w": 212, "h": 56, "font_size": 26, "label_size": 13, "align": "center",
+      "candidates": [
+        { "bind": "battery.vdiff_mv", "label": "电芯压差", "fmt": "%.0f", "unit": " mV", "color": "#FFFFFF" },
+        { "bind": "ctrl.temp_c",      "label": "电控温度", "fmt": "%.0f", "unit": " °C", "color": "#FFB020" },
+        { "bind": "motor.temp_c",     "label": "电机温度", "fmt": "%.0f", "unit": " °C", "color": "#FFB020" },
+        { "bind": "trip.wh_per_km",   "label": "平均能耗", "fmt": "%.1f", "unit": " Wh/km", "color": "#00D4FF" }
+      ]
+    },
+    {
+      "id": "d0_c4_sub", "type": "text", "bind": "trip.regen_wh",
+      "visible_tabs": ["home"], "visible_groups": [0],
+      "fmt": "%.1f", "suffix": " Wh 回收",
+      "x": 796, "y": 492, "w": 212, "h": 18, "font_size": 12, "align": "center", "color": "#89A8B5"
+    },
+
+    {
+      "id": "d1_c1_l", "type": "text", "label": "总里程 ODO",
+      "visible_tabs": ["home"], "visible_groups": [1],
+      "x": 86, "y": 438, "w": 212, "h": 20, "font_size": 13, "align": "center", "color": "#95B4C2"
+    },
+    {
+      "id": "d1_c1", "type": "text", "bind": "trip.odo_km",
+      "visible_tabs": ["home"], "visible_groups": [1],
+      "x": 86, "y": 462, "w": 212, "h": 40, "font_size": 26, "align": "center", "color": "#FFFFFF"
+    },
+    {
+      "id": "d1_c2_l", "type": "text", "label": "今日里程",
+      "visible_tabs": ["home"], "visible_groups": [1],
+      "x": 322, "y": 438, "w": 212, "h": 20, "font_size": 13, "align": "center", "color": "#95B4C2"
+    },
+    {
+      "id": "d1_c2", "type": "text", "bind": "trip.today_km",
+      "visible_tabs": ["home"], "visible_groups": [1],
+      "x": 322, "y": 462, "w": 212, "h": 40, "font_size": 26, "align": "center", "color": "#00D4FF"
+    },
+    {
+      "id": "d1_c3_l", "type": "text", "label": "行驶时间",
+      "visible_tabs": ["home"], "visible_groups": [1],
+      "x": 559, "y": 438, "w": 212, "h": 20, "font_size": 13, "align": "center", "color": "#95B4C2"
+    },
+    {
+      "id": "d1_c3", "type": "text", "bind": "trip.today_time",
+      "visible_tabs": ["home"], "visible_groups": [1],
+      "x": 559, "y": 462, "w": 212, "h": 40, "font_size": 26, "align": "center", "color": "#FFFFFF"
+    },
+    {
+      "id": "d1_c4_l", "type": "text", "label": "动能回收",
+      "visible_tabs": ["home"], "visible_groups": [1],
+      "x": 796, "y": 438, "w": 212, "h": 20, "font_size": 13, "align": "center", "color": "#95B4C2"
+    },
+    {
+      "id": "d1_c4", "type": "text", "bind": "trip.regen_wh",
+      "visible_tabs": ["home"], "visible_groups": [1],
+      "fmt": "%.1f", "suffix": " Wh",
+      "x": 796, "y": 462, "w": 212, "h": 40, "font_size": 26, "align": "center", "color": "#00E5A0"
+    },
+
+    {
+      "id": "d2_c1_l", "type": "text", "label": "单次里程",
+      "visible_tabs": ["home"], "visible_groups": [2],
+      "x": 86, "y": 438, "w": 212, "h": 20, "font_size": 13, "align": "center", "color": "#95B4C2"
+    },
+    {
+      "id": "d2_c1", "type": "text", "bind": "trip.trip1_km",
+      "visible_tabs": ["home"], "visible_groups": [2],
+      "x": 86, "y": 462, "w": 212, "h": 40, "font_size": 26, "align": "center", "color": "#FFFFFF"
+    },
+    {
+      "id": "d2_c2_l", "type": "text", "label": "今日电耗",
+      "visible_tabs": ["home"], "visible_groups": [2],
+      "x": 322, "y": 438, "w": 212, "h": 20, "font_size": 13, "align": "center", "color": "#95B4C2"
+    },
+    {
+      "id": "d2_c2", "type": "text", "bind": "trip.today_kwh",
+      "visible_tabs": ["home"], "visible_groups": [2],
+      "x": 322, "y": 462, "w": 212, "h": 40, "font_size": 26, "align": "center", "color": "#FFB020"
+    },
+    {
+      "id": "d2_c3_l", "type": "text", "label": "平均能耗",
+      "visible_tabs": ["home"], "visible_groups": [2],
+      "x": 559, "y": 438, "w": 212, "h": 20, "font_size": 13, "align": "center", "color": "#95B4C2"
+    },
+    {
+      "id": "d2_c3", "type": "text", "bind": "trip.today_avg",
+      "visible_tabs": ["home"], "visible_groups": [2],
+      "x": 559, "y": 462, "w": 212, "h": 40, "font_size": 26, "align": "center", "color": "#00D4FF"
+    },
+    {
+      "id": "d2_c4_l", "type": "text", "label": "本次最高车速",
+      "visible_tabs": ["home"], "visible_groups": [2],
+      "x": 796, "y": 438, "w": 212, "h": 20, "font_size": 13, "align": "center", "color": "#95B4C2"
+    },
+    {
+      "id": "d2_c4", "type": "text", "bind": "trip.max_speed",
+      "visible_tabs": ["home"], "visible_groups": [2],
+      "fmt": "%.0f", "suffix": " km/h",
+      "x": 796, "y": 462, "w": 212, "h": 40, "font_size": 26, "align": "center", "color": "#00E5A0"
+    },
+
+    {
+      "id": "tab_cast_prompt", "type": "state_switch", "bind": "cast.status",
+      "visible_tabs": ["cast"], "x": 122, "y": 446, "w": 314, "h": 26,
+      "font_size": 16, "align": "center", "color": "#8BB4C2", "bg_color": "#00000000",
+      "cases": [
+        { "match": "CONNECTED", "text": "已连接 · 按「SET」进入", "color": "#00E5A0", "bg_color": "#00000000" },
+        { "match": "READY",     "text": "按「SET」进入",          "color": "#8BB4C2", "bg_color": "#00000000" }
+      ]
+    },
+    {
+      "id": "tab_phone_prompt", "type": "state_switch", "bind": "phone.status",
+      "visible_tabs": ["phone"], "x": 122, "y": 446, "w": 314, "h": 26,
+      "font_size": 16, "align": "center", "color": "#8BB4C2", "bg_color": "#00000000",
+      "cases": [
+        { "match": "CONNECTED",    "text": "按「SET」进入", "color": "#8BB4C2", "bg_color": "#00000000" },
+        { "match": "DISCONNECTED", "text": "请连接手机",    "color": "#FFB020", "bg_color": "#00000000" }
+      ]
+    },
+    {
+      "id": "tab_music_title", "type": "text", "bind": "music.title",
+      "visible_tabs": ["music"], "x": 122, "y": 400, "w": 314, "h": 34,
+      "font_size": 26, "align": "center", "color": "#FFFFFF"
+    }
+  ]
+}

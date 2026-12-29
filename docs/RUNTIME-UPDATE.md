@@ -1,6 +1,6 @@
-# HaruKaze 框架运行时热更新（0.6.2+，当前 0.7.10）
+# HaruKaze 框架运行时热更新（0.6.2+）
 
-> 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/harukaze_view.cpp` 的 `kRuntimeVersion` 定义。  
+> 适用范围：已植入 HaruKaze 的用户态运行时；版本由 `runtime/src/hk_shell.cpp` 的 `kRuntimeVersion` 定义。  
 > 不是 OTA，不写系统分区、MCU、CAN/485 或车控接口。
 
 ## 1. 产物与生成
@@ -14,19 +14,21 @@ python3 HaruKaze/runtime/tools/make-runtime-hkp.py
 
 | 文件 | 用途 |
 |---|---|
-| `HaruKaze/dist/koharu-e2e/libharukaze.so` | Qt 插件，含 `kRuntimeVersion`、`runtime.version` 与待重启提示逻辑 |
-| `HaruKaze/dist/koharu-e2e/hk-install` | 安装器，新增 `kind="runtime"` 分支、空间检查与原子替换 |
-| `HaruKaze/dist/runtime-update/harukaze-runtime-<version>.hkp` | 通过 HaruLink/JeeTerm 推送的框架热更新包；单独目录，避免改变唯一仿真盘 inbox |
+| `HaruKaze/dist/koharu-e2e/libharukaze.so` | 桥接插件（`Launcher` 进程内超薄视图与状态同步） |
+| `HaruKaze/dist/koharu-e2e/hk-install` | 安装器（含 `--shell` 宿主与主题安全校验） |
+| `HaruKaze/dist/koharu-e2e/hkd` | `10088` 守护进程、主题渲染引擎（`--theme`）与开机动画安全刷写器（`--anim-apply`） |
+| `HaruKaze/dist/runtime-update/harukaze-runtime-<version>.hkp` | 通过 HaruLink / SpeedHunter 推送的框架热更新包 |
 
-脚本从 `harukaze_view.cpp` 读取版本号，避免包与插件版本漂移。包内只有：
+脚本从 `hk_shell.cpp` 读取版本号，避免包与运行时版本漂移。包内保持三项核心文件以兼容存量白名单：
 
 ```text
 manifest.json
 bin/hk-install
+bin/hkd
 lib/libharukaze.so
 ```
 
-`manifest.json` 使用 `schema=1`、`id="harukaze-runtime"`、`kind="runtime"`、`category="system"`，不含 `exec`；`files[]` 的 size/SHA-256 由构建脚本自动计算。`hkd` 与本包无关，保持原版本。
+`manifest.json` 使用 `schema=1`、`id="harukaze-runtime"`、`kind="runtime"`、`category="system"`，不含 `exec`；`files[]` 的 size/SHA-256 由构建脚本自动计算。
 
 0.7.10 在启动 ZeeLink 前收紧当前用户所有的普通 `receiver.conf` 的权限，移除组和其他用户的访问权限。ZeeLink 0.6.26 会拒绝读取这些权限过宽的配置文件并报告 `CONFIG_REQUIRED`。保留配置内容与原有所有者权限，跳过符号链接。AE5i 日志未记录文件模式，尚待实车确认是否命中本次修复。
 

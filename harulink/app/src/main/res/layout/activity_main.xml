@@ -345,7 +345,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:hint="应用 ID（卸载用，如 koharu）">
+                        android:hint="应用或主题 ID（卸载用，如 koharu）">
 
                         <com.google.android.material.textfield.TextInputEditText
                             android:id="@+id/et_app_id"

@@ -85,6 +85,11 @@ static inline bool isInstalled()
     return g_installed != 0;
 }
 
+static inline bool isShowingCharge()
+{
+    return g_ui_showing_charge != 0;
+}
+
 static inline void onTick(void *self, bool suppressCharge)
 {
     g_suppress_charge = suppressCharge ? 1u : 0u;

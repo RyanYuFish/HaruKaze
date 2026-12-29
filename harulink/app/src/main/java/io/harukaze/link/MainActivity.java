@@ -54,6 +54,7 @@ public final class MainActivity extends AppCompatActivity {
     private volatile boolean p2pConnected;
     private volatile String connectedPeerMac;
     private volatile String groupOwner;
+    private volatile List<HaruKazeClient.InstalledTheme> lastThemes = Collections.emptyList();
 
     private TextInputEditText hostEdit;
     private TextInputEditText appIdEdit;
@@ -146,8 +147,20 @@ public final class MainActivity extends AppCompatActivity {
         findViewById(R.id.btn_uninstall).setOnClickListener(v -> runWithKey(key -> {
             String id = textOf(appIdEdit);
             prefs.edit().putString("appId", id).apply();
-            String result = HaruKazeClient.uninstallApp(
-                    host(), HaruKazeClient.DEFAULT_PORT, id, AuthStore.signer(this, key), this::log);
+            boolean isTheme = id.indexOf('.') >= 0;
+            if (!isTheme) {
+                for (HaruKazeClient.InstalledTheme t : lastThemes) {
+                    if (t.id.equals(id)) {
+                        isTheme = true;
+                        break;
+                    }
+                }
+            }
+            String result = isTheme
+                    ? HaruKazeClient.uninstallTheme(
+                            host(), HaruKazeClient.DEFAULT_PORT, id, AuthStore.signer(this, key), this::log)
+                    : HaruKazeClient.uninstallApp(
+                            host(), HaruKazeClient.DEFAULT_PORT, id, AuthStore.signer(this, key), this::log);
             log("卸载返回：" + result);
         }));
         findViewById(R.id.btn_file_manager).setOnClickListener(v -> {
@@ -164,7 +177,7 @@ public final class MainActivity extends AppCompatActivity {
         });
 
         refreshKeyStatus();
-        log("HaruLink 1.5 · 仅 10088 公开通道；内置公版默认密钥。");
+        log("HaruLink 1.8 · 仅 10088 公开通道；支持应用/运行时/系统主题管理。");
         updateP2pButtons();
 
         try {
@@ -253,9 +266,13 @@ public final class MainActivity extends AppCompatActivity {
             String h = host();
             HaruKazeClient.Status st = HaruKazeClient.queryStatus(
                     h, HaruKazeClient.DEFAULT_PORT, AuthStore.signer(this, key), this::log);
+            lastThemes = new ArrayList<>(st.themes);
             main.post(() -> {
                 hostChip.setText(h);
-                versionText.setText("v" + st.version);
+                versionText.setText(!st.runtimeVersion.isEmpty()
+                        ? ("Runtime v" + st.runtimeVersion)
+                        : ("HKTP v" + st.version));
+                statusText.setText("状态：已查询 · 当前主题 " + st.activeTheme);
                 if (st.totalBytes > 0) {
                     int pct = (int) Math.min(100, (st.usedBytes * 100L) / st.totalBytes);
                     storageBar.setProgress(pct);
@@ -267,10 +284,24 @@ public final class MainActivity extends AppCompatActivity {
                     storageText.setText("可用 " + st.availBytes + " B");
                 }
             });
-            log("HKTP/1 v" + st.version + " · 端口 " + st.port + " · 应用 " + st.apps.size()
+            String verSummary = !st.runtimeVersion.isEmpty()
+                    ? ("Runtime v" + st.runtimeVersion + " · HKTP/1 v" + st.version)
+                    : ("HKTP/1 v" + st.version + "（未上报 Runtime 版本）");
+            log(verSummary + " · 端口 " + st.port + " · 应用 " + st.apps.size()
+                    + " · 主题 " + st.themes.size() + "（当前 " + st.activeTheme + "）"
                     + " · 收件箱 " + st.inboxFiles.size());
             for (HaruKazeClient.InstalledApp a : st.apps) {
-                log("  " + a.id + " v" + a.version + " · " + a.name);
+                log("  [应用] " + a.id + " v" + a.version + " · " + a.name);
+            }
+            for (HaruKazeClient.InstalledTheme t : st.themes) {
+                StringBuilder mods = new StringBuilder();
+                if (t.hasHome) mods.append("主页");
+                if (t.hasWallpaper) mods.append(mods.length() > 0 ? "/壁纸" : "壁纸");
+                if (t.hasBootAnim) mods.append(mods.length() > 0 ? "/开机" : "开机");
+                if (t.hasShutdownAnim) mods.append(mods.length() > 0 ? "/关机" : "关机");
+                String activeMark = t.id.equals(st.activeTheme) ? " ★启用" : "";
+                log("  [主题] " + t.id + " v" + t.version + " · " + t.name
+                        + (mods.length() > 0 ? (" [" + mods + "]") : "") + activeMark);
             }
         });
     }

@@ -42,6 +42,19 @@ static const char *kImuSysfsSensor =
 static const char *kImuSysfsInit =
     "/sys/devices/virtual/misc/qmi8658/qmi8610/init_imu";
 
+static volatile uint8_t g_homeToolbarState = 12u; /* 0x0c = DashTheme01 drawZeehobar (Home) */
+static volatile uint8_t g_homeInfoGroup    = 0u;  /* 0=trip/odo, 1=today, 2=tire */
+
+inline void setHomeToolbarState(uint8_t state)
+{
+    g_homeToolbarState = state;
+}
+
+inline void setHomeInfoGroup(uint8_t group)
+{
+    g_homeInfoGroup = group % 3u;
+}
+
 class Collector : public QObject
 {
 public:
@@ -50,11 +63,7 @@ public:
     {
         isAe7_ = hostIsAe7();
         memset(&cal_, 0, sizeof(cal_));
-#ifdef HK_PUBLIC_V1_DEFAULTS
         hk_ecu_cal_apply_preset(&cal_, HK_CAL_STOCK_1X);
-#else
-        hk_ecu_cal_apply_preset(&cal_, isAe7_ ? HK_CAL_STOCK_1X : HK_CAL_APT_DUAL);
-#endif
         lastResetTripSeq_ = cal_.reset_trip_seq;
         hk_guard_default(&guard_);
         memset(&imuShared_, 0, sizeof(imuShared_));
@@ -293,9 +302,12 @@ protected:
         }
 
         // Temperature sentinel filter (valid_mask bit0..2) + raw_tire decode (bit3..4)
+        // NOTE: On AE5i SW.1.01.15 (libmcucommodule.so:0x36ec6), vi1[5..6] is a legacy
+        // ICE coolant-temp field (raw - 48) — NOT controller temperature. Passing 25
+        // yields a bogus -23 C. Only mark ctrl_temp valid on AE7 (or via Purser BLE).
         uint32_t validMask = 0;
         if (motorRaw != 0xFFu && motorTemp > -38 && motorTemp < 215) validMask |= 1u;
-        if (vi1.i32[5] == 0 && ctrlTempC > -38 && ctrlTempC < 215) validMask |= 2u;
+        if (isAe7_ && vi1.i32[5] == 0 && ctrlTempC > -38 && ctrlTempC < 215) validMask |= 2u;
         if (rawBattTemp != 0xFFFFu && packTempC > -38 && packTempC < 215) validMask |= 4u;
         if (isAe7_ && (vi2.u8[23] & 0x80u) != 0u) {
             const uint8_t ae7MotRaw = vi2.u8[21];
@@ -486,6 +498,8 @@ protected:
         shm_->raw_power_on = pwrOn;
         shm_->raw_acc_stat = accStat;
         shm_->raw_cfride   = cfride;
+        shm_->reserved[0]  = g_homeToolbarState;
+        shm_->reserved[1]  = g_homeInfoGroup;
 
         __sync_synchronize();
         shm_->seq = nextSeq + 1u;
@@ -1097,11 +1111,7 @@ private:
         hk_guard_load_nand(&initGuard);
         HkEcuCalConfig initCal;
         memset(&initCal, 0, sizeof(initCal));
-#ifdef HK_PUBLIC_V1_DEFAULTS
         hk_ecu_cal_load_nand(&initCal, HK_CAL_STOCK_1X);
-#else
-        hk_ecu_cal_load_nand(&initCal, hostIsAe7() ? HK_CAL_STOCK_1X : HK_CAL_APT_DUAL);
-#endif
         self->calNandReady_ = true;
         HkVehicleShm local;
         for (;;) {

@@ -604,6 +604,14 @@ private:
         R[6] = -vy;                R[7] = vx;                 R[8] = 1.0f - k * s2;
     }
 
+    static float median3f(float a, float b, float c)
+    {
+        if (a > b) std::swap(a, b);
+        if (b > c) std::swap(b, c);
+        if (a > b) std::swap(a, b);
+        return b;
+    }
+
     static float inferGyroLsbPerDps(SourceKind src, float gNorm)
     {
         if (src == SrcGd32Vi1) return 32.0f;
@@ -725,6 +733,11 @@ private:
                         latG_          = 0.0f;
                         maxLeanDeg_    = 0.0f;
                         maxLeanConsec_ = 0;
+                        linHistIdx_    = 0;
+                        for (int k = 0; k < 3; ++k) {
+                            linLonHist_[k] = 0.0f;
+                            linLatHist_[k] = 0.0f;
+                        }
                     }
                 }
             }
@@ -778,29 +791,63 @@ private:
             pitchDeg_ = accPitch;
             const float rr = rollDeg_  * 0.0174532925f;
             const float pr = pitchDeg_ * 0.0174532925f;
-            lonG_     = +(bx - std::sin(pr));
-            latG_     = -(by - (std::cos(pr) * std::sin(rr)));
+            const float rawLinLon = std::max(-1.50f, std::min(1.50f, +(bx - std::sin(pr))));
+            const float rawLinLat = std::max(-1.50f, std::min(1.50f, -(by - (std::cos(pr) * std::sin(rr)))));
+            lonG_     = rawLinLon;
+            latG_     = rawLinLat;
+            for (int k = 0; k < 3; ++k) {
+                linLonHist_[k] = rawLinLon;
+                linLatHist_[k] = rawLinLat;
+            }
+            linHistIdx_ = 0;
             filtInit_ = true;
         } else {
             const float alpha = (speedKmh < 2.5f) ? 0.72f : 0.88f;
             const float accW = (1.0f - alpha) * (highShock ? 0.2f : 1.0f);
             const float gyroW = 1.0f - accW;
+            const float shockMag = std::fabs(aNorm - 1.0f);
+            /* While riding, non-1g acceleration is linear thrust/braking, not hill pitch. */
+            const bool ridingLinAccel = (speedKmh >= 2.5f && shockMag > 0.04f);
+            const float pitchAccW = ridingLinAccel ? (accW * 0.05f) : accW;
+            const float pitchGyroW = 1.0f - pitchAccW;
             const float clampedWx = std::max(-180.0f, std::min(180.0f, wx));
             const float clampedWy = std::max(-180.0f, std::min(180.0f, wy));
             rollDeg_  = gyroW * (rollDeg_  + clampedWx * dtSec) + accW * refRoll;
-            pitchDeg_ = gyroW * (pitchDeg_ - clampedWy * dtSec) + accW * accPitch;
+            pitchDeg_ = pitchGyroW * (pitchDeg_ - clampedWy * dtSec) + pitchAccW * accPitch;
             const float rr = rollDeg_  * 0.0174532925f;
             const float pr = pitchDeg_ * 0.0174532925f;
-            const float linLon = +(bx - std::sin(pr));
-            const float linLat = -(by - (std::cos(pr) * std::sin(rr)));
-            lonG_    += 0.22f * (linLon - lonG_);
-            latG_    += 0.22f * (linLat - latG_);
+            const float rawLinLon = +(bx - std::sin(pr));
+            const float rawLinLat = -(by - (std::cos(pr) * std::sin(rr)));
+            linLonHist_[linHistIdx_] = rawLinLon;
+            linLatHist_[linHistIdx_] = rawLinLat;
+            linHistIdx_ = (linHistIdx_ + 1) % 3;
+            const float medLinLon = std::max(-1.80f, std::min(1.80f,
+                median3f(linLonHist_[0], linLonHist_[1], linLonHist_[2])));
+            const float medLinLat = std::max(-1.80f, std::min(1.80f,
+                median3f(linLatHist_[0], linLatHist_[1], linLatHist_[2])));
+            /* Gate vertical bump/pothole shocks while keeping linear riding accel/brake responsive. */
+            const float gGain = (shockMag > 0.35f) ? 0.04f
+                              : (shockMag > 0.25f) ? 0.10f
+                                                   : 0.18f;
+            lonG_ = std::max(-1.50f, std::min(1.50f, lonG_ + gGain * (medLinLon - lonG_)));
+            latG_ = std::max(-1.50f, std::min(1.50f, latG_ + gGain * (medLinLat - latG_)));
+            if (speedKmh < 0.5f && !riding &&
+                std::fabs(lonG_) < 0.08f && std::fabs(latG_) < 0.08f) {
+                lonG_ *= 0.85f;
+                latG_ *= 0.85f;
+            }
         }
 
         rollDeg_  = std::max(-89.0f, std::min(89.0f, rollDeg_));
         pitchDeg_ = std::max(-89.0f, std::min(89.0f, pitchDeg_));
-        const float outLonG = (std::fabs(lonG_) < 0.015f) ? 0.0f : std::max(-2.5f, std::min(2.5f, lonG_));
-        const float outLatG = (std::fabs(latG_) < 0.015f) ? 0.0f : std::max(-2.5f, std::min(2.5f, latG_));
+        float outLonG = (std::fabs(lonG_) < 0.015f) ? 0.0f : std::max(-1.50f, std::min(1.50f, lonG_));
+        float outLatG = (std::fabs(latG_) < 0.015f) ? 0.0f : std::max(-1.50f, std::min(1.50f, latG_));
+        const float outComb = std::sqrt(outLonG * outLonG + outLatG * outLatG);
+        if (outComb > 1.50f) {
+            const float scale = 1.50f / outComb;
+            outLonG *= scale;
+            outLatG *= scale;
+        }
 
         if (riding) {
             const float absRoll = std::fabs(rollDeg_);
@@ -989,6 +1036,9 @@ private:
     float             pitchDeg_      = 0.0f;
     float             lonG_          = 0.0f;
     float             latG_          = 0.0f;
+    float             linLonHist_[3] = {};
+    float             linLatHist_[3] = {};
+    int               linHistIdx_    = 0;
     float             maxLeanDeg_    = 0.0f;
     int               maxLeanConsec_ = 0;
 

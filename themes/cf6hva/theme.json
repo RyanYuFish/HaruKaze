@@ -1,0 +1,16 @@
+{
+  "schema": 2,
+  "id": "com.harukaze.theme.cf6hva",
+  "name": "经典CF Moto",
+  "version": "1.4.0",
+  "author": "HaruKaze",
+  "description": "1:1 复刻 8AJ1/6HVA 纯黑斜纹仪表：紧致纯图标左栏、60Hz 丝滑动画与开机扫表伪一镜到底。",
+  "home_mode": "declarative",
+  "fps60": true,
+  "modules": {
+    "home": "home/layout.json",
+    "wallpaper": "wallpaper/home_bg.png",
+    "boot_anim": "anim/boot.mkv",
+    "shutdown_anim": "anim/shutdown.h264"
+  }
+}

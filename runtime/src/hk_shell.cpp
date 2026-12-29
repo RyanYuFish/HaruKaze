@@ -56,7 +56,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.9.4";
+const char *kRuntimeVersion = "0.11.7";
 constexpr int kExitZeeLinkNoFrame = -1000;
 
 static const char *kAppAudioPlayer = "/usr/local/bin/audioplayer";
@@ -122,7 +122,17 @@ enum ManageActionKind {
     ActReinstallApp = 3,
     ActUninstallApp = 4,
     ActDeletePkg = 5,
-    ActCancel = 6
+    ActCancel = 6,
+    ActApplyThemeAll = 7,
+    ActApplyThemeHome = 8,
+    ActUninstallTheme = 9,
+    ActRestoreStock = 10
+};
+
+struct ThemeItem {
+    QString id, name, version, description, dir;
+    bool hasHome, hasWall, hasBoot, hasShut;
+    ThemeItem() : hasHome(false), hasWall(false), hasBoot(false), hasShut(false) {}
 };
 
 struct ManageOption {
@@ -402,6 +412,7 @@ QString categoryDisplayName(const QString &id)
     if (id == QLatin1String("device"))  return QString::fromUtf8("外设");
     if (id == QLatin1String("tools"))   return QString::fromUtf8("工具");
     if (id == QLatin1String("system"))   return QString::fromUtf8("系统");
+    if (id == QLatin1String("themes"))   return QString::fromUtf8("主题");
     if (id == QLatin1String("inbox"))    return QString::fromUtf8("应用安装");
     if (id == QLatin1String("settings")) return QString::fromUtf8("设置");
     return id;
@@ -465,6 +476,10 @@ qint64 computeWatchSignature()
     if (afi.exists()) sig ^= (afi.lastModified().toMSecsSinceEpoch() * 131) ^ afi.size();
     const QFileInfo rfi(QString::fromLatin1(kRuntimeVerFile));
     if (rfi.exists()) sig ^= (rfi.lastModified().toMSecsSinceEpoch() * 257) ^ rfi.size();
+    const QFileInfo tfi(QString::fromLatin1(kHaruKazeRoot) + QLatin1String("/themes.json"));
+    if (tfi.exists()) sig ^= (tfi.lastModified().toMSecsSinceEpoch() * 389) ^ tfi.size();
+    const QFileInfo cfi(QString::fromLatin1(HK_THEME_CFG_PATH));
+    if (cfi.exists()) sig ^= (cfi.lastModified().toMSecsSinceEpoch() * 521) ^ cfi.size();
     QDir dir(QString::fromLatin1(kInboxDir));
     if (dir.exists()) {
         QStringList filters;
@@ -544,6 +559,7 @@ void inspectPackageArchive(InboxPkg &pkg)
         pkg.kind = mo.value(QLatin1String("kind")).toString();
         pkg.description = mo.value(QLatin1String("description")).toString().trimmed();
         const bool kindOk = pkg.kind.isEmpty() || pkg.kind == QLatin1String("process") ||
+                            pkg.kind == QLatin1String("theme") ||
                             (pkg.kind == QLatin1String("runtime") && pkg.id == QLatin1String(kRuntimeId));
         pkg.valid = !pkg.id.isEmpty() && !pkg.version.isEmpty() && kindOk;
         if (pkg.valid) pkg.cardTheme = AppCardTheme::fromManifest(mo);
@@ -650,6 +666,7 @@ public:
         // never stalls on first entry.
         pendingRebootVer_ = queryPendingRebootVersion();
         loadManifest();
+        loadThemes();
         scanInboxFilenamesOnly();
         rebuildCategoryRail();
         refreshTelemetry();
@@ -688,7 +705,8 @@ private:
         if (m == MAP_FAILED) return false;
 
         bridgeShm_ = static_cast<HkBridgeShm *>(m);
-        std::memset(bridgeShm_, 0, sizeof(HkBridgeShm));
+        // Preserve the theme control sub-block [136..247] owned by hkd/hk-theme.
+        std::memset(bridgeShm_, 0, offsetof(HkBridgeShm, theme_magic));
         bridgeShm_->magic = HK_BRIDGE_MAGIC;
         bridgeShm_->version = HK_BRIDGE_VERSION;
         bridgeShm_->shell_pid = int32_t(::getpid());
@@ -1091,6 +1109,30 @@ private:
                 noticeIsWarn_ = !vok;
                 noticeOk_ = vok;
             }
+        } else if (row == 4) {
+            if (dir != 0) return;
+            HkVehicleShm vh;
+            const bool vok = hkReadVehicleShmStatic(vh);
+            if (vok && (vh.gear != 0u || vh.speed_kmh >= 0.1f)) {
+                notice_ = QString::fromUtf8("行车态禁止重启界面，请切回 P 挡静止后重试");
+                noticeIsWarn_ = true;
+                noticeOk_ = false;
+                return;
+            }
+            const int cfd = ::open(HK_CTL_FIFO_PATH, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+            if (cfd >= 0) {
+                const char cmd = 'X';
+                if (::write(cfd, &cmd, 1) == 1) {
+                    notice_ = QString::fromUtf8("正在热重启仪表界面（约 2–3 秒自动恢复）...");
+                    noticeIsWarn_ = false;
+                    noticeOk_ = true;
+                }
+                ::close(cfd);
+            } else {
+                notice_ = QString::fromUtf8("控制通道未就绪，请稍后重试");
+                noticeIsWarn_ = true;
+                noticeOk_ = false;
+            }
         }
     }
 
@@ -1365,6 +1407,7 @@ private:
         // 2. Middle List — Android TV style: no table header, no number column.
         const QString curCat = catIds_.value(cat_);
         const bool isInbox = (curCat == QLatin1String("inbox"));
+        const bool isThemes = (curCat == QLatin1String("themes"));
         const bool isSettings = (curCat == QLatin1String("settings"));
         const int totalVis = itemCountForCat(curCat);
         const bool inboxOverviewMode = isInbox && (zone_ == ZoneCategory || inbox_.isEmpty());
@@ -1409,7 +1452,7 @@ private:
                 const int endRow = qMin(totalVis, firstRow + kMaxVisibleRows);
 
                 QList<int> catAppIndices;
-                if (!isInbox) {
+                if (!isInbox && !isThemes) {
                     for (int i = 0; i < apps_.size(); ++i)
                         if (apps_[i].category == curCat) catAppIndices.append(i);
                 }
@@ -1430,6 +1473,16 @@ private:
                         const InboxPkg &pkg = inbox_.at(visIdx);
                         rowName = pkg.name;
                         stText = inboxStatusLabel(pkg);
+                    } else if (isThemes) {
+                        if (visIdx == 0) {
+                            rowName = QString::fromUtf8("原厂默认主题");
+                            if (activeThemeId_ == QLatin1String("stock")) stText = QString::fromUtf8("使用中");
+                        } else {
+                            const ThemeItem &th = themes_.at(visIdx - 1);
+                            rowName = th.name;
+                            if (activeThemeId_ == th.id) stText = QString::fromUtf8("使用中");
+                            else stText = QString::fromLatin1("v") + th.version;
+                        }
                     } else {
                         const AppItem &app = apps_.at(catAppIndices.at(visIdx));
                         rowName = app.name;
@@ -1469,12 +1522,14 @@ private:
                 sysGuard, sysImu,
                 hasVehSnap ? &vehSnap : nullptr,
                 glass_);
-        } else if (zone_ != ZoneManage && paintApplicationTheme(p, cardRect, isInbox, bodyFont)) {
+        } else if (zone_ != ZoneManage && !isThemes && paintApplicationTheme(p, cardRect, isInbox, bodyFont)) {
             // Custom app card theme rendered
         } else {
             glass_.paintSurfaceCard(p, QRect(624, 0, 388, 456), 24.0);
             if (zone_ == ZoneManage) {
                 paintManageCard(p, titleFont, midFont, bodyFont, hintFont, sakura);
+            } else if (isThemes) {
+                paintThemeDetailCard(p, titleFont, bodyFont, hintFont, sakura);
             } else {
                 paintDetailCard(p, isInbox, titleFont, bodyFont, hintFont, sakura);
             }
@@ -1706,6 +1761,53 @@ private:
         return true;
     }
 
+    void paintThemeDetailCard(QPainter &p, const QFont &titleFont,
+                              const QFont &bodyFont, const QFont &hintFont, const QColor &sakura)
+    {
+        const QRect iconRect(kCardX + (kCardW - 140) / 2, 28, 140, 140);
+        if (row_ == 0) {
+            paintAppIcon(p, iconRect, 28.0, brandImg_, QString::fromLatin1("S"), sakura);
+            p.setFont(titleFont);
+            p.setPen(QColor(244, 247, 252));
+            p.drawText(QRect(kCardX + 16, 186, kCardW - 32, 36), Qt::AlignHCenter | Qt::AlignVCenter,
+                       QString::fromUtf8("原厂默认主题"));
+            p.setFont(bodyFont);
+            p.setPen(QColor(180, 192, 212));
+            p.drawText(QRect(kCardX + 24, 232, kCardW - 48, 84),
+                       Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
+                       QString::fromUtf8("停用主页主题叠加层，还原原车壁纸、卸载关机动画并在 P 挡刷回原厂 anm_logo 开机动画。"));
+            p.setFont(hintFont);
+            p.setPen(QColor(160, 172, 192));
+            p.drawText(QRect(kCardX + 20, 330, kCardW - 40, 24), Qt::AlignHCenter | Qt::AlignVCenter,
+                       activeThemeId_ == QLatin1String("stock")
+                           ? QString::fromUtf8("当前已处于原厂默认状态")
+                           : QString::fromUtf8("按 SET 立即恢复原厂默认"));
+        } else if (row_ - 1 >= 0 && row_ - 1 < themes_.size()) {
+            const ThemeItem &th = themes_.at(row_ - 1);
+            paintAppIcon(p, iconRect, 28.0, QImage(), th.name, sakura);
+            p.setFont(titleFont);
+            p.setPen(QColor(244, 247, 252));
+            p.drawText(QRect(kCardX + 16, 186, kCardW - 32, 36), Qt::AlignHCenter | Qt::AlignVCenter, th.name);
+            p.setFont(bodyFont);
+            p.setPen(QColor(180, 192, 212));
+            p.drawText(QRect(kCardX + 24, 230, kCardW - 48, 70),
+                       Qt::AlignHCenter | Qt::AlignTop | Qt::TextWordWrap,
+                       th.description.isEmpty() ? th.id : th.description);
+            QStringList mods;
+            if (th.hasHome) mods << QString::fromUtf8("主页");
+            if (th.hasWall) mods << QString::fromUtf8("壁纸");
+            if (th.hasBoot) mods << QString::fromUtf8("开机动画");
+            if (th.hasShut) mods << QString::fromUtf8("关机动画");
+            p.setFont(hintFont);
+            p.setPen(QColor(138, 218, 192));
+            p.drawText(QRect(kCardX + 20, 310, kCardW - 40, 24), Qt::AlignHCenter | Qt::AlignVCenter,
+                       QString::fromUtf8("包含模块：%1").arg(mods.join(QString::fromUtf8(" · "))));
+            p.setPen(QColor(160, 172, 192));
+            p.drawText(QRect(kCardX + 20, 338, kCardW - 40, 22), Qt::AlignHCenter | Qt::AlignVCenter,
+                       QString::fromUtf8("v%1 · %2").arg(th.version, th.id));
+        }
+    }
+
     void paintDetailCard(QPainter &p, bool isInbox, const QFont &titleFont,
                          const QFont &bodyFont, const QFont &hintFont, const QColor &sakura)
     {
@@ -1856,6 +1958,10 @@ private:
         QString cur;
         if (isRuntimePkg(pkg)) {
             cur = !pendingRebootVer_.isEmpty() ? pendingRebootVer_ : QString::fromLatin1(kRuntimeVersion);
+        } else if (pkg.kind == QLatin1String("theme")) {
+            for (int i = 0; i < themes_.size(); ++i) {
+                if (themes_[i].id == pkg.id) { cur = themes_[i].version; break; }
+            }
         } else {
             for (int i = 0; i < apps_.size(); ++i) {
                 if (apps_[i].id == pkg.id) { cur = apps_[i].version; break; }
@@ -1898,7 +2004,8 @@ private:
     int itemCountForCat(const QString &cid) const
     {
         if (cid == QLatin1String("inbox")) return inbox_.size();
-        if (cid == QLatin1String("settings")) return 4;
+        if (cid == QLatin1String("themes")) return 1 + themes_.size();
+        if (cid == QLatin1String("settings")) return 5;
         int n = 0;
         for (int i = 0; i < apps_.size(); ++i)
             if (apps_[i].category == cid) ++n;
@@ -1909,6 +2016,7 @@ private:
     {
         const QString curCat = catIds_.value(cat_);
         if (curCat == QLatin1String("inbox")) return -1;
+        if (curCat == QLatin1String("themes")) return -1;
         if (curCat == QLatin1String("settings")) return -1;
         int targetRow = row_;
         int seen = 0;
@@ -1936,9 +2044,141 @@ private:
     void reloadAllFull()
     {
         loadManifest();
+        loadThemes();
         scanInboxFilenamesOnly();
         for (int i = 0; i < inbox_.size(); ++i) inspectPackageArchive(inbox_[i]);
         rebuildCategoryRail();
+    }
+
+    void loadThemes()
+    {
+        themes_.clear();
+        activeThemeId_ = readTrimmedSmallFile(HK_THEME_CFG_PATH);
+        if (activeThemeId_.isEmpty()) activeThemeId_ = QString::fromLatin1("stock");
+        QFile f(QString::fromLatin1(kHaruKazeRoot) + QLatin1String("/themes.json"));
+        if (!f.open(QIODevice::ReadOnly)) return;
+        QJsonParseError err;
+        const QJsonDocument doc = QJsonDocument::fromJson(f.readAll(), &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) return;
+        const QJsonArray arr = doc.object().value(QLatin1String("themes")).toArray();
+        for (int i = 0; i < arr.size(); ++i) {
+            const QJsonObject o = arr.at(i).toObject();
+            ThemeItem t;
+            t.id = o.value(QLatin1String("id")).toString();
+            t.name = o.value(QLatin1String("name")).toString();
+            t.version = o.value(QLatin1String("version")).toString();
+            t.description = o.value(QLatin1String("description")).toString();
+            t.dir = o.value(QLatin1String("dir")).toString();
+            t.hasHome = o.value(QLatin1String("has_home")).toBool();
+            t.hasWall = o.value(QLatin1String("has_wallpaper")).toBool();
+            t.hasBoot = o.value(QLatin1String("has_boot_anim")).toBool();
+            t.hasShut = o.value(QLatin1String("has_shutdown_anim")).toBool();
+            if (!t.id.isEmpty() && !t.dir.isEmpty()) themes_.append(t);
+        }
+    }
+
+    int runHkdSubcmd(const QString &flag, const QString &arg)
+    {
+        QString bin = QString::fromLatin1(kHaruKazeRoot) + QLatin1String("/bin/hkd");
+        if (::access(bin.toUtf8().constData(), X_OK) != 0)
+            bin = QString::fromLatin1("/application/harukaze/bin/hkd");
+        const QByteArray b0 = bin.toUtf8();
+        const QByteArray b1 = flag.toUtf8();
+        const QByteArray b2 = arg.toUtf8();
+        const pid_t pid = ::fork();
+        if (pid == 0) {
+            hk_close_fds_from(3);
+            char *argv[4] = {
+                const_cast<char *>(b0.constData()),
+                const_cast<char *>(b1.constData()),
+                b2.isEmpty() ? nullptr : const_cast<char *>(b2.constData()),
+                nullptr
+            };
+            ::execv(b0.constData(), argv);
+            ::_exit(127);
+        }
+        if (pid < 0) return -1;
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+    }
+
+    void writeThemeCfgAndWake(const QString &themeId)
+    {
+        const QString root = QString::fromLatin1(kHaruKazeRoot);
+        const QString tmp = root + QLatin1String("/.th.tmp");
+        const QString dst = root + QLatin1String("/theme.cfg");
+        QFile f(tmp);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write((themeId + QLatin1String("\n")).toUtf8());
+            f.close();
+            ::rename(tmp.toUtf8().constData(), dst.toUtf8().constData());
+        }
+        activeThemeId_ = themeId;
+        const int cfd = ::open(HK_CTL_FIFO_PATH, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+        if (cfd >= 0) { const char cmd = 'T'; if (::write(cfd, &cmd, 1) < 0) {} ::close(cfd); }
+    }
+
+    void applyThemeSelection(int idx, bool includeAnims)
+    {
+        if (idx == 0) {
+            writeThemeCfgAndWake(QString::fromLatin1("stock"));
+            (void)runHkdSubcmd(QString::fromLatin1("--wallpaper-restore"), QString());
+            (void)runHkdSubcmd(QString::fromLatin1("--shutdown-restore"), QString());
+            const QString bak = QString::fromLatin1(kHaruKazeRoot) + QLatin1String("/backup/anm_logo.orig");
+            if (QFile::exists(bak)) {
+                const int rc = runHkdSubcmd(QString::fromLatin1("--anim-restore"), QString());
+                if (rc != 0) {
+                    noticeOk_ = false;
+                    noticeIsWarn_ = true;
+                    notice_ = QString::fromUtf8("已恢复主页与关机动画；开机动画需 P 挡静止还原");
+                    return;
+                }
+            }
+            noticeOk_ = true;
+            noticeIsWarn_ = false;
+            notice_ = QString::fromUtf8("已恢复原厂默认主题");
+            logLine(QString::fromLatin1("[HK-SHELL] theme restored stock"));
+            return;
+        }
+        if (idx - 1 < 0 || idx - 1 >= themes_.size()) return;
+        const ThemeItem &th = themes_.at(idx - 1);
+        if (includeAnims && th.hasBoot) {
+            HkVehicleShm vh;
+            const bool vok = hkReadVehicleShmStatic(vh);
+            if (!vok || vh.gear != 0u || vh.speed_kmh >= 0.1f) {
+                noticeOk_ = false;
+                noticeIsWarn_ = true;
+                notice_ = QString::fromUtf8("刷写开机动画需处于 P 挡静止状态");
+                logLine(QString::fromLatin1("[HK-SHELL] theme boot-anim blocked (not P-gear) id=%1").arg(th.id));
+                return;
+            }
+            const int brc = runHkdSubcmd(QString::fromLatin1("--anim-apply"),
+                                         th.dir + QLatin1String("/anim/boot.mkv"));
+            if (brc != 0) {
+                noticeOk_ = false;
+                noticeIsWarn_ = true;
+                notice_ = QString::fromUtf8("开机动画安全校验/写入失败 (rc=%1)").arg(brc);
+                logLine(QString::fromLatin1("[HK-SHELL] theme boot-anim failed id=%1 rc=%2").arg(th.id).arg(brc));
+                return;
+            }
+        }
+        if (includeAnims && th.hasShut) {
+            (void)runHkdSubcmd(QString::fromLatin1("--shutdown-apply"),
+                               th.dir + QLatin1String("/anim/shutdown.h264"));
+        }
+        if (th.hasWall) {
+            const QString wp = th.dir + QLatin1String("/wallpaper/home_bg.png");
+            if (QFile::exists(wp)) (void)runHkdSubcmd(QString::fromLatin1("--wallpaper-apply"), wp);
+        }
+        writeThemeCfgAndWake(th.id);
+        noticeOk_ = true;
+        noticeIsWarn_ = false;
+        notice_ = includeAnims
+            ? QString::fromUtf8("已应用全局主题：%1").arg(th.name)
+            : QString::fromUtf8("已秒切主页与壁纸：%1").arg(th.name);
+        logLine(QString::fromLatin1("[HK-SHELL] theme applied id=%1 mode=%2")
+                .arg(th.id, includeAnims ? QLatin1String("all") : QLatin1String("home")));
     }
 
     void rebuildCategoryRail()
@@ -1963,6 +2203,8 @@ private:
                 newNames << categoryDisplayName(apps_[i].category);
             }
         }
+        newIds << QString::fromLatin1("themes");
+        newNames << categoryDisplayName(QString::fromLatin1("themes"));
         newIds << QString::fromLatin1("inbox");
         newNames << categoryDisplayName(QString::fromLatin1("inbox"));
         newIds << QString::fromLatin1("settings");
@@ -2070,7 +2312,9 @@ private:
             if (catIds_.value(cat_) == QLatin1String("inbox")) refreshTelemetry();
         } else if (ch == 'S' || ch == 'L' || ch == '>') {
             const QString curCat = catIds_.value(cat_);
-            if (curCat == QLatin1String("inbox")) {
+            if (curCat == QLatin1String("themes")) {
+                loadThemes();
+            } else if (curCat == QLatin1String("inbox")) {
                 for (int i = 0; i < inbox_.size(); ++i) inspectPackageArchive(inbox_[i]);
                 refreshTelemetry();
             }
@@ -2079,6 +2323,7 @@ private:
                 row_ = 0;
                 zone_ = ZoneList;
                 notice_.clear();
+                logLine(QString::fromLatin1("[HK-SHELL] enter list cat=%1 items=%2").arg(curCat).arg(vis));
                 if (ch == 'L' && curCat != QLatin1String("settings")) {
                     openManageMenu();
                 }
@@ -2103,7 +2348,7 @@ private:
             row_ = (row_ + 1) % vis;
             notice_.clear();
         } else if (ch == 'S') {
-            if (curCat == QLatin1String("inbox")) openManageMenu();
+            if (curCat == QLatin1String("inbox") || curCat == QLatin1String("themes")) openManageMenu();
             else launchSelected();
         } else if (ch == 'L' || ch == '>') {
             openManageMenu();
@@ -2115,6 +2360,19 @@ private:
         manageActions_.clear();
         manageIdx_ = 0;
         const QString curCat = catIds_.value(cat_);
+        if (curCat == QLatin1String("themes")) {
+            if (row_ == 0) {
+                manageActions_.append(ManageOption(ActRestoreStock, QString::fromUtf8("恢复原厂默认主题")));
+                manageActions_.append(ManageOption(ActCancel, QString::fromUtf8("取消返回")));
+            } else if (row_ - 1 >= 0 && row_ - 1 < themes_.size()) {
+                manageActions_.append(ManageOption(ActApplyThemeAll, QString::fromUtf8("应用全部主题模块")));
+                manageActions_.append(ManageOption(ActApplyThemeHome, QString::fromUtf8("仅应用主页与壁纸")));
+                manageActions_.append(ManageOption(ActUninstallTheme, QString::fromUtf8("卸载此主题包"), true));
+                manageActions_.append(ManageOption(ActCancel, QString::fromUtf8("取消返回")));
+            }
+            if (!manageActions_.isEmpty()) zone_ = ZoneManage;
+            return;
+        }
         if (curCat == QLatin1String("inbox")) {
             if (row_ < 0 || row_ >= inbox_.size()) return;
             inspectPackageArchive(inbox_[row_]);
@@ -2175,7 +2433,15 @@ private:
         zone_ = ZoneList;
         manageActions_.clear();
 
-        if (act == ActLaunch) launchSelected();
+        if (act == ActRestoreStock) applyThemeSelection(0, true);
+        else if (act == ActApplyThemeAll) applyThemeSelection(row_, true);
+        else if (act == ActApplyThemeHome) applyThemeSelection(row_, false);
+        else if (act == ActUninstallTheme) {
+            if (row_ - 1 >= 0 && row_ - 1 < themes_.size()) {
+                startInstallerAsync(QString::fromLatin1("--uninstall-theme"),
+                                    themes_[row_ - 1].id, themes_[row_ - 1].name);
+            }
+        } else if (act == ActLaunch) launchSelected();
         else if (act == ActStop) {
             const int idx = selectedApp();
             if (idx >= 0) terminateApp(apps_[idx], true, false);
@@ -2297,6 +2563,8 @@ private:
             noticeOk_ = false;
             notice_ = QString::fromUtf8("操作失败：%1").arg(out.section(QLatin1Char('\n'), 0, 0));
         }
+        logLine(QString::fromLatin1("[HK-SHELL] installer done rc=%1 out=%2")
+                .arg(rc).arg(out.section(QLatin1Char('\n'), 0, 0)));
         renderShellFrame(true);
         publishBridgeState();
     }
@@ -2306,13 +2574,14 @@ private:
         if (!app.running || app.pid <= 0) return;
         const pid_t pid = app.pid;
         const bool zeeLink = usesZeeLinkIpc(app.id);
+        const bool gracefulVideo = zeeLink || app.videoAperture;
         if (!zeeLink) ::kill(-pid, SIGTERM);
         ::kill(pid, SIGTERM);
 
         if (blocking) {
             int st = 0;
             bool reaped = false;
-            const int graceMs = zeeLink ? kZeeLinkStopGraceMs : 200;
+            const int graceMs = gracefulVideo ? kZeeLinkStopGraceMs : 200;
             for (int elapsed = 0; elapsed < graceMs; elapsed += 20) {
                 const pid_t r = ::waitpid(pid, &st, WNOHANG);
                 if (r == pid || (r < 0 && errno == ECHILD)) { reaped = true; break; }
@@ -2330,7 +2599,7 @@ private:
             app.exitStatus = -15;
         } else {
             // Escalate SIGKILL after grace period without stalling main loop
-            const int delayMs = zeeLink ? kZeeLinkStopGraceMs : 250;
+            const int delayMs = gracefulVideo ? kZeeLinkStopGraceMs : 250;
             if (pendingKillTimerId_) {
                 if (pendingKillPid_ > 0 && pendingKillPid_ != pid && ::kill(pendingKillPid_, 0) == 0) {
                     ::kill(-pendingKillPid_, SIGKILL);
@@ -2455,6 +2724,8 @@ private:
     FocusZone zone_ = ZoneCategory;
     QStringList catIds_, catNames_;
     QList<AppItem> apps_;
+    QList<ThemeItem> themes_;
+    QString activeThemeId_ = QString::fromLatin1("stock");
     QList<InboxPkg> inbox_;
     QList<ManageOption> manageActions_;
     QImage brandImg_, sleddingImg_;
