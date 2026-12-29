@@ -1,6 +1,6 @@
 # HaruKaze 系统级全局主题设计与开发指南
 
-> 适用于支持系统级全局主题的 HaruKaze 运行时（AE5i Pro / AE7 FB70）；`schema: 1`（`1024×456`）保持向后兼容。  
+> 适用于支持系统级全局主题的 HaruKaze 运行时；`schema: 1`（`1024×456`）保持向后兼容。  
 > 相关文档：[总览](../README.md) · [系统架构](ARCHITECTURE.md) · [`.hkp` 包规范](HKP-SPEC.md) · [Shell 视觉规范](UI-DESIGN-SPEC.md) · [运行时热更新](RUNTIME-UPDATE.md)
 
 HaruKaze 主题是**整车仪表系统级全局主题**（`kind: "theme"`）。在 `schema: 2` 下，主题通过独立 `themeScene_`（`view_->setScene(themeScene_)`）接管 `DashTheme01` 主页 `1024×600` 场景内容、重排信息与功能分区视觉、以 `60 Hz` 双缓冲驱动动画，并与 `boot.mkv` / `shutdown.h264` 组成伪一镜到底启动体验，同时保留原厂独立状态层（Layer 2）与原生手把按键逻辑。
