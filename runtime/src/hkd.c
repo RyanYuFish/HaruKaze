@@ -530,7 +530,7 @@ static void drain_ctl_fifo(void) {
     char buf[32];
     ssize_t n;
     int want_start = 0, want_kill_fg = 0, want_hide = 0, want_restart = 0;
-    int want_theme_wake = 0, want_theme_pause = 0, want_launcher_restart = 0;
+    int want_theme_wake = 0, want_theme_pause = 0, want_theme_reload = 0, want_launcher_restart = 0;
     while ((n = read(g_ctl_fd, buf, sizeof(buf))) > 0) {
         for (ssize_t i = 0; i < n; ++i) {
             if (buf[i] == 'S') want_start = 1;
@@ -539,6 +539,7 @@ static void drain_ctl_fifo(void) {
             else if (buf[i] == 'R') want_restart = 1;
             else if (buf[i] == 'T') want_theme_wake = 1;
             else if (buf[i] == 'P') want_theme_pause = 1;
+            else if (buf[i] == 'C') want_theme_reload = 1;
             else if (buf[i] == 'X') want_launcher_restart = 1;
         }
     }
@@ -569,7 +570,12 @@ static void drain_ctl_fifo(void) {
         }
         return;
     }
-    if (want_theme_wake) {
+    if (want_theme_reload) {
+        g_theme_crash_ms[0] = g_theme_crash_ms[1] = g_theme_crash_ms[2] = 0;
+        g_theme_respawn_at_ms = 0;
+        stop_theme_process();
+        ensure_theme_running(0);
+    } else if (want_theme_wake) {
         g_theme_crash_ms[0] = g_theme_crash_ms[1] = g_theme_crash_ms[2] = 0;
         g_theme_respawn_at_ms = 0;
         ensure_theme_running(1);
@@ -827,7 +833,8 @@ static int path_is_protected(const char *rel) {
     if (slash != NULL) *slash = '\0';
     if (strcmp(first, "bin") == 0 || strcmp(first, "lib") == 0 ||
         strcmp(first, "run") == 0 || strcmp(first, "apps") == 0 ||
-        strcmp(first, "themes") == 0 || strcmp(first, "backup") == 0) return 1;
+        strcmp(first, "themes") == 0 || strcmp(first, "theme_cfg") == 0 ||
+        strcmp(first, "backup") == 0) return 1;
     if (slash == NULL &&
         (strcmp(first, "libharukaze.so") == 0 ||
          strcmp(first, "apps.json") == 0 ||
@@ -2137,9 +2144,9 @@ int main(int argc, char **argv) {
     hkd_log("listening on %s:%d protocol=HKTP/1 root=%s ctl_fifo=%d",
             bind_ip, g_port, g_root, g_ctl_fd);
 
-    /* Re-apply persisted shutdown.h264 bind-mount & launch active non-stock theme asynchronously */
-    (void)hk_anim_restore_boot_mounts(g_root);
+    /* Launch active non-stock theme first so rendering overlaps with mount restoration. */
     ensure_theme_running(0);
+    (void)hk_anim_restore_boot_mounts(g_root);
 
     struct timespec boot_ts;
     clock_gettime(CLOCK_MONOTONIC, &boot_ts);

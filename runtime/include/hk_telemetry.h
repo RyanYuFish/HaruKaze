@@ -268,20 +268,45 @@ struct Snapshot {
     int16_t  power_ring_10w[HK_VEHICLE_RING_LEN];
     uint16_t speed_ring_10x[HK_VEHICLE_RING_LEN];
 
-    /* Active DashTheme01 toolbar tab state (12=Home, 9/10=Music, 3=Phone, 1/2=Cast, 13=Settings, 14=HaruKaze) */
+    /* Native TripInfo_2 (today stats from MCUCOMModule::mcucom_get_TripInfo_2, with session fallback) */
+    uint8_t  has_trip2;
+    float    today_dist_km;
+    float    today_avg_wh_km;
+    uint16_t today_time_h;
+    uint8_t  today_time_m;
+    double   session_drive_sec;
+
+    /* Active DashTheme01 toolbar tab state (12=Home, 9/10=Music, 3=Phone, 4/8=CallLog, 1/2=Cast, 13=Settings, 14=HaruKaze) */
     uint8_t  home_toolbar_state;
     uint8_t  home_info_group;     /* 0=trip/odo, 1=today, 2=tire */
     uint8_t  music_playing;
     uint8_t  phone_connected;
     uint8_t  cast_connected;
+    uint8_t  home_charge_widget;  /* 1 when native ChargeWidget is visible */
+    uint8_t  home_lang_en;        /* 0=zh, 1=en (detected from live QTranslator) */
+    uint8_t  tire_unit;           /* 1=bar, 2=kPa (default), 3=psi */
+    uint8_t  temp_f;              /* 0=C, 1=F */
+    float    charge_power_w;      /* native charger power W (NowChargerData / power_w / V*I) */
+    uint16_t charge_remain_min;   /* native vehicle_info3.charging_time (minutes; 0=unavailable) */
+    uint8_t  has_charge_remain;   /* 1 when charge_remain_min is valid */
     char     music_title[96];
     char     music_artist[64];
+    uint32_t music_cur_s;
+    uint32_t music_tot_s;
+    uint8_t  music_has_time;
+    char     cruise_str[16];
     char     today_trip_str[24];
     char     today_energy_str[24];
     char     today_avg_str[24];
     char     today_time_str[24];
     char     trip1_str[24];
     char     odo_str[24];
+
+    /* Lightweight in-process system resource metrics (sampled at 0.5 Hz, optional) */
+    uint8_t  sys_valid;
+    float    sys_cpu_pct;
+    float    sys_mem_pct;
+    float    sys_rss_mb;
 };
 
 static inline const char *homeTabName(uint8_t tb)
@@ -290,7 +315,8 @@ static inline const char *homeTabName(uint8_t tb)
         case 1:
         case 2:  return "cast";
         case 3:  return "phone";
-        case 4:  return "call_log";
+        case 4:
+        case 8:  return "call_log";
         case 5:
         case 6:
         case 7:  return "call";
@@ -309,7 +335,8 @@ static inline const char *homeTabLabel(uint8_t tb)
         case 1:
         case 2:  return "\xE6\x8A\x95\xE5\xB1\x8F";         /* 投屏 */
         case 3:  return "\xE9\x80\x9A\xE8\xAF\x9D";         /* 通话 */
-        case 4:  return "\xE9\x80\x9A\xE8\xAF\x9D\xE8\xAE\xB0\xE5\xBD\x95"; /* 通话记录 */
+        case 4:
+        case 8:  return "\xE9\x80\x9A\xE8\xAF\x9D\xE8\xAE\xB0\xE5\xBD\x95"; /* 通话记录 */
         case 5:
         case 6:
         case 7:  return "\xE9\x80\x9A\xE8\xAF\x9D\xE4\xB8\xAD"; /* 通话中 */
@@ -383,6 +410,8 @@ public:
         peakG_ = 0.0f;
         trailHead_ = 0;
         trailCount_ = 0;
+        sessionDriveSec_ = 0.0;
+        lastDrivePollMs_ = 0;
         std::memset(trailRing_, 0, sizeof(trailRing_));
     }
 
@@ -428,6 +457,28 @@ public:
             out.tcs_active        = (veh.flags & HK_VFLAG_TCS_ACTIVE) != 0u;
             out.abs_fault         = (veh.flags & HK_VFLAG_ABS_FAULT) != 0u;
             out.curr_estimated    = (veh.flags & HK_VFLAG_CURR_ESTIMATED) != 0u;
+
+            /* Native charging time (vehicle_info3.charging_time @ raw_vi3[15..16], 0x3FF=invalid) */
+            {
+                uint16_t rawChgMin = 0u;
+                std::memcpy(&rawChgMin, &veh.raw_vi3[15], 2);
+                if (rawChgMin > 0u && rawChgMin != 0x03FFu && rawChgMin != 0xFFFFu && rawChgMin <= 2400u) {
+                    out.charge_remain_min = rawChgMin;
+                    out.has_charge_remain = 1u;
+                }
+                const bool isAe7Plat = (veh.flags & HK_VFLAG_PLATFORM_AE7) != 0u;
+                uint16_t rawChgPwr = 0u;
+                std::memcpy(&rawChgPwr, &veh.raw_charger[6], 2);
+                float chgW = 0.0f;
+                if (rawChgPwr != 0u && rawChgPwr != 0xFFFFu) {
+                    if (isAe7Plat || veh.bike_type == 0x1Bu) {
+                        if (rawChgPwr <= 20000u) chgW = static_cast<float>(rawChgPwr);
+                    } else if (rawChgPwr > 30000u && rawChgPwr <= 50000u) {
+                        chgW = static_cast<float>(rawChgPwr - 30000u);
+                    }
+                }
+                out.charge_power_w = chgW;
+            }
 
             const uint8_t *lb = reinterpret_cast<const uint8_t *>(veh.raw_lamp);
             out.turn_left  = (lb[0] & 0x03u) != 0u;
@@ -487,6 +538,30 @@ public:
             out.trip_energy_wh    = veh.trip_energy_wh;
             out.regen_energy_wh   = veh.regen_energy_wh;
             out.trip_wh_per_km    = veh.trip_wh_per_km;
+
+            /* Native TripInfo_2 (raw_trip2[0]=0.1km, [2]=0.1Wh/km, [4]=hr, [5]=min) */
+            if (veh.raw_trip2[0] > 0 && veh.raw_trip2[0] < 100000) {
+                out.has_trip2 = 1u;
+                out.today_dist_km = static_cast<float>(veh.raw_trip2[0]) * 0.1f;
+            }
+            if (veh.raw_trip2[2] > 0 && veh.raw_trip2[2] < 20000) {
+                out.has_trip2 = 1u;
+                out.today_avg_wh_km = static_cast<float>(veh.raw_trip2[2]) * 0.1f;
+            }
+            if (veh.raw_trip2[4] >= 0 && veh.raw_trip2[4] < 240 &&
+                veh.raw_trip2[5] >= 0 && veh.raw_trip2[5] < 60 &&
+                (veh.raw_trip2[4] > 0 || veh.raw_trip2[5] > 0)) {
+                out.has_trip2 = 1u;
+                out.today_time_h = static_cast<uint16_t>(veh.raw_trip2[4]);
+                out.today_time_m = static_cast<uint8_t>(veh.raw_trip2[5]);
+            }
+            if (lastDrivePollMs_ > 0 && nowMs > lastDrivePollMs_ && (nowMs - lastDrivePollMs_) < 2500ULL) {
+                if (out.speed_kmh > 0.5f && out.gear != 0u) {
+                    sessionDriveSec_ += static_cast<double>(nowMs - lastDrivePollMs_) * 0.001;
+                }
+            }
+            lastDrivePollMs_ = nowMs;
+            out.session_drive_sec = sessionDriveSec_;
 
             /* 60s 2Hz waveform ring buffer */
             out.ring_head  = veh.ring_head % HK_VEHICLE_RING_LEN;
@@ -634,11 +709,20 @@ public:
             out.home_info_group = hctx.info_group % 3u;
             out.music_playing   = hctx.music_playing;
             out.phone_connected = hctx.phone_connected;
-            out.cast_connected  = hctx.cast_connected;
+            out.cast_connected     = hctx.cast_connected;
+            out.home_charge_widget = hctx.reserved[0];
+            out.home_lang_en       = hctx.reserved[1] ? 1u : 0u;
+            out.tire_unit          = (hctx.reserved[2] >= 1u && hctx.reserved[2] <= 3u) ? hctx.reserved[2] : 2u;
+            out.temp_f             = hctx.reserved[3] ? 1u : 0u;
             std::memcpy(out.music_title, hctx.music_title, sizeof(out.music_title));
             out.music_title[sizeof(out.music_title) - 1] = '\0';
             std::memcpy(out.music_artist, hctx.music_artist, sizeof(out.music_artist));
             out.music_artist[sizeof(out.music_artist) - 1] = '\0';
+            out.music_cur_s    = hctx.music_cur_s;
+            out.music_tot_s    = hctx.music_tot_s;
+            out.music_has_time = (hctx.music_has_time != 0u && hctx.music_tot_s > 0u) ? 1u : 0u;
+            std::memcpy(out.cruise_str, hctx.cruise_str, sizeof(hctx.cruise_str));
+            out.cruise_str[sizeof(out.cruise_str) - 1] = '\0';
             std::memcpy(out.today_trip_str, hctx.today_trip_str, sizeof(out.today_trip_str));
             out.today_trip_str[sizeof(out.today_trip_str) - 1] = '\0';
             std::memcpy(out.today_energy_str, hctx.today_energy_str, sizeof(out.today_energy_str));
@@ -653,6 +737,14 @@ public:
             out.odo_str[sizeof(out.odo_str) - 1] = '\0';
         }
         if (out.home_toolbar_state == 0u) out.home_toolbar_state = 12u;
+        if (out.tire_unit < 1u || out.tire_unit > 3u) out.tire_unit = 2u; /* AE5i/AE7 factory default: kPa */
+        if (out.charge_power_w < 10.0f) {
+            if (std::fabs(out.power_w) >= 10.0f) {
+                out.charge_power_w = std::fabs(out.power_w);
+            } else if (out.pack_voltage_v > 1.0f && std::fabs(out.pack_current_a) >= 0.05f) {
+                out.charge_power_w = std::fabs(out.pack_voltage_v * out.pack_current_a);
+            }
+        }
 
         return haveVeh || ((out.valid_mask & (HAS_PURSER_ECU | HAS_PURSER_BMS)) != 0u);
     }
@@ -706,9 +798,84 @@ public:
         if (std::strcmp(path, "home.tab_state") == 0)      { valOut = static_cast<float>(s.home_toolbar_state ? s.home_toolbar_state : 12u); return true; }
         if (std::strcmp(path, "home.info_group") == 0)     { valOut = static_cast<float>(s.home_info_group % 3u); return true; }
         if (std::strcmp(path, "music.playing") == 0)       { valOut = static_cast<float>(s.music_playing ? 1 : 0); return true; }
+        if (std::strcmp(path, "music.progress") == 0) {
+            if (!s.music_has_time || s.music_tot_s == 0u) { valOut = 0.0f; return false; }
+            float pct = (static_cast<float>(s.music_cur_s) * 100.0f) / static_cast<float>(s.music_tot_s);
+            if (pct < 0.0f) pct = 0.0f;
+            if (pct > 100.0f) pct = 100.0f;
+            valOut = pct;
+            return true;
+        }
+        if (std::strcmp(path, "drive.cruise") == 0)        { valOut = s.cruise ? 1.0f : 0.0f; return s.vehicle_online; }
         if (std::strcmp(path, "phone.connected") == 0)     { valOut = static_cast<float>(s.phone_connected ? 1 : 0); return true; }
         if (std::strcmp(path, "cast.connected") == 0)      { valOut = static_cast<float>(s.cast_connected ? 1 : 0); return true; }
+        if (std::strcmp(path, "home.charge_widget") == 0)  { valOut = static_cast<float>((s.charging || s.home_charge_widget) ? 1 : 0); return true; }
+        if (std::strcmp(path, "home.lang_en") == 0)        { valOut = static_cast<float>(s.home_lang_en ? 1 : 0); return true; }
+        if (std::strcmp(path, "charge.power_kw") == 0)     { valOut = s.charge_power_w * 0.001f; return s.charge_power_w >= 10.0f; }
+        if (std::strcmp(path, "charge.remain_min") == 0)   { valOut = static_cast<float>(s.charge_remain_min); return s.has_charge_remain != 0u; }
+        if (std::strcmp(path, "sys.cpu_pct") == 0)         { valOut = s.sys_cpu_pct; return s.sys_valid != 0u; }
+        if (std::strcmp(path, "sys.mem_pct") == 0)         { valOut = s.sys_mem_pct; return s.sys_valid != 0u; }
+        if (std::strcmp(path, "sys.rss_mb") == 0)          { valOut = s.sys_rss_mb;  return s.sys_valid != 0u; }
         return false;
+    }
+
+    static void formatPressure(uint16_t kpa, uint8_t unit, char *out, size_t cap)
+    {
+        if (unit == 1u) {
+            std::snprintf(out, cap, "%.2f bar", static_cast<double>(kpa) * 0.01);
+        } else if (unit == 3u) {
+            std::snprintf(out, cap, "%.0f psi", static_cast<double>(kpa) * 0.1450377);
+        } else {
+            std::snprintf(out, cap, "%u kPa", static_cast<unsigned>(kpa));
+        }
+    }
+
+    static void formatTireTemp(int16_t tempC, uint8_t tempF, char *out, size_t cap)
+    {
+        if (tempF) {
+            std::snprintf(out, cap, "%.0f\xC2\xB0""F", static_cast<double>(tempC) * 1.8 + 32.0);
+        } else {
+            std::snprintf(out, cap, "%d\xC2\xB0""C", static_cast<int>(tempC));
+        }
+    }
+
+    static bool isBadTripStr(const char *s)
+    {
+        if (!s || !s[0]) return false;
+        return std::strstr(s, "kPa") || std::strstr(s, "kpa") ||
+               std::strstr(s, "bar") || std::strstr(s, "BAR") ||
+               std::strstr(s, "psi") || std::strstr(s, "PSI") ||
+               std::strstr(s, "\xC2\xB0""C") || std::strstr(s, "\xC2\xB0""F");
+    }
+
+    static void formatTimeWithUnits(const char *raw, uint8_t isEn, char *out, size_t cap)
+    {
+        if (!raw || !raw[0]) { std::snprintf(out, cap, "--"); return; }
+        /* Already contains h/min/m units? */
+        if (std::strchr(raw, 'h') || std::strchr(raw, 'H') ||
+            std::strstr(raw, "min") || std::strstr(raw, "MIN")) {
+            std::snprintf(out, cap, "%s", raw);
+            return;
+        }
+        /* H:MM or HH:MM format -> add explicit units */
+        const char *colon = std::strchr(raw, ':');
+        if (colon) {
+            const int hh = std::atoi(raw);
+            const int mm = std::atoi(colon + 1);
+            if (hh > 0) std::snprintf(out, cap, isEn ? "%dh %02dm" : "%dh %02dmin", hh, mm);
+            else std::snprintf(out, cap, isEn ? "%dm" : "%dmin", mm);
+            return;
+        }
+        /* Bare digits -> treat as minutes */
+        bool allDig = true;
+        for (const char *p = raw; *p; ++p) {
+            if (*p < '0' || *p > '9') { allDig = false; break; }
+        }
+        if (allDig) {
+            std::snprintf(out, cap, isEn ? "%sm" : "%smin", raw);
+            return;
+        }
+        std::snprintf(out, cap, "%s", raw);
     }
 
     static bool queryString(const Snapshot &s, const char *path, const char *fmt, char *out, size_t cap)
@@ -721,23 +888,79 @@ public:
             return true;
         }
         if (std::strcmp(path, "home.tab_label") == 0) {
-            std::snprintf(out, cap, "%s", homeTabLabel(s.home_toolbar_state ? s.home_toolbar_state : 12u));
+            if (s.home_lang_en) {
+                const uint8_t tb = s.home_toolbar_state ? s.home_toolbar_state : 12u;
+                const char *en = "Home";
+                switch (tb) {
+                    case 1:
+                    case 2:  en = "Cast"; break;
+                    case 3:  en = "Phone"; break;
+                    case 4:
+                    case 8:  en = "Recents"; break;
+                    case 5:
+                    case 6:
+                    case 7:  en = "Call"; break;
+                    case 9:
+                    case 10: en = "Music"; break;
+                    case 12: en = "Home"; break;
+                    case 13: en = "Settings"; break;
+                    case 14: en = "HaruKaze"; break;
+                    default: en = "Home"; break;
+                }
+                std::snprintf(out, cap, "%s", en);
+            } else {
+                std::snprintf(out, cap, "%s", homeTabLabel(s.home_toolbar_state ? s.home_toolbar_state : 12u));
+            }
             return true;
         }
         if (std::strcmp(path, "home.info_group_name") == 0) {
             std::snprintf(out, cap, "%s", homeInfoGroupName(s.home_info_group));
             return true;
         }
+        if (std::strcmp(path, "home.lang") == 0) {
+            std::snprintf(out, cap, "%s", s.home_lang_en ? "en" : "zh");
+            return true;
+        }
+        if (std::strcmp(path, "charge.remain_str") == 0) {
+            if (!s.has_charge_remain || s.charge_remain_min == 0u) return false;
+            const unsigned h = s.charge_remain_min / 60u;
+            const unsigned m = s.charge_remain_min % 60u;
+            if (h > 0u) std::snprintf(out, cap, "%uh %02um", h, m);
+            else std::snprintf(out, cap, "%um", m);
+            return true;
+        }
         if (std::strcmp(path, "music.title") == 0) {
-            std::snprintf(out, cap, "%s", s.music_title[0] ? s.music_title : "\xE6\x9C\xAA\xE6\x92\xAD\xE6\x94\xBE");
+            std::snprintf(out, cap, "%s", s.music_title[0] ? s.music_title : (s.home_lang_en ? "Not Playing" : "\xE6\x9C\xAA\xE6\x92\xAD\xE6\x94\xBE"));
             return s.music_title[0] != '\0';
         }
         if (std::strcmp(path, "music.artist") == 0) {
-            std::snprintf(out, cap, "%s", s.music_artist[0] ? s.music_artist : (s.phone_connected ? "\xE8\x93\x9D\xE7\x89\x99\xE9\x9F\xB3\xE4\xB9\x90" : "\xE8\xAF\xB7\xE8\xBF\x9E\xE6\x8E\xA5\xE6\x89\x8B\xE6\x9C\xBA"));
+            const char *fb = s.home_lang_en ? (s.phone_connected ? "BT Music" : "Pair Phone")
+                                            : (s.phone_connected ? "\xE8\x93\x9D\xE7\x89\x99\xE9\x9F\xB3\xE4\xB9\x90" : "\xE8\xAF\xB7\xE8\xBF\x9E\xE6\x8E\xA5\xE6\x89\x8B\xE6\x9C\xBA");
+            std::snprintf(out, cap, "%s", s.music_artist[0] ? s.music_artist : fb);
             return s.music_artist[0] != '\0';
         }
         if (std::strcmp(path, "music.state") == 0) {
             std::snprintf(out, cap, "%s", s.music_playing ? "PLAYING" : (s.home_toolbar_state == 9 ? "PAUSED" : "IDLE"));
+            return true;
+        }
+        if (std::strcmp(path, "music.cur_time") == 0) {
+            if (!s.music_has_time || s.music_tot_s == 0u) { std::snprintf(out, cap, "--:--"); return false; }
+            const unsigned cur = (s.music_cur_s <= s.music_tot_s) ? s.music_cur_s : s.music_tot_s;
+            std::snprintf(out, cap, "%02u:%02u", cur / 60u, cur % 60u);
+            return true;
+        }
+        if (std::strcmp(path, "music.tot_time") == 0) {
+            if (!s.music_has_time || s.music_tot_s == 0u) { std::snprintf(out, cap, "--:--"); return false; }
+            std::snprintf(out, cap, "%02u:%02u", s.music_tot_s / 60u, s.music_tot_s % 60u);
+            return true;
+        }
+        if (std::strcmp(path, "drive.cruise_state") == 0) {
+            std::snprintf(out, cap, "%s", s.cruise ? "ON" : "OFF");
+            return true;
+        }
+        if (std::strcmp(path, "drive.cruise_speed") == 0) {
+            if (!s.cruise || !s.cruise_str[0]) { out[0] = '\0'; return false; }
+            std::snprintf(out, cap, "%s", s.cruise_str);
             return true;
         }
         if (std::strcmp(path, "phone.status") == 0) {
@@ -748,18 +971,64 @@ public:
             std::snprintf(out, cap, "%s", s.cast_connected ? "CONNECTED" : "READY");
             return true;
         }
+        if (std::strcmp(path, "tire.unit") == 0) {
+            std::snprintf(out, cap, "%s", (s.tire_unit == 1u) ? "bar" : ((s.tire_unit == 3u) ? "psi" : "kPa"));
+            return true;
+        }
+        if (std::strcmp(path, "tire.front_pressure_str") == 0) {
+            if ((s.valid_mask & HAS_FRONT_TIRE) == 0u) { std::snprintf(out, cap, "--"); return false; }
+            formatPressure(s.front_tire_kpa, s.tire_unit, out, cap);
+            return true;
+        }
+        if (std::strcmp(path, "tire.rear_pressure_str") == 0) {
+            if ((s.valid_mask & HAS_REAR_TIRE) == 0u) { std::snprintf(out, cap, "--"); return false; }
+            formatPressure(s.rear_tire_kpa, s.tire_unit, out, cap);
+            return true;
+        }
+        if (std::strcmp(path, "tire.front_temp_str") == 0) {
+            if ((s.valid_mask & HAS_FRONT_TIRE) == 0u) { std::snprintf(out, cap, "--"); return false; }
+            formatTireTemp(s.front_tire_c, s.temp_f, out, cap);
+            return true;
+        }
+        if (std::strcmp(path, "tire.rear_temp_str") == 0) {
+            if ((s.valid_mask & HAS_REAR_TIRE) == 0u) { std::snprintf(out, cap, "--"); return false; }
+            formatTireTemp(s.rear_tire_c, s.temp_f, out, cap);
+            return true;
+        }
         if (std::strcmp(path, "trip.today_km") == 0) {
-            if (s.today_trip_str[0]) { std::snprintf(out, cap, "%s", s.today_trip_str); return true; }
+            if (s.today_trip_str[0] && !isBadTripStr(s.today_trip_str)) {
+                std::snprintf(out, cap, "%s", s.today_trip_str);
+                return true;
+            }
+            if (s.today_dist_km > 0.0f) {
+                std::snprintf(out, cap, "%.1f km", static_cast<double>(s.today_dist_km));
+                return true;
+            }
             std::snprintf(out, cap, "%.1f km", s.trip_distance_km);
             return s.vehicle_online;
         }
         if (std::strcmp(path, "trip.today_kwh") == 0) {
-            if (s.today_energy_str[0]) { std::snprintf(out, cap, "%s", s.today_energy_str); return true; }
+            if (s.today_energy_str[0] && !isBadTripStr(s.today_energy_str)) {
+                std::snprintf(out, cap, "%s", s.today_energy_str);
+                return true;
+            }
+            if (s.today_dist_km > 0.0f && s.today_avg_wh_km > 0.0f) {
+                const double kwh = static_cast<double>(s.today_dist_km) * static_cast<double>(s.today_avg_wh_km) * 0.001;
+                std::snprintf(out, cap, "%.2f kWh", kwh);
+                return true;
+            }
             std::snprintf(out, cap, "%.2f kWh", s.trip_energy_wh * 0.001);
             return s.vehicle_online;
         }
         if (std::strcmp(path, "trip.today_avg") == 0) {
-            if (s.today_avg_str[0]) { std::snprintf(out, cap, "%s", s.today_avg_str); return true; }
+            if (s.today_avg_str[0] && !isBadTripStr(s.today_avg_str)) {
+                std::snprintf(out, cap, "%s", s.today_avg_str);
+                return true;
+            }
+            if (s.today_avg_wh_km > 0.0f) {
+                std::snprintf(out, cap, "%.1f Wh/km", static_cast<double>(s.today_avg_wh_km));
+                return true;
+            }
             if (s.trip_distance_km >= 0.05) {
                 std::snprintf(out, cap, "%.1f Wh/km", static_cast<double>(s.trip_wh_per_km));
                 return true;
@@ -768,17 +1037,44 @@ public:
             return false;
         }
         if (std::strcmp(path, "trip.today_time") == 0) {
-            if (s.today_time_str[0]) { std::snprintf(out, cap, "%s", s.today_time_str); return true; }
+            if (s.today_time_str[0] && !isBadTripStr(s.today_time_str)) {
+                formatTimeWithUnits(s.today_time_str, s.home_lang_en, out, cap);
+                return true;
+            }
+            if (s.today_time_h > 0u || s.today_time_m > 0u) {
+                if (s.today_time_h > 0u) {
+                    std::snprintf(out, cap, s.home_lang_en ? "%uh %02um" : "%uh %02umin",
+                                  static_cast<unsigned>(s.today_time_h), static_cast<unsigned>(s.today_time_m));
+                } else {
+                    std::snprintf(out, cap, s.home_lang_en ? "%um" : "%umin",
+                                  static_cast<unsigned>(s.today_time_m));
+                }
+                return true;
+            }
+            if (s.session_drive_sec >= 1.0) {
+                const unsigned mins = static_cast<unsigned>(s.session_drive_sec / 60.0);
+                const unsigned hh = mins / 60u;
+                const unsigned mm = mins % 60u;
+                if (hh > 0u) std::snprintf(out, cap, s.home_lang_en ? "%uh %02um" : "%uh %02umin", hh, mm);
+                else std::snprintf(out, cap, s.home_lang_en ? "%um" : "%umin", mm);
+                return true;
+            }
             std::snprintf(out, cap, "--");
             return false;
         }
         if (std::strcmp(path, "trip.trip1_km") == 0) {
-            if (s.trip1_str[0]) { std::snprintf(out, cap, "%s", s.trip1_str); return true; }
+            if (s.trip1_str[0] && !isBadTripStr(s.trip1_str)) {
+                std::snprintf(out, cap, "%s", s.trip1_str);
+                return true;
+            }
             std::snprintf(out, cap, "%.2f km", s.trip_distance_km);
             return s.vehicle_online;
         }
         if (std::strcmp(path, "trip.odo_km") == 0) {
-            if (s.odo_str[0]) { std::snprintf(out, cap, "%s", s.odo_str); return true; }
+            if (s.odo_str[0] && !isBadTripStr(s.odo_str)) {
+                std::snprintf(out, cap, "%s", s.odo_str);
+                return true;
+            }
             std::snprintf(out, cap, "%.1f km", static_cast<double>(s.odo_km));
             return s.vehicle_online;
         }
@@ -1022,6 +1318,8 @@ private:
     uint8_t        trailCount_        = 0;
     uint64_t       lastTrailMs_       = 0;
     uint64_t       lastDiagMs_        = 0;
+    double         sessionDriveSec_   = 0.0;
+    uint64_t       lastDrivePollMs_   = 0;
     char           imuSrc_[32];
 };
 

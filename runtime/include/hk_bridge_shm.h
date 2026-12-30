@@ -51,7 +51,8 @@ enum HkThemeFlags {
     HK_TFLAG_CUSTOM_TAB_BAR   = 1u << 5, /* theme renders its own relocated Home tab preview */
     HK_TFLAG_FULLSCREEN_600   = 1u << 6, /* 1024x600 full-screen QGraphicsScene canvas */
     HK_TFLAG_KEEP_ON_TABS     = 1u << 7, /* stay active while Up/Down browses Home tab rail */
-    HK_TFLAG_DOUBLE_BUF       = 1u << 8  /* 2-slot ping-pong /tmp/hk-theme.fb via theme_fb_active_slot */
+    HK_TFLAG_DOUBLE_BUF       = 1u << 8, /* 2-slot ping-pong /tmp/hk-theme.fb via theme_fb_active_slot */
+    HK_TFLAG_HAS_CHARGING     = 1u << 9  /* active theme renders its own charging view/animation */
 };
 
 /* Layer 2 (native DashTheme01 status items lifted above Layer 1 theme canvas).
@@ -85,7 +86,7 @@ typedef struct HkHomeCtxShm {
     uint8_t  music_playing;        /* +14  1 when tb==10 or active playback */
     uint8_t  phone_connected;      /* +15  1 when BT phone icon visible */
     uint8_t  cast_connected;       /* +16  1 when cast/nav active */
-    uint8_t  reserved[7];          /* +17..23 */
+    uint8_t  reserved[7];          /* +17..23 ([0]=ChargeWidget, [1]=lang_en, [2]=tire_unit(1=bar,2=kPa,3=psi), [3]=temp_f) */
     uint64_t mono_ms;              /* +24  8B aligned CLOCK_MONOTONIC ms */
     char     music_title[96];      /* +32 */
     char     music_artist[64];     /* +128 */
@@ -95,7 +96,11 @@ typedef struct HkHomeCtxShm {
     char     today_time_str[24];   /* +264 */
     char     trip1_str[24];        /* +288 */
     char     odo_str[24];          /* +312 */
-    uint8_t  pad[176];             /* +336..511 */
+    uint32_t music_cur_s;          /* +336  current playback seconds (from Api_BtPhone::m_signal_playingTime) */
+    uint32_t music_tot_s;          /* +340  total track seconds */
+    uint8_t  music_has_time;       /* +344  1 when music_tot_s > 0 */
+    char     cruise_str[15];       /* +345..359  target cruise speed text scraped from BKT_CRUISE */
+    uint8_t  pad[152];             /* +360..511 */
 } HkHomeCtxShm;
 
 #ifdef __cplusplus

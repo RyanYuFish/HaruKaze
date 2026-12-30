@@ -63,6 +63,13 @@ for b in hk-install hkd hk-netcheck; do
   fi
 done
 
+# Start hkd before inbox staging so the active theme begins rendering immediately at boot.
+ifconfig lo 127.0.0.1 up 2>/dev/null || true
+if [ -x "$R/bin/hkd" ] && ! pidof hkd >/dev/null 2>&1; then
+  "$R/bin/hkd" --port 10088 --root "$R" >/dev/null 2>&1 &
+  log "hkd started early on dedicated port 10088 (HKTP/1, no SSH)"
+fi
+
 export LD_LIBRARY_PATH=/tmp/sp/usr/local/qt/lib:/tmp/sp/usr/local/lib:/usr/local/qt/lib:/usr/local/lib
 for h in "$SRC"/inbox/*.hkp; do
   [ -f "$h" ] || continue
@@ -79,13 +86,6 @@ for h in "$SRC"/inbox/hk-probe-*.hkp; do
   out=$("$R/bin/hk-install" "$h" 2>&1)
   log "install $base rc=$? $out"
 done
-
-ifconfig lo 127.0.0.1 up 2>/dev/null || true
-if [ -x "$R/bin/hkd" ] && ! pidof hkd >/dev/null 2>&1; then
-  "$R/bin/hkd" --port 10088 --root "$R" >/dev/null 2>&1 &
-  sleep 1
-  log "hkd started on dedicated port 10088 (HKTP/1, no SSH)"
-fi
 
 if [ -x "$R/bin/hk-netcheck" ]; then
   net_out=$("$R/bin/hk-netcheck" "$R/bin/hkd" "$R/bin/hk-install" "$R/inbox/hk-sysinfo-1.0.0.hkp" 2>&1)

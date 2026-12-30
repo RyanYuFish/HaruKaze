@@ -264,10 +264,205 @@ int main()
     assert(hk_telem::Reader::queryString(s, "trip.today_km", nullptr, qtxt, sizeof(qtxt)) &&
            std::strcmp(qtxt, "18.4 km") == 0);
 
+    // 6. v0.11.9: native charging time/power & English language propagation
+    {
+        HkVehicleShm cv = fullVeh;
+        cv.seq += 2;
+        cv.flags &= ~HK_VFLAG_PLATFORM_AE7;
+        cv.bike_type = 0x10;
+        cv.power_w = 0.0f;
+        uint16_t rawMinInvalid = 0x03FFu;
+        std::memcpy(&cv.raw_vi3[15], &rawMinInvalid, 2);
+        uint16_t rawChgAe5 = 31240u; // 1240 W
+        std::memcpy(&cv.raw_charger[6], &rawChgAe5, 2);
+        writeBlob(vPath, &cv, sizeof(cv));
+        hk_telem::Snapshot cs{};
+        assert(rdr.poll(cs, 5100));
+        assert(cs.has_charge_remain == 0u);
+        assert(!hk_telem::Reader::queryString(cs, "charge.remain_str", nullptr, qtxt, sizeof(qtxt)));
+        assert(approx(cs.charge_power_w, 1240.0f, 1.0f));
+        assert(hk_telem::Reader::queryNumber(cs, "charge.power_kw", qv) && approx(qv, 1.24f, 0.01f));
+
+        cv.seq += 2;
+        cv.flags |= HK_VFLAG_PLATFORM_AE7;
+        uint16_t rawMin85 = 85u;
+        std::memcpy(&cv.raw_vi3[15], &rawMin85, 2);
+        uint16_t rawChgAe7 = 1500u; // 1500 W direct
+        std::memcpy(&cv.raw_charger[6], &rawChgAe7, 2);
+        writeBlob(vPath, &cv, sizeof(cv));
+        assert(rdr.poll(cs, 5200));
+        assert(cs.has_charge_remain == 1u && cs.charge_remain_min == 85u);
+        assert(hk_telem::Reader::queryString(cs, "charge.remain_str", nullptr, qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "1h 25m") == 0);
+        assert(approx(cs.charge_power_w, 1500.0f, 1.0f));
+
+        // 45 min + fallback V*I when charger word, power_w, and Purser are absent
+        ::unlink(pPath);
+        hk_telem::Reader noPurser(vPath, "/tmp/test-hk-purser-none.shm", dPath, cPath);
+        cv.seq += 2;
+        uint16_t rawMin45 = 45u;
+        std::memcpy(&cv.raw_vi3[15], &rawMin45, 2);
+        uint16_t rawZero = 0u;
+        std::memcpy(&cv.raw_charger[6], &rawZero, 2);
+        cv.power_w = 0.0f;
+        cv.pack_voltage_v = 74.0f;
+        cv.pack_current_a = -15.0f;
+        writeBlob(vPath, &cv, sizeof(cv));
+        assert(noPurser.poll(cs, 5300));
+        assert(hk_telem::Reader::queryString(cs, "charge.remain_str", nullptr, qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "45m") == 0);
+        assert(approx(cs.charge_power_w, 1110.0f, 2.0f));
+
+        // Language EN + call_log label + empty music fallbacks
+        hctx.seq += 2;
+        hctx.toolbar_state = 4u; // call_log
+        hctx.reserved[1] = 1u;   // English
+        hctx.music_title[0] = '\0';
+        hctx.music_artist[0] = '\0';
+        hctx.phone_connected = 1u;
+        writeBlob(cPath, &hctx, sizeof(hctx));
+        assert(rdr.poll(cs, 5400));
+        assert(cs.home_lang_en == 1u);
+        assert(hk_telem::Reader::queryString(cs, "home.lang", nullptr, qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "en") == 0);
+        assert(hk_telem::Reader::queryString(cs, "home.tab_label", nullptr, qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "Recents") == 0);
+        assert(!hk_telem::Reader::queryString(cs, "music.title", nullptr, qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "Not Playing") == 0);
+        assert(!hk_telem::Reader::queryString(cs, "music.artist", nullptr, qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "BT Music") == 0);
+
+        // 7. v0.11.10: tire unit sync (kPa/bar/psi, C/F), poisoned trip scrub, time unit normalization
+        cv.seq += 2;
+        cv.front_tire_kpa = 200; cv.front_tire_c = 28;
+        cv.rear_tire_kpa = 230; cv.rear_tire_c = 31;
+        cv.trip_distance_km = 12.34;
+        cv.trip_energy_wh = 456.0;
+        cv.trip_wh_per_km = 36.9f;
+        cv.valid_mask |= hk_telem::HAS_FRONT_TIRE | hk_telem::HAS_REAR_TIRE;
+        writeBlob(vPath, &cv, sizeof(cv));
+        std::snprintf(hctx.trip1_str, sizeof(hctx.trip1_str), "200 kPa");
+        std::snprintf(hctx.today_trip_str, sizeof(hctx.today_trip_str), "200 kPa");
+        std::snprintf(hctx.today_avg_str, sizeof(hctx.today_avg_str), "230 kPa");
+        std::snprintf(hctx.today_time_str, sizeof(hctx.today_time_str), "0:15");
+        hctx.seq += 2;
+        hctx.reserved[1] = 0u; // zh
+        hctx.reserved[2] = 0u; // unknown -> default kPa
+        hctx.reserved[3] = 0u; // C
+        writeBlob(cPath, &hctx, sizeof(hctx));
+        assert(noPurser.poll(cs, 5500));
+        assert(hk_telem::Reader::queryString(cs, "tire.front_pressure_str", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "200 kPa") == 0);
+        assert(hk_telem::Reader::queryString(cs, "tire.front_temp_str", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "28\xC2\xB0""C") == 0);
+        assert(hk_telem::Reader::queryString(cs, "trip.trip1_km", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "12.34 km") == 0);
+        assert(hk_telem::Reader::queryString(cs, "trip.today_km", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "12.3 km") == 0);
+        assert(hk_telem::Reader::queryString(cs, "trip.today_avg", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "36.9 Wh/km") == 0);
+        assert(hk_telem::Reader::queryString(cs, "trip.today_time", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "15min") == 0);
+
+        hctx.seq += 2;
+        hctx.reserved[1] = 1u; // en
+        hctx.reserved[2] = 1u; // bar
+        hctx.reserved[3] = 1u; // F
+        std::snprintf(hctx.today_time_str, sizeof(hctx.today_time_str), "1:05");
+        writeBlob(cPath, &hctx, sizeof(hctx));
+        assert(noPurser.poll(cs, 5600));
+        assert(hk_telem::Reader::queryString(cs, "tire.front_pressure_str", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "2.00 bar") == 0);
+        assert(hk_telem::Reader::queryString(cs, "tire.front_temp_str", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "82\xC2\xB0""F") == 0);
+        assert(hk_telem::Reader::queryString(cs, "trip.today_time", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "1h 05m") == 0);
+
+        hctx.seq += 2;
+        hctx.reserved[2] = 3u; // psi
+        std::snprintf(hctx.today_time_str, sizeof(hctx.today_time_str), "18");
+        writeBlob(cPath, &hctx, sizeof(hctx));
+        assert(noPurser.poll(cs, 5700));
+        assert(hk_telem::Reader::queryString(cs, "tire.front_pressure_str", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "29 psi") == 0);
+        assert(hk_telem::Reader::queryString(cs, "trip.today_time", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "18m") == 0);
+
+        // 8. v0.11.11: tb==8 (DashTheme01::showCallLog branch 2) -> call_log, NOT home;
+        //    plus native TripInfo_2 fallback when home context strings are empty.
+        hctx.seq += 2;
+        hctx.toolbar_state = 8u;
+        hctx.reserved[1] = 0u; // zh
+        hctx.today_trip_str[0] = '\0';
+        hctx.today_energy_str[0] = '\0';
+        hctx.today_avg_str[0] = '\0';
+        hctx.today_time_str[0] = '\0';
+        writeBlob(cPath, &hctx, sizeof(hctx));
+        cv.seq += 2;
+        cv.raw_trip2[0] = 245;  // 24.5 km
+        cv.raw_trip2[2] = 400;  // 40.0 Wh/km
+        cv.raw_trip2[4] = 1;    // 1 h
+        cv.raw_trip2[5] = 12;   // 12 min
+        writeBlob(vPath, &cv, sizeof(cv));
+        assert(noPurser.poll(cs, 5800));
+        assert(hk_telem::Reader::queryString(cs, "home.tab_name", nullptr, qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "call_log") == 0);
+        assert(hk_telem::Reader::queryString(cs, "home.tab_label", nullptr, qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "\xE9\x80\x9A\xE8\xAF\x9D\xE8\xAE\xB0\xE5\xBD\x95") == 0);
+        assert(hk_telem::Reader::queryString(cs, "trip.today_km", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "24.5 km") == 0);
+        assert(hk_telem::Reader::queryString(cs, "trip.today_avg", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "40.0 Wh/km") == 0);
+        assert(hk_telem::Reader::queryString(cs, "trip.today_kwh", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "0.98 kWh") == 0);
+        assert(hk_telem::Reader::queryString(cs, "trip.today_time", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "1h 12min") == 0);
+        hctx.seq += 2;
+        hctx.reserved[1] = 1u; // en
+        writeBlob(cPath, &hctx, sizeof(hctx));
+        assert(noPurser.poll(cs, 5900));
+        assert(hk_telem::Reader::queryString(cs, "home.tab_label", nullptr, qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "Recents") == 0);
+        assert(hk_telem::Reader::queryString(cs, "trip.today_time", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "1h 12m") == 0);
+
+        // 9. v0.11.12: music playback progress/timestamps + cruise control mapping
+        hctx.seq += 2;
+        hctx.music_playing = 1u;
+        hctx.music_has_time = 1u;
+        hctx.music_cur_s = 84u;  // 01:24
+        hctx.music_tot_s = 228u; // 03:48
+        std::snprintf(hctx.cruise_str, sizeof(hctx.cruise_str), "45 km/h");
+        writeBlob(cPath, &hctx, sizeof(hctx));
+        cv.seq += 2;
+        cv.flags |= HK_VFLAG_CRUISE;
+        writeBlob(vPath, &cv, sizeof(cv));
+        assert(noPurser.poll(cs, 6000));
+        assert(hk_telem::Reader::queryNumber(cs, "music.progress", qv) && approx(qv, 36.84f, 0.2f));
+        assert(hk_telem::Reader::queryString(cs, "music.cur_time", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "01:24") == 0);
+        assert(hk_telem::Reader::queryString(cs, "music.tot_time", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "03:48") == 0);
+        assert(hk_telem::Reader::queryNumber(cs, "drive.cruise", qv) && approx(qv, 1.0f));
+        assert(hk_telem::Reader::queryString(cs, "drive.cruise_state", nullptr, qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "ON") == 0);
+        assert(hk_telem::Reader::queryString(cs, "drive.cruise_speed", "%s", qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "45 km/h") == 0);
+
+        cv.seq += 2;
+        cv.flags &= ~HK_VFLAG_CRUISE;
+        writeBlob(vPath, &cv, sizeof(cv));
+        assert(noPurser.poll(cs, 6100));
+        assert(hk_telem::Reader::queryString(cs, "drive.cruise_state", nullptr, qtxt, sizeof(qtxt)) &&
+               std::strcmp(qtxt, "OFF") == 0);
+        assert(!hk_telem::Reader::queryString(cs, "drive.cruise_speed", "%s", qtxt, sizeof(qtxt)) &&
+               qtxt[0] == '\0');
+    }
+
     ::unlink(vPath);
     ::unlink(pPath);
     ::unlink(dPath);
     ::unlink(cPath);
-    std::printf("PASS test_telemetry (v0.11.0 HkHomeCtxShm + AE5i ctrl temp gate + Purser fusion)\n");
+    std::printf("PASS test_telemetry (v0.11.12: music progress + cruise mapping + tb=8 call_log + TripInfo_2 + tire units)\n");
     return 0;
 }

@@ -429,11 +429,12 @@ int installThemePackage(const QString &id, const QString &name, const QString &v
         if (!claimed) return fail("E_IO: cannot create theme staging dir");
     }
 
-    bool hasHome = false, hasWall = false, hasBoot = false, hasShut = false;
+    bool hasHome = false, hasWall = false, hasBoot = false, hasShut = false, hasSettings = false;
     for (size_t i = 0; i < entries.size(); ++i) {
         if (!entries[i].isFile) continue;
         const QString &rel = entries[i].path;
         if (rel == QLatin1String("home/layout.json")) hasHome = true;
+        if (rel == QLatin1String("home/settings.json")) hasSettings = true;
         if (rel.startsWith(QLatin1String("home/bin/"))) hasHome = true;
         if (rel.startsWith(QLatin1String("wallpaper/"))) hasWall = true;
         if (rel == QLatin1String("anim/boot.mkv")) hasBoot = true;
@@ -479,6 +480,7 @@ int installThemePackage(const QString &id, const QString &name, const QString &v
     th.insert(QLatin1String("has_wallpaper"), hasWall);
     th.insert(QLatin1String("has_boot_anim"), hasBoot);
     th.insert(QLatin1String("has_shutdown_anim"), hasShut);
+    th.insert(QLatin1String("has_settings"), hasSettings);
 
     for (int i = arr.size() - 1; i >= 0; --i) {
         if (arr.at(i).toObject().value(QLatin1String("id")).toString() == id) arr.removeAt(i);

@@ -179,7 +179,7 @@ protected:
             uint8_t  u8[64];
         };
 
-        Scratch vi1{}, vi2{}, vi3{}, lamp{}, batt{}, tripTot{}, trip1{}, tire{}, sys{}, chg{}, pilot{};
+        Scratch vi1{}, vi2{}, vi3{}, lamp{}, batt{}, tripTot{}, trip1{}, trip2{}, tire{}, sys{}, chg{}, pilot{};
         if (fnVi1_)     fnVi1_(&vi1, self);
         if (fnVi2_)     fnVi2_(&vi2, self);
         if (!vi2SeenOnline_ && ((vi2.u32[0] | vi2.u32[1] | vi2.u32[2] | vi2.u32[3]) != 0u)) {
@@ -190,6 +190,7 @@ protected:
         if (fnBatt_)    fnBatt_(&batt, self);
         if (fnTripTot_) fnTripTot_(&tripTot, self);
         if (fnTrip1_)   fnTrip1_(&trip1, self);
+        if (fnTrip2_)   fnTrip2_(&trip2, self);
         if (fnTire_)    fnTire_(&tire, self);
         if (fnSys_)     fnSys_(&sys, self);
         if (fnChg_)     fnChg_(&chg, self);
@@ -381,7 +382,8 @@ protected:
         } else {
             if (reinterpret_cast<const uint8_t *>(lamp.u32)[3]) flags |= HK_VFLAG_TCS_ACTIVE;
             if (reinterpret_cast<const uint8_t *>(lamp.u32)[1]) flags |= HK_VFLAG_ABS_FAULT;
-            if ((lampB5 & 0xC0u) || accStat) flags |= HK_VFLAG_CRUISE;
+            // Only lamp[5] bits[7:6] == 1 means active cruise control (accStat is ignition ACC key-on!).
+            if (((lampB5 >> 6) & 0x03u) == 1u) flags |= HK_VFLAG_CRUISE;
         }
         if (isHold)     flags |= HK_VFLAG_AUTO_HOLD;
         if (lampB4 & 0x30u) flags |= HK_VFLAG_SIDE_STAND;
@@ -491,6 +493,7 @@ protected:
         memcpy(shm_->raw_batt,     batt.u8,     sizeof(shm_->raw_batt));
         memcpy(shm_->raw_trip_tot, tripTot.i32, sizeof(shm_->raw_trip_tot));
         memcpy(shm_->raw_trip1,    trip1.i32,   sizeof(shm_->raw_trip1));
+        memcpy(shm_->raw_trip2,    trip2.i32,   sizeof(shm_->raw_trip2));
         memcpy(shm_->raw_tire,     tire.u8,     sizeof(shm_->raw_tire));
         memcpy(shm_->raw_sys,      sys.u32,     sizeof(shm_->raw_sys));
         memcpy(shm_->raw_charger,  chg.u8,      sizeof(shm_->raw_charger));
@@ -951,6 +954,7 @@ private:
         fnBatt_    = reinterpret_cast<FnSret>(lookupSym("_ZN12MCUCOMModule24mcucom_get_power_batteryEv"));
         fnTripTot_ = reinterpret_cast<FnSret>(lookupSym("_ZN12MCUCOMModule25mcucom_get_TripInfo_totalEv"));
         fnTrip1_   = reinterpret_cast<FnSret>(lookupSym("_ZN12MCUCOMModule21mcucom_get_TripInfo_1Ev"));
+        fnTrip2_   = reinterpret_cast<FnSret>(lookupSym("_ZN12MCUCOMModule21mcucom_get_TripInfo_2Ev"));
         fnTire_    = reinterpret_cast<FnSret>(lookupSym("_ZN12MCUCOMModule19mcucom_get_tireInfoEv"));
         fnSys_     = reinterpret_cast<FnSret>(lookupSym("_ZN12MCUCOMModule19mcucom_get_sysStateEv"));
         fnChg_     = reinterpret_cast<FnSret>(lookupSym("_ZN12MCUCOMModule25mcucom_get_NowChargerDataEv"));
@@ -1166,7 +1170,7 @@ private:
 
     FnSret fnVi1_ = nullptr, fnVi2_ = nullptr, fnVi3_ = nullptr;
     FnSret fnLamp_ = nullptr, fnBatt_ = nullptr, fnTripTot_ = nullptr;
-    FnSret fnTrip1_ = nullptr, fnTire_ = nullptr, fnSys_ = nullptr;
+    FnSret fnTrip1_ = nullptr, fnTrip2_ = nullptr, fnTire_ = nullptr, fnSys_ = nullptr;
     FnSret fnChg_ = nullptr, fnPilot_ = nullptr;
     FnScalarInt fnPwrOn_ = nullptr, fnAccStat_ = nullptr;
     FnScalarU8  fnCfRide_ = nullptr;

@@ -1004,6 +1004,7 @@ inline QString buildFactoryGuideText(int focusZone, const QString &curCatId)
 {
     if (focusZone == 0) return QString::fromUtf8("按「BACK」返回仪表   按「SET」选择");
     if (focusZone == 2) return QString::fromUtf8("按「BACK」返回   按「SET」确认");
+    if (focusZone == 3) return QString::fromUtf8("按「BACK」保存生效   左右/SET切换");
     if (curCatId == QLatin1String("settings")) return QString::fromUtf8("按「BACK」返回   按「SET」切换");
     if (curCatId == QLatin1String("inbox"))    return QString::fromUtf8("按「BACK」返回   按「SET」管理");
     return QString::fromUtf8("按「BACK」返回   按「SET」启动   长按管理");

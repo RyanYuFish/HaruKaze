@@ -12,6 +12,7 @@
 #include <QtCore/qbytearray.h>
 #include <QtCore/qcoreapplication.h>
 #include <QtCore/qelapsedtimer.h>
+#include <QtCore/qmetaobject.h>
 #include <QtCore/qpointer.h>
 #include <QtCore/qrect.h>
 #include <QtCore/qstring.h>
@@ -1069,7 +1070,8 @@ enum HkSceneBucket : uint8_t {
     BKT_READY,
     BKT_GEAR,
     BKT_CRUISE,
-    BKT_RADAR
+    BKT_RADAR,
+    BKT_CAST_QR
 };
 
 class HkThemeSceneItem : public QGraphicsItem
@@ -1152,6 +1154,121 @@ private:
 static bool g_themePaintInFlight = false;
 static void markThemePaintDone() { g_themePaintInFlight = false; }
 
+// Zero-moc Qt5 listener hooked to Api_BtPhone::m_signal_playingTime(QString).
+// Uses raw QMetaObject::connect by signal index so libharukaze.so has zero link-time
+// dependency on libspbluetooth / libdashclustormodule.so and runs on both AE5i & AE7.
+class HkMusicTimeListener : public QObject
+{
+public:
+    explicit HkMusicTimeListener(QObject *parent = nullptr) : QObject(parent) {}
+    ~HkMusicTimeListener() override
+    {
+        if (conn_) QObject::disconnect(conn_);
+    }
+
+    bool tryAttach()
+    {
+        if (attached_) return true;
+        typedef void *(*FnGetInst)();
+        void *h = ::dlopen("/application/lib/module/libdashclustormodule.so", RTLD_LAZY | RTLD_NOLOAD);
+        FnGetInst fnInst = nullptr;
+        const QMetaObject *btMeta = nullptr;
+        if (h) {
+            fnInst = reinterpret_cast<FnGetInst>(::dlsym(h, "_ZN11Api_BtPhone11getInstanceEv"));
+            btMeta = reinterpret_cast<const QMetaObject *>(::dlsym(h, "_ZN11Api_BtPhone16staticMetaObjectE"));
+            ::dlclose(h);
+        }
+        if (!fnInst) fnInst = reinterpret_cast<FnGetInst>(::dlsym(RTLD_DEFAULT, "_ZN11Api_BtPhone11getInstanceEv"));
+        if (!btMeta) btMeta = reinterpret_cast<const QMetaObject *>(::dlsym(RTLD_DEFAULT, "_ZN11Api_BtPhone16staticMetaObjectE"));
+        if (!fnInst || !btMeta) return false;
+        QObject *btObj = reinterpret_cast<QObject *>(fnInst());
+        if (!btObj) return false;
+        const int sigIdx = btMeta->indexOfSignal("m_signal_playingTime(QString)");
+        if (sigIdx < 0) return false;
+        const int slotIdx = QObject::staticMetaObject.methodCount();
+        conn_ = QMetaObject::connect(btObj, sigIdx, this, slotIdx, Qt::AutoConnection, nullptr);
+        attached_ = static_cast<bool>(conn_);
+        if (attached_) {
+            std::fprintf(stderr, "[HK-HOME] music_time_listener attached sig=%d slot=%d\n", sigIdx, slotIdx);
+            std::fflush(stderr);
+        }
+        return attached_;
+    }
+
+    int qt_metacall(QMetaObject::Call c, int id, void **args) override
+    {
+        id = QObject::qt_metacall(c, id, args);
+        if (id < 0) return id;
+        if (c == QMetaObject::InvokeMetaMethod && id == 0 && args && args[1]) {
+            parseTime(*reinterpret_cast<const QString *>(args[1]));
+            return -1;
+        }
+        return id;
+    }
+
+    void reset()
+    {
+        curS_ = 0u;
+        totS_ = 0u;
+        hasTime_ = 0u;
+    }
+
+    uint32_t curS() const { return curS_; }
+    uint32_t totS() const { return totS_; }
+    uint8_t  hasTime() const { return hasTime_; }
+
+private:
+    static bool parsePartToSec(const QString &part, uint32_t &out, bool &isMsLike)
+    {
+        const QString p = part.trimmed();
+        if (p.isEmpty()) return false;
+        const int colon = p.indexOf(QLatin1Char(':'));
+        if (colon > 0) {
+            bool okM = false, okS = false;
+            const int mm = p.left(colon).toInt(&okM);
+            const int ss = p.mid(colon + 1).toInt(&okS);
+            if (!okM || !okS || mm < 0 || ss < 0 || ss >= 60) return false;
+            out = static_cast<uint32_t>(mm * 60 + ss);
+            isMsLike = false;
+            return true;
+        }
+        bool ok = false;
+        const qlonglong v = p.toLongLong(&ok);
+        if (!ok || v < 0) return false;
+        out = static_cast<uint32_t>(v);
+        isMsLike = (v >= 10000);
+        return true;
+    }
+
+    void parseTime(const QString &raw)
+    {
+        const int sep = raw.indexOf(QLatin1Char('|')) >= 0
+                      ? raw.indexOf(QLatin1Char('|'))
+                      : raw.indexOf(QLatin1Char('/'));
+        if (sep <= 0) return;
+        uint32_t c = 0u, t = 0u;
+        bool cms = false, tms = false;
+        if (!parsePartToSec(raw.left(sep), c, cms) || !parsePartToSec(raw.mid(sep + 1), t, tms)) {
+            return;
+        }
+        if (tms || cms || t >= 36000u) {
+            c /= 1000u;
+            t /= 1000u;
+        }
+        if (t > 0u && t <= 14400u) {
+            curS_ = (c <= t) ? c : t;
+            totS_ = t;
+            hasTime_ = 1u;
+        }
+    }
+
+    QMetaObject::Connection conn_;
+    bool attached_ = false;
+    volatile uint32_t curS_ = 0u;
+    volatile uint32_t totS_ = 0u;
+    volatile uint8_t  hasTime_ = 0u;
+};
+
 class HkHomeThemeController : public QObject
 {
 public:
@@ -1159,8 +1276,11 @@ public:
 
     struct ItemEntry {
         QGraphicsItem *item = nullptr;
+        QGraphicsItem *origParent = nullptr;
+        Qt::TransformationMode origTransMode = Qt::SmoothTransformation;
         HkSceneBucket bucket = BKT_CONTENT;
         float origZ = 0.0f;
+        qreal origScale = 1.0;
         QPointF origPos;
         QPointF lastStockPos;
         QPointF modePinPos;
@@ -1182,7 +1302,7 @@ public:
             host_->installEventFilter(this);
         }
         ensureSceneAttached();
-        syncPollRate(100);
+        syncPollRate(20);
         if (host_ && host_->isVisible()) {
             sendCtlByte('T');
         }
@@ -1192,10 +1312,17 @@ public:
     {
         if (pollTimer_) { killTimer(pollTimer_); pollTimer_ = 0; }
         disconnectModeSignals();
+        delete musicListener_;
+        musicListener_ = nullptr;
         if (view_ && view_->viewport()) view_->viewport()->removeEventFilter(this);
         if (host_) host_->removeEventFilter(this);
         leaveThemeScene("dtor");
         if (themeScene_) {
+            if (qrBgItem_) {
+                if (qrBgItem_->scene() == themeScene_) themeScene_->removeItem(qrBgItem_);
+                delete qrBgItem_;
+                qrBgItem_ = nullptr;
+            }
             if (sceneItem_) {
                 if (sceneItem_->scene() == themeScene_) themeScene_->removeItem(sceneItem_);
                 delete sceneItem_;
@@ -1254,6 +1381,9 @@ protected:
                 }
                 suspendedSent_ = false;
                 wakeGraceUntilMs_ = nowMs + 700ULL;
+                lastChargeCheckMs_ = 0;
+                lastSubpageCheckMs_ = 0;
+                lastLangCheckMs_ = 0;
                 needFullBlit_ = true;
                 sendCtlByte('T');
                 syncPollRate(33);
@@ -1268,12 +1398,35 @@ protected:
         const uint64_t nowMs = hk_monotonic_ms();
 
         if (!ensureSceneAttached()) {
-            syncPollRate(100);
+            const bool explicitStock = (snap_.theme_magic == HK_THEME_MAGIC) &&
+                                       (std::strcmp(snap_.active_theme_id, "stock") == 0);
+            const bool bootWait = !explicitStock && (nowMs < bootWaitUntilMs_);
+            syncPollRate(bootWait ? 20 : 100);
             return;
         }
 
-        // 1. Parked ChargeWidget MUST see stockScene_ immediately.
-        if (isChargeActive()) {
+        // 1. Refresh theme metadata early so charging view opt-in is known before yielding.
+        refreshThemeSnapshot();
+        const int tb = queryHostToolbar();
+        if (tb != lastToolbar_) {
+            lastToolbar_ = tb;
+            hk_veh::setHomeToolbarState(static_cast<uint8_t>(tb & 0xFF));
+            lastChargeCheckMs_ = 0;
+            lastSubpageCheckMs_ = 0;
+        }
+        const bool guardChg = hk_guard::isShowingCharge();
+        if (guardChg) {
+            cachedChargeVis_ = true;
+            lastChargeCheckMs_ = nowMs;
+        } else if (nowMs >= lastChargeCheckMs_ + 250ULL || lastChargeCheckMs_ == 0) {
+            lastChargeCheckMs_ = nowMs;
+            cachedChargeVis_ = isChargeActive();
+        }
+        const bool chargeVis = cachedChargeVis_;
+        updateHomeContext(tb, chargeVis, nowMs);
+
+        // 2. Parked ChargeWidget: yield to stock only if the active theme lacks a charging view.
+        if (chargeVis && (snap_.theme_flags & HK_TFLAG_HAS_CHARGING) == 0u) {
             tabYielding_ = false;
             if (inThemeScene_) leaveThemeScene("charge");
             pauseEngineKeepingScene();
@@ -1281,34 +1434,30 @@ protected:
             return;
         }
 
-        // 2. Full-screen subpages (Settings/Music/HaruKaze/EasyConnect/PasswordUL/Dialog):
+        // 3. Full-screen subpages (Settings/Music/HaruKaze/EasyConnect/PasswordUL/Dialog):
         //    keep themeScene_ attached & fbMap_ resident for 0 ms zero-flash BACK return,
-        //    only pause hk-theme CPU.
-        if (isSubpageCovering()) {
+        //    only pause hk-theme CPU. Small corner overlays (e.g. easter eggs) are ignored.
+        if (nowMs >= lastSubpageCheckMs_ + 200ULL || lastSubpageCheckMs_ == 0) {
+            lastSubpageCheckMs_ = nowMs;
+            cachedSubpage_ = isSubpageCovering();
+        }
+        if (cachedSubpage_) {
             tabYielding_ = false;
             pauseEngineKeepingScene();
             syncPollRate(250);
             return;
         }
 
-        // 3. Refresh theme metadata + live Home context (toolbar tab, FN7 group, music/phone/cast)
-        refreshThemeSnapshot();
-        const int tb = queryHostToolbar();
-        if (tb != lastToolbar_) {
-            lastToolbar_ = tb;
-            hk_veh::setHomeToolbarState(static_cast<uint8_t>(tb & 0xFF));
-        }
-        updateHomeContext(tb, nowMs);
-
         // 4. Yield rules:
-        //    - Active call / incoming / outgoing / call log (tb in 4..7): ALWAYS yield to stockScene_.
-        //    - Schema-2 themes (HK_TFLAG_KEEP_ON_TABS): STAY ACTIVE across Cast/Phone/Music/Home/
-        //      Settings/HaruKaze tabs so every tab renders its newly designed themed view!
+        //    - Active incoming / outgoing / in-call states (tb in 5..7): ALWAYS yield to stockScene_.
+        //      Note: call_log browsing (tb == 4) stays inside the themed phone view.
+        //    - Schema-2 themes (HK_TFLAG_KEEP_ON_TABS): STAY ACTIVE across Cast/Phone/CallLog/
+        //      Music/Home/Settings/HaruKaze tabs so every tab renders its themed view!
         //    - Legacy schema-1 themes: yield on non-Home tabs unless custom_tab_bar opt-in.
-        const bool isCallOrLog = (tb == 4 || tb == 5 || tb == 6 || tb == 7);
+        const bool isActiveCall = (tb == 5 || tb == 6 || tb == 7);
         const bool keepOnTabs = (snap_.theme_flags & HK_TFLAG_KEEP_ON_TABS) != 0u;
         const bool customTabOptIn = (snap_.theme_flags & HK_TFLAG_CUSTOM_TAB_BAR) != 0u;
-        const bool needYield = isCallOrLog ||
+        const bool needYield = isActiveCall ||
                                (!keepOnTabs && ((tb == 10) || (tb != 12 && !customTabOptIn)));
 
         if (needYield) {
@@ -1353,13 +1502,16 @@ protected:
             unmapThemeDirty();
             fbFrame_ = 0;
             needFullBlit_ = true;
-            syncPollRate(100);
+            const bool explicitStock = (snap_.theme_magic == HK_THEME_MAGIC) &&
+                                       (std::strcmp(snap_.active_theme_id, "stock") == 0);
+            const bool bootWait = !explicitStock && (nowMs < bootWaitUntilMs_);
+            syncPollRate(bootWait ? 20 : 100);
             return;
         }
 
-        const int wantMs = (snap_.theme_poll_ms >= 16 && snap_.theme_poll_ms <= 250)
+        const int wantMs = (snap_.theme_poll_ms >= 33 && snap_.theme_poll_ms <= 250)
                          ? static_cast<int>(snap_.theme_poll_ms)
-                         : ((snap_.theme_flags & HK_TFLAG_FPS60) ? kFps60TimerMs : 33);
+                         : 33;
         syncPollRate(wantMs);
 
         const quint32 frame = peekThemeFrame();
@@ -1368,12 +1520,15 @@ protected:
             return;
         }
 
-        // Sync scene classification (across stockScene_ + themeScene_) & enforce Layer-2 migration
-        const int curTotal = (stockScene_ ? stockScene_->items().size() : 0) +
-                             (themeScene_ ? themeScene_->items().size() : 0);
-        const bool needFullRescan = ((++tickDiv_ % 15u) == 0u) || (curTotal != lastSceneCount_);
-        if (needFullRescan) {
-            classifySceneItems();
+        // Throttle expensive QGraphicsScene::items() allocations to 500 ms cadence.
+        if (!inThemeScene_ || nowMs >= lastClassifyMs_ + 500ULL) {
+            lastClassifyMs_ = nowMs;
+            const int curTotal = (stockScene_ ? stockScene_->items().size() : 0) +
+                                 (themeScene_ ? themeScene_->items().size() : 0);
+            if (!inThemeScene_ || ((++tickDiv_ % 2u) == 0u) || (curTotal != lastSceneCount_)) {
+                classifySceneItems();
+            }
+            if (inThemeScene_) syncThemeSceneMigration();
         }
 
         if (!inThemeScene_) {
@@ -1385,7 +1540,6 @@ protected:
             return;
         }
 
-        syncThemeSceneMigration();
         sceneItem_->setSource(fbSlot0_, fbSlot1_, fbW_, fbH_, shmMap_, fbDoubleBuf_);
 
         if (frame != fbFrame_) {
@@ -1432,6 +1586,12 @@ private:
         sceneItem_ = new HkThemeSceneItem();
         sceneItem_->onPaintDone_ = &markThemePaintDone;
         themeScene_->addItem(sceneItem_);
+        qrBgItem_ = new QGraphicsRectItem();
+        qrBgItem_->setBrush(Qt::white);
+        qrBgItem_->setPen(Qt::NoPen);
+        qrBgItem_->setZValue(15.5);
+        qrBgItem_->setVisible(false);
+        themeScene_->addItem(qrBgItem_);
         if (view_->viewport()) {
             view_->viewport()->installEventFilter(this);
         }
@@ -1491,6 +1651,31 @@ private:
         //   - platformtheme::AnimationObj_Creat() park/unpark items (incl. 134x135 / 137x137 front wheel
         //     and (0,0)/(338,30) animation placeholders) all sit at origZ >= 1.0 (1.0/2.0/3.0).
         if (it->type() == QGraphicsPixmapItem::Type) {
+            // Native EasyConnect Cast QR code (DashTheme01::drawNavigationbar @0x0b665e):
+            //   - AE5i 1.01.15 parents this+0x678 under this+0x648 with z=2.0 and pos=(147.44, 214.44);
+            //     raw CreateQRCode() QImage is square (typically 29..65 px or scaled up to 200 px).
+            //   - Keep strict zValue/position match so park/unpark wheels (134x135) are never grabbed.
+            const qreal qrZ = it->zValue();
+            const QPointF sp = it->scenePos();
+            const bool qrNearPos =
+                (std::fabs(p.x() - 147.44) <= 38.0 && std::fabs(p.y() - 214.44) <= 38.0) ||
+                (sp.x() >= 110.0 && sp.x() <= 220.0 && sp.y() >= 175.0 && sp.y() <= 265.0);
+            if (it->parentItem() != nullptr) {
+                if (qrNearPos && std::fabs(qrZ - 2.0) <= 0.3 &&
+                    bw >= 20.0f && bh >= 20.0f && bw <= 260.0f && bh <= 260.0f &&
+                    std::fabs(bw - bh) <= 24.0f) {
+                    return BKT_CAST_QR;
+                }
+                return BKT_CONTENT;
+            }
+            if ((qrNearPos && std::fabs(qrZ - 2.0) <= 0.3 &&
+                 bw >= 20.0f && bh >= 20.0f && bw <= 260.0f && bh <= 260.0f &&
+                 std::fabs(bw - bh) <= 24.0f) ||
+                (bw >= 150.0f && bh >= 150.0f && bw <= 260.0f && bh <= 260.0f &&
+                 std::fabs(bw - bh) <= 24.0f &&
+                 px >= 80.0f && px <= 260.0f && py >= 120.0f && py <= 310.0f)) {
+                return BKT_CAST_QR;
+            }
             if (bw > 96.0f || bh > 96.0f) return BKT_CONTENT;
             if (std::fabs(it->zValue()) >= 0.5f && (py < 60.0f || py >= 515.0f)) return BKT_CONTENT;
             if (it->zValue() < 0.0f) return BKT_CONTENT;
@@ -1582,7 +1767,7 @@ private:
         if (themeScene_) {
             const QList<QGraphicsItem *> thItems = themeScene_->items();
             for (int i = 0; i < thItems.size(); ++i) {
-                if (thItems.at(i) != sceneItem_) all.append(thItems.at(i));
+                if (thItems.at(i) != sceneItem_ && thItems.at(i) != qrBgItem_) all.append(thItems.at(i));
             }
         }
         lastSceneCount_ = (stockScene_ ? stockScene_->items().size() : 0) +
@@ -1594,15 +1779,41 @@ private:
             }
         }
 
-        int counts[14] = {};
+        int counts[15] = {};
         for (int i = 0; i < all.size(); ++i) {
             QGraphicsItem *it = all.at(i);
-            if (!it || it == sceneItem_) continue;
-            if (it->parentItem() != nullptr) continue;
+            if (!it || it == sceneItem_ || it == qrBgItem_) continue;
 
             int idx = findEntryIdx(it);
             if (idx >= 0) {
                 counts[entries_.at(idx).bucket]++;
+                continue;
+            }
+
+            if (it->parentItem() != nullptr) {
+                // Only inspect parented QGraphicsPixmapItems for DashTheme01's native Cast QR item
+                // (AE5i this+0x678 is parented under this+0x648); ignore all other child items.
+                if (it->type() != QGraphicsPixmapItem::Type) continue;
+                bool dummyG = false, dummyP = false;
+                if (classifyOne(it, "", dummyG, dummyP) != BKT_CAST_QR) continue;
+                ItemEntry e;
+                e.item = it;
+                e.origParent = it->parentItem();
+                e.origTransMode = static_cast<QGraphicsPixmapItem *>(it)->transformationMode();
+                e.bucket = BKT_CAST_QR;
+                e.origZ = it->zValue();
+                e.origScale = it->scale();
+                e.origPos = it->pos();
+                e.lastStockPos = e.origPos;
+                e.inTheme = (themeScene_ && it->scene() == themeScene_);
+                entries_.push_back(e);
+                counts[BKT_CAST_QR]++;
+                std::fprintf(stderr, "[HK-HOME] cast_qr_found parented=1 pos=(%.1f,%.1f) z=%.2f rect=%.0fx%.0f\n",
+                             static_cast<double>(e.origPos.x()), static_cast<double>(e.origPos.y()),
+                             static_cast<double>(e.origZ),
+                             static_cast<double>(it->boundingRect().width()),
+                             static_cast<double>(it->boundingRect().height()));
+                std::fflush(stderr);
                 continue;
             }
 
@@ -1613,8 +1824,13 @@ private:
 
             ItemEntry e;
             e.item = it;
+            e.origParent = nullptr;
+            if (it->type() == QGraphicsPixmapItem::Type) {
+                e.origTransMode = static_cast<QGraphicsPixmapItem *>(it)->transformationMode();
+            }
             e.bucket = bkt;
             e.origZ = it->zValue();
+            e.origScale = it->scale();
             e.origPos = it->pos();
             e.lastStockPos = e.origPos;
             if (bkt == BKT_MODE) {
@@ -1663,6 +1879,7 @@ private:
             case BKT_READY:      liftToL2 = (mask & HK_SLAYER_READY)   != 0u; return 14.0f;
             case BKT_GEAR:       liftToL2 = (mask & HK_SLAYER_GEAR)    != 0u; return 14.0f;
             case BKT_CRUISE:     liftToL2 = (mask & HK_SLAYER_CRUISE)  != 0u; return 14.0f;
+            case BKT_CAST_QR:    liftToL2 = (lastToolbar_ == 1);              return 16.0f;
             case BKT_PROTECT:    return 0.0f;
             case BKT_CONTENT:
             default:             return 0.0f;
@@ -1680,11 +1897,6 @@ private:
     void connectModeSignals()
     {
         disconnectModeSignals();
-        if (themeScene_) {
-            modeConns_.push_back(QObject::connect(
-                themeScene_, &QGraphicsScene::changed, this,
-                [this](const QList<QRectF> &) { enforceModePins(); }));
-        }
         for (int i = 0; i < entries_.size(); ++i) {
             ItemEntry &e = entries_[i];
             if (!e.item || e.bucket != BKT_MODE || !e.inTheme) continue;
@@ -1736,28 +1948,40 @@ private:
 
         int migrated = 0;
         bool modeChanged = false;
+        bool showQrBg = false;
+        const bool isVboxTheme = (std::strstr(snap_.active_theme_id, "vbox") != nullptr);
         for (int i = 0; i < entries_.size(); ++i) {
             ItemEntry &e = entries_[i];
             if (!e.item || e.bucket == BKT_PROTECT) continue;
 
             bool wantL2 = false;
             const float tz = targetZForBucket(e.bucket, mask, wantL2);
+            if (e.bucket == BKT_CAST_QR && !e.item->isVisible()) {
+                wantL2 = false;
+            }
             if (wantL2 && e.bucket == BKT_WARNINGS && e.item->type() == QGraphicsPixmapItem::Type) {
                 const QRectF br = e.item->sceneBoundingRect();
                 if (br.width() > 96.0f || br.height() > 96.0f) wantL2 = false;
             }
 
             if (wantL2) {
+                bool moved = false;
                 if (e.item->scene() != themeScene_) {
+                    if (e.bucket == BKT_CAST_QR && e.item->parentItem() != nullptr) {
+                        e.item->setParentItem(nullptr);
+                    }
                     if (e.item->scene() == stockScene_.data()) stockScene_->removeItem(e.item);
                     themeScene_->addItem(e.item);
                     e.inTheme = true;
+                    moved = true;
                     if (e.bucket == BKT_MODE) modeChanged = true;
                 }
                 if (e.item->zValue() != tz) {
                     e.item->setZValue(tz);
                     e.modified = true;
+                    moved = true;
                 }
+                if (moved) e.item->update();
                 if (e.bucket == BKT_MODE) {
                     const QPointF cur = e.item->pos();
                     if (std::fabs(cur.x() - e.modePinPos.x()) > 0.5f ||
@@ -1785,6 +2009,29 @@ private:
                         e.modified = true;
                     }
                 }
+                if (e.bucket == BKT_CAST_QR) {
+                    static_cast<QGraphicsPixmapItem *>(e.item)->setTransformationMode(Qt::FastTransformation);
+                    const QRectF lb = e.item->boundingRect();
+                    const qreal side = std::max(lb.width(), lb.height());
+                    const qreal targetSide = isVboxTheme ? 156.0 : 136.0;
+                    const qreal wantScale = (side > 1.0) ? (targetSide / side) : 1.0;
+                    const qreal wantX = isVboxTheme ? 156.0 : 211.0;
+                    const qreal wantY = isVboxTheme ? 122.0 : 290.0;
+                    const QPointF wantPos(wantX - lb.left() * wantScale, wantY - lb.top() * wantScale);
+                    if (std::fabs(e.item->scale() - wantScale) > 0.005) {
+                        e.item->setScale(wantScale);
+                        e.modified = true;
+                    }
+                    if (std::fabs(e.item->pos().x() - wantPos.x()) > 0.5 ||
+                        std::fabs(e.item->pos().y() - wantPos.y()) > 0.5) {
+                        e.item->setPos(wantPos);
+                        e.modified = true;
+                    }
+                    if (qrBgItem_) {
+                        qrBgItem_->setRect(wantX - 8.0, wantY - 8.0, targetSide + 16.0, targetSide + 16.0);
+                        showQrBg = true;
+                    }
+                }
                 ++migrated;
             } else if (e.inTheme || e.item->scene() == themeScene_) {
                 if (e.bucket == BKT_MODE) {
@@ -1792,8 +2039,17 @@ private:
                     modeChanged = true;
                 }
                 if (e.item->scene() == themeScene_) themeScene_->removeItem(e.item);
-                if (e.item->scene() != stockScene_.data()) stockScene_->addItem(e.item);
+                if (e.origParent && stockScene_ && stockScene_->items().contains(e.origParent)) {
+                    e.item->setParentItem(e.origParent);
+                } else if (e.item->scene() != stockScene_.data()) {
+                    stockScene_->addItem(e.item);
+                }
                 e.item->setZValue(e.origZ);
+                if (e.bucket == BKT_CAST_QR) {
+                    static_cast<QGraphicsPixmapItem *>(e.item)->setTransformationMode(e.origTransMode);
+                    e.item->setScale(e.origScale);
+                    e.item->setPos(e.origPos);
+                }
                 if (e.isGear) e.item->setPos(e.origPos);
                 if (e.bucket == BKT_MODE) {
                     e.item->setPos(e.lastStockPos);
@@ -1803,6 +2059,7 @@ private:
                 e.modified = false;
             }
         }
+        if (qrBgItem_) qrBgItem_->setVisible(showQrBg);
         if (modeChanged || (inThemeScene_ && modeConns_.isEmpty())) {
             connectModeSignals();
         }
@@ -1836,8 +2093,18 @@ private:
                 if (e.inTheme || e.item->scene() == themeScene_) {
                     if (e.item->scene() == themeScene_) themeScene_->removeItem(e.item);
                     if (stockScene_) {
-                        if (e.item->scene() != stockScene_.data()) stockScene_->addItem(e.item);
+                        const bool isDtor = (reason && std::strcmp(reason, "dtor") == 0);
+                        if (!isDtor && e.origParent && stockScene_->items().contains(e.origParent)) {
+                            e.item->setParentItem(e.origParent);
+                        } else if (e.item->scene() != stockScene_.data()) {
+                            stockScene_->addItem(e.item);
+                        }
                         e.item->setZValue(e.origZ);
+                        if (e.bucket == BKT_CAST_QR) {
+                            static_cast<QGraphicsPixmapItem *>(e.item)->setTransformationMode(e.origTransMode);
+                            e.item->setScale(e.origScale);
+                            e.item->setPos(e.origPos);
+                        }
                         if (e.isGear) e.item->setPos(e.origPos);
                         if (e.bucket == BKT_MODE) e.item->setPos(e.lastStockPos);
                     }
@@ -1847,6 +2114,7 @@ private:
                 }
             }
         }
+        if (qrBgItem_) qrBgItem_->setVisible(false);
         if (sceneItem_) sceneItem_->setVisible(false);
         const bool wasTheme = inThemeScene_;
         inThemeScene_ = false;
@@ -1907,25 +2175,109 @@ private:
         dst[n] = '\0';
     }
 
-    void updateHomeContext(int tb, uint64_t nowMs)
+    static uint8_t detectHostLangEn()
+    {
+        static const char *kKeys[3] = {
+            "\xE5\x8D\x95\xE6\xAC\xA1\xE9\x87\x8C\xE7\xA8\x8B", // 单次里程
+            "\xE4\xBB\x8A\xE6\x97\xA5\xE9\x87\x8C\xE7\xA8\x8B", // 今日里程
+            "\xE8\xAE\xBE\xE7\xBD\xAE"                          // 设置
+        };
+        for (int i = 0; i < 3; ++i) {
+            const QString src = QString::fromUtf8(kKeys[i]);
+            const QString tr = QCoreApplication::translate("TrMenu", kKeys[i]);
+            if (!tr.isEmpty() && tr != src) {
+                bool hasAsciiLetter = false;
+                for (int c = 0; c < tr.size(); ++c) {
+                    const ushort u = tr.at(c).unicode();
+                    if ((u >= 'A' && u <= 'Z') || (u >= 'a' && u <= 'z')) {
+                        hasAsciiLetter = true;
+                        break;
+                    }
+                }
+                if (hasAsciiLetter) return 1u;
+            }
+        }
+        return 0u;
+    }
+
+    static bool isTireUnitText(const QString &t)
+    {
+        return t.contains(QLatin1String("kpa"), Qt::CaseInsensitive) ||
+               t.contains(QLatin1String("bar"), Qt::CaseInsensitive) ||
+               t.contains(QLatin1String("psi"), Qt::CaseInsensitive) ||
+               t.contains(QString::fromUtf8("°C")) ||
+               t.contains(QString::fromUtf8("°F")) ||
+               t.contains(QString::fromUtf8("℃")) ||
+               t.contains(QString::fromUtf8("℉")) ||
+               t.contains(QString::fromUtf8("胎压")) ||
+               t.contains(QString::fromUtf8("胎温"));
+    }
+
+    static bool isPureDigitsText(const QString &t)
+    {
+        if (t.isEmpty()) return false;
+        for (int i = 0; i < t.size(); ++i) {
+            if (!t.at(i).isDigit()) return false;
+        }
+        return true;
+    }
+
+    void updateHomeContext(int tb, bool chargeVis, uint64_t nowMs)
     {
         HkHomeCtxShm next = ctx_;
         next.toolbar_state = static_cast<uint8_t>(tb & 0xFF);
         next.music_playing = (tb == 10) ? 1u : 0u;
         next.cast_connected = (tb == 2) ? 1u : 0u;
+        next.reserved[0] = chargeVis ? 1u : 0u;
+        if (nowMs >= lastLangCheckMs_ + 1000ULL || lastLangCheckMs_ == 0) {
+            lastLangCheckMs_ = nowMs;
+            cachedHostLangEn_ = detectHostLangEn();
+        }
+        next.reserved[1] = cachedHostLangEn_;
+        if (next.reserved[2] < 1u || next.reserved[2] > 3u) next.reserved[2] = 2u; /* kPa default */
 
-        if (stockScene_ && (nowMs >= lastCtxScanMs_ + 200ULL || tb != ctx_.toolbar_state)) {
+        auto scrubPoisoned = [](char *buf) {
+            if (buf && buf[0] &&
+                (std::strstr(buf, "kPa") || std::strstr(buf, "kpa") ||
+                 std::strstr(buf, "bar") || std::strstr(buf, "BAR") ||
+                 std::strstr(buf, "psi") || std::strstr(buf, "PSI") ||
+                 std::strstr(buf, "\xC2\xB0""C") || std::strstr(buf, "\xC2\xB0""F"))) {
+                buf[0] = '\0';
+            }
+        };
+        scrubPoisoned(next.today_trip_str);
+        scrubPoisoned(next.today_energy_str);
+        scrubPoisoned(next.today_avg_str);
+        scrubPoisoned(next.today_time_str);
+        scrubPoisoned(next.trip1_str);
+        scrubPoisoned(next.odo_str);
+
+        if (!musicListener_) musicListener_ = new HkMusicTimeListener(this);
+        if (nowMs >= lastBtTryMs_ + 2000ULL) {
+            lastBtTryMs_ = nowMs;
+            (void)musicListener_->tryAttach();
+        }
+        if (stockScene_ && (nowMs >= lastCtxScanMs_ + 300ULL || tb != ctx_.toolbar_state)) {
             lastCtxScanMs_ = nowMs;
             int foundGroup = -1;
+            qreal foundGroupY = 1e9;
+            QString foundGroupTxt;
             bool phoneVis = false;
-            QVector<QString> musicTexts;
-            QString foundTodayKm, foundTodayKwh, foundTodayAvg, foundTodayTime, foundTrip1, foundOdo;
+            uint8_t detectedTireUnit = 0u;
+            uint8_t detectedTempF = 0u;
+            bool sawTempUnit = false;
+            struct TextSnap { QString text; qreal py; };
+            QVector<TextSnap> musicSnaps;
+            QString foundTodayKm, foundTodayKwh, foundTodayAvg, foundTodayTime, foundTrip1, foundOdo, foundCruiseStr;
 
-            // Check phone icon across top-level entries (it lives in themeScene_ when migrated)
+            // Check phone icon & native cruise target-speed text across top-level entries
             for (int i = 0; i < entries_.size(); ++i) {
-                if (entries_.at(i).isPhoneIcon && entries_.at(i).item && entries_.at(i).item->isVisible()) {
-                    phoneVis = true;
-                    break;
+                const ItemEntry &en = entries_.at(i);
+                if (!en.item || !en.item->isVisible()) continue;
+                if (en.isPhoneIcon) phoneVis = true;
+                if (en.bucket == BKT_CRUISE && en.item->type() == QGraphicsTextItem::Type) {
+                    const QString ct = static_cast<const QGraphicsTextItem *>(en.item)->toPlainText().trimmed();
+                    if (!ct.isEmpty()) foundCruiseStr = ct;
                 }
             }
 
@@ -1936,54 +2288,105 @@ private:
             const QList<QGraphicsItem *> allStock = stockScene_->items();
             for (int i = 0; i < allStock.size(); ++i) {
                 QGraphicsItem *it = allStock.at(i);
-                if (!it || !it->isVisible()) continue;
+                if (!it || !it->isVisible() || it->opacity() <= 0.01f) continue;
                 QGraphicsObject *go = it->toGraphicsObject();
                 const char *cn = (go && go->metaObject()) ? go->metaObject()->className() : "";
 
-                if (isClipTextClass(cn)) {
+                if (isClipTextClass(cn) || it->type() == QGraphicsTextItem::Type) {
                     const QGraphicsTextItem *ti = static_cast<const QGraphicsTextItem *>(it);
                     const QString t = ti->toPlainText().trimmed();
                     if (t.isEmpty()) continue;
-                    if (t.contains(QString::fromUtf8("今日里程")) || t.contains(QLatin1String("Today Dist")))
-                        foundGroup = 1;
-                    else if (t.contains(QString::fromUtf8("前轮胎压")) || t.contains(QLatin1String("Front Tire")))
-                        foundGroup = 2;
-                    else if (t.contains(QString::fromUtf8("单次里程")) || t.contains(QLatin1String("Trip 1")))
-                        foundGroup = 0;
-                    const QRectF br = it->sceneBoundingRect();
-                    const qreal py = br.isEmpty() ? it->scenePos().y() : br.top();
-                    clips.push_back({ t, py });
-                } else if (it->type() == QGraphicsTextItem::Type && (tb == 9 || tb == 10)) {
-                    const QGraphicsTextItem *ti = static_cast<const QGraphicsTextItem *>(it);
                     const QRectF br = it->sceneBoundingRect();
                     const qreal px = br.isEmpty() ? it->scenePos().x() : br.left();
                     const qreal py = br.isEmpty() ? it->scenePos().y() : br.top();
-                    const QString t = ti->toPlainText().trimmed();
-                    if (px >= 80.0f && px <= 460.0f && py >= 180.0f && py <= 440.0f &&
-                        !isPlaceholderDashText(t) &&
-                        t != QString::fromUtf8("音乐") && t != QLatin1String("Music")) {
-                        musicTexts.push_back(t);
+
+                    if (px < 360.0f && py >= 90.0f && py <= 320.0f) {
+                        int gCand = -1;
+                        if (t.contains(QString::fromUtf8("今日里程")) ||
+                            t.contains(QLatin1String("Today Range"), Qt::CaseInsensitive) ||
+                            t.contains(QLatin1String("Today dist"), Qt::CaseInsensitive))
+                            gCand = 1;
+                        else if (t.contains(QString::fromUtf8("前轮胎压")) ||
+                                 t.contains(QLatin1String("TPMS Front"), Qt::CaseInsensitive) ||
+                                 t.contains(QLatin1String("Front pressure"), Qt::CaseInsensitive) ||
+                                 t.contains(QLatin1String("Front Tire"), Qt::CaseInsensitive))
+                            gCand = 2;
+                        else if (t.contains(QString::fromUtf8("单次里程")) ||
+                                 t.compare(QLatin1String("Trip"), Qt::CaseInsensitive) == 0 ||
+                                 t.startsWith(QLatin1String("Trip "), Qt::CaseInsensitive))
+                            gCand = 0;
+                        if (gCand >= 0 && py < foundGroupY) {
+                            foundGroup = gCand;
+                            foundGroupY = py;
+                            foundGroupTxt = t;
+                        }
+                    }
+
+                    if (isClipTextClass(cn)) {
+                        const bool hasDig = !t.isEmpty() && t[0].isDigit();
+                        if (hasDig && detectedTireUnit == 0u) {
+                            if (t.contains(QLatin1String("kpa"), Qt::CaseInsensitive)) detectedTireUnit = 2u;
+                            else if (t.contains(QLatin1String("psi"), Qt::CaseInsensitive)) detectedTireUnit = 3u;
+                            else if (t.contains(QLatin1String("bar"), Qt::CaseInsensitive)) detectedTireUnit = 1u;
+                        }
+                        if (!sawTempUnit) {
+                            if (t.contains(QString::fromUtf8("°F")) || t.contains(QString::fromUtf8("℉"))) {
+                                detectedTempF = 1u; sawTempUnit = true;
+                            } else if (t.contains(QString::fromUtf8("°C")) || t.contains(QString::fromUtf8("℃"))) {
+                                detectedTempF = 0u; sawTempUnit = true;
+                            }
+                        }
+                        clips.push_back({ t, py });
+                    } else if (tb == 9 || tb == 10) {
+                        const qreal cx = br.isEmpty() ? it->scenePos().x() : br.center().x();
+                        if (cx >= 40.0f && cx <= 420.0f && py >= 325.0f && py <= 435.0f &&
+                            !isPlaceholderDashText(t) &&
+                            t != QString::fromUtf8("音乐") && t != QLatin1String("Music") &&
+                            t != QString::fromUtf8("蓝牙未连接") && t != QString::fromUtf8("未连接") &&
+                            t != QString::fromUtf8("请连接手机") && t != QString::fromUtf8("请连接手机蓝牙") &&
+                            !t.contains(QLatin1String("Bluetooth"), Qt::CaseInsensitive) &&
+                            t.compare(QLatin1String("Disconnected"), Qt::CaseInsensitive) != 0) {
+                            musicSnaps.push_back({ t, py });
+                        }
                     }
                 }
             }
             for (int i = 0; i < clips.size(); ++i) {
                 const QString &t = clips.at(i).text;
                 const qreal py = clips.at(i).py;
-                if (!isPlaceholderDashText(t) && (t.contains(QLatin1String("km")) || t.contains(QLatin1String("h")) ||
-                    t.contains(QLatin1String("Wh")) || t.contains(QLatin1String("mi")) || t[0].isDigit())) {
-                    if (foundGroup == 1) {
-                        if (py >= 145.0f && py < 215.0f) foundTodayKm = t;
-                        else if (py >= 225.0f && py < 295.0f) foundTodayKwh = t;
-                        else if (py >= 305.0f && py < 375.0f) foundTodayAvg = t;
-                        else if (py >= 385.0f && py < 455.0f) foundTodayTime = t;
-                    } else if (foundGroup == 0) {
-                        if (py >= 145.0f && py < 215.0f) foundTrip1 = t;
-                        else if (py >= 385.0f && py < 455.0f) foundOdo = t;
-                    }
+                if (isPlaceholderDashText(t) || isTireUnitText(t)) continue;
+                const bool hasKm  = t.contains(QLatin1String("km"), Qt::CaseInsensitive) ||
+                                    t.contains(QLatin1String("mi"), Qt::CaseInsensitive);
+                const bool hasWh  = t.contains(QLatin1String("wh"), Qt::CaseInsensitive);
+                const bool hasKwh = t.contains(QLatin1String("kwh"), Qt::CaseInsensitive);
+                const bool hasSlash = t.contains(QLatin1Char('/'));
+                const bool hasTime  = t.contains(QLatin1String("min"), Qt::CaseInsensitive) ||
+                                      t.contains(QLatin1Char('h')) || t.contains(QLatin1Char('H')) ||
+                                      t.contains(QLatin1Char(':'));
+                const bool isDist = hasKm && !hasWh && !t.contains(QLatin1String("min"), Qt::CaseInsensitive) &&
+                                    !t.contains(QLatin1Char(':'));
+                const bool isEnergyTot = hasKwh || (hasWh && !hasSlash);
+                const bool isEnergyAvg = (hasWh && hasSlash) || t.contains(QLatin1String("kw/"), Qt::CaseInsensitive);
+                const bool isDur = (hasTime || isPureDigitsText(t)) && !hasKm && !hasWh;
+
+                if (foundGroup == 1) {
+                    if (py >= 145.0f && py < 215.0f && isDist) foundTodayKm = t;
+                    else if (py >= 225.0f && py < 295.0f && isEnergyTot) foundTodayKwh = t;
+                    else if (py >= 305.0f && py < 375.0f && isEnergyAvg) foundTodayAvg = t;
+                    else if (py >= 385.0f && py < 455.0f && isDur) foundTodayTime = t;
+                } else if (foundGroup == 0) {
+                    if (py >= 145.0f && py < 215.0f && isDist) foundTrip1 = t;
+                    else if (py >= 385.0f && py < 455.0f && isDist) foundOdo = t;
                 }
             }
+            if (detectedTireUnit != 0u) next.reserved[2] = detectedTireUnit;
+            if (sawTempUnit) next.reserved[3] = detectedTempF;
 
             if (foundGroup >= 0 && foundGroup != static_cast<int>(next.info_group)) {
+                std::fprintf(stderr, "[HK-HOME] info_group=%d->%d label=%s\n",
+                             static_cast<int>(next.info_group), foundGroup,
+                             foundGroupTxt.toUtf8().constData());
+                std::fflush(stderr);
                 next.info_group = static_cast<uint8_t>(foundGroup);
                 hk_veh::setHomeInfoGroup(next.info_group);
             }
@@ -1994,12 +2397,58 @@ private:
             if (!foundTodayTime.isEmpty()) copyUtf8(next.today_time_str, sizeof(next.today_time_str), foundTodayTime);
             if (!foundTrip1.isEmpty())     copyUtf8(next.trip1_str, sizeof(next.trip1_str), foundTrip1);
             if (!foundOdo.isEmpty())       copyUtf8(next.odo_str, sizeof(next.odo_str), foundOdo);
-            if (!musicTexts.isEmpty()) {
-                copyUtf8(next.music_title, sizeof(next.music_title), musicTexts.at(0));
-                if (musicTexts.size() >= 2) {
-                    copyUtf8(next.music_artist, sizeof(next.music_artist), musicTexts.at(1));
+            if (tb == 9 || tb == 10) {
+                // QGraphicsScene::items() returns equal-Z children in reverse insertion order, so
+                // DashTheme01's artist (0x698, constructed second, y=397) always precedes title
+                // (0x690, constructed first, y=357). Match by Y-band (title: 330..382, artist: 382..432)
+                // so track-skip transitions or long centered titles (left < 80px) never swap them.
+                QString foundMusicTitle, foundMusicArtist;
+                for (int i = 0; i < musicSnaps.size(); ++i) {
+                    const TextSnap &ms = musicSnaps.at(i);
+                    if (ms.py >= 330.0 && ms.py < 382.0) {
+                        if (foundMusicTitle.isEmpty()) foundMusicTitle = ms.text;
+                    } else if (ms.py >= 382.0 && ms.py <= 435.0) {
+                        if (foundMusicArtist.isEmpty()) foundMusicArtist = ms.text;
+                    }
+                }
+                if (foundMusicTitle.isEmpty() && foundMusicArtist.isEmpty() && musicSnaps.size() >= 2) {
+                    QVector<TextSnap> sorted = musicSnaps;
+                    std::sort(sorted.begin(), sorted.end(), [](const TextSnap &a, const TextSnap &b) {
+                        return a.py < b.py;
+                    });
+                    foundMusicTitle = sorted.at(0).text;
+                    foundMusicArtist = sorted.at(1).text;
+                }
+                if (!foundMusicTitle.isEmpty()) {
+                    const bool titleChanged = (std::strncmp(next.music_title, foundMusicTitle.toUtf8().constData(),
+                                                            sizeof(next.music_title) - 1) != 0);
+                    copyUtf8(next.music_title, sizeof(next.music_title), foundMusicTitle);
+                    if (!foundMusicArtist.isEmpty()) {
+                        copyUtf8(next.music_artist, sizeof(next.music_artist), foundMusicArtist);
+                    } else if (titleChanged) {
+                        next.music_artist[0] = '\0';
+                    }
+                    if (titleChanged && musicListener_) musicListener_->reset();
+                } else if (!foundMusicArtist.isEmpty()) {
+                    // Mid-skip transient frame with artist only: never copy artist into music_title.
+                    copyUtf8(next.music_artist, sizeof(next.music_artist), foundMusicArtist);
+                } else {
+                    next.music_title[0] = '\0';
+                    next.music_artist[0] = '\0';
+                    if (musicListener_) musicListener_->reset();
                 }
             }
+            if (!foundCruiseStr.isEmpty()) copyUtf8(next.cruise_str, sizeof(next.cruise_str), foundCruiseStr);
+            else next.cruise_str[0] = '\0';
+        }
+        if (musicListener_ && musicListener_->hasTime()) {
+            next.music_cur_s    = musicListener_->curS();
+            next.music_tot_s    = musicListener_->totS();
+            next.music_has_time = 1u;
+        } else if (!next.music_title[0]) {
+            next.music_cur_s    = 0u;
+            next.music_tot_s    = 0u;
+            next.music_has_time = 0u;
         }
 
         if (std::memcmp(&next.toolbar_state, &ctx_.toolbar_state, sizeof(ctx_) - 12u) != 0) {
@@ -2015,6 +2464,10 @@ private:
                 ctxMap_->music_playing = ctx_.music_playing;
                 ctxMap_->phone_connected = ctx_.phone_connected;
                 ctxMap_->cast_connected = ctx_.cast_connected;
+                ctxMap_->reserved[0] = ctx_.reserved[0];
+                ctxMap_->reserved[1] = ctx_.reserved[1];
+                ctxMap_->reserved[2] = ctx_.reserved[2];
+                ctxMap_->reserved[3] = ctx_.reserved[3];
                 ctxMap_->mono_ms = nowMs;
                 std::memcpy(ctxMap_->music_title, ctx_.music_title, sizeof(ctx_.music_title));
                 std::memcpy(ctxMap_->music_artist, ctx_.music_artist, sizeof(ctx_.music_artist));
@@ -2024,6 +2477,10 @@ private:
                 std::memcpy(ctxMap_->today_time_str, ctx_.today_time_str, sizeof(ctx_.today_time_str));
                 std::memcpy(ctxMap_->trip1_str, ctx_.trip1_str, sizeof(ctx_.trip1_str));
                 std::memcpy(ctxMap_->odo_str, ctx_.odo_str, sizeof(ctx_.odo_str));
+                ctxMap_->music_cur_s    = ctx_.music_cur_s;
+                ctxMap_->music_tot_s    = ctx_.music_tot_s;
+                ctxMap_->music_has_time = ctx_.music_has_time;
+                std::memcpy(ctxMap_->cruise_str, ctx_.cruise_str, sizeof(ctx_.cruise_str));
                 __sync_synchronize();
                 ctxMap_->seq = s + 1u;
             }
@@ -2097,6 +2554,16 @@ private:
         return false;
     }
 
+    static bool isSmallCornerOverlay(const QWidget *w, const char *cn)
+    {
+        if (cn && std::strstr(cn, "Egg")) return true;
+        // Interactive easter-egg dialog is 304x260 @(720,0); never treat small overlays as blocking subpages.
+        if (w && cn && std::strstr(cn, "DialogControl") && w->width() <= 400 && w->height() <= 340) {
+            return true;
+        }
+        return false;
+    }
+
     bool isSubpageCovering() const
     {
         if (!host_ || !host_->isVisible()) return true;
@@ -2107,6 +2574,7 @@ private:
                 QWidget *w = qobject_cast<QWidget *>(kids.at(i));
                 if (!w || w == host_ || !w->isVisible()) continue;
                 const char *cn = w->metaObject() ? w->metaObject()->className() : "";
+                if (isSmallCornerOverlay(w, cn)) continue;
                 if (std::strstr(cn, "PasswordUL") || std::strstr(cn, "DialogControl") ||
                     std::strstr(cn, "Menu")) {
                     return true;
@@ -2118,6 +2586,7 @@ private:
             QWidget *w = tops.at(i);
             if (!w || w == top || !w->isVisible()) continue;
             const char *cn = w->metaObject() ? w->metaObject()->className() : "";
+            if (isSmallCornerOverlay(w, cn)) continue;
             if (std::strstr(cn, "PasswordUL") || std::strstr(cn, "DialogControl") ||
                 std::strstr(cn, "Charge")) {
                 return true;
@@ -2360,6 +2829,7 @@ private:
     QPointer<QGraphicsScene> stockScene_;
     QGraphicsScene *themeScene_ = nullptr;
     HkThemeSceneItem *sceneItem_ = nullptr;
+    QGraphicsRectItem *qrBgItem_ = nullptr;
     QVector<ItemEntry> entries_;
     QVector<QMetaObject::Connection> modeConns_;
     bool pinningMode_ = false;
@@ -2376,6 +2846,15 @@ private:
     HkHomeCtxShm *ctxMap_ = nullptr;
     HkHomeCtxShm ctx_;
     uint64_t lastCtxScanMs_ = 0;
+    uint64_t lastClassifyMs_ = 0;
+    uint64_t lastChargeCheckMs_ = 0;
+    uint64_t lastSubpageCheckMs_ = 0;
+    uint64_t lastLangCheckMs_ = 0;
+    bool cachedChargeVis_ = false;
+    bool cachedSubpage_ = false;
+    uint8_t cachedHostLangEn_ = 0;
+    uint64_t lastBtTryMs_ = 0;
+    HkMusicTimeListener *musicListener_ = nullptr;
 
     const uchar *fbMap_ = nullptr;
     const uchar *fbSlot0_ = nullptr;
@@ -2400,6 +2879,7 @@ private:
     uint64_t tabYieldAtMs_ = 0;
     int lastToolbar_ = -1;
     uint64_t paintReqMs_ = 0;
+    uint64_t bootWaitUntilMs_ = hk_monotonic_ms() + 15000ULL;
     int pollTimer_ = 0;
     int pollMs_ = 0;
 };

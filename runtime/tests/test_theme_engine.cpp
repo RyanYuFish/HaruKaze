@@ -24,6 +24,24 @@ static void writeBytes(const std::string &path, const uint8_t *data, size_t len)
     ::close(fd);
 }
 
+static void writePpm(const std::string &path, const uint32_t *px, int w, int h)
+{
+    FILE *fp = std::fopen(path.c_str(), "wb");
+    assert(fp != nullptr);
+    std::fprintf(fp, "P6\n%d %d\n255\n", w, h);
+    std::vector<uint8_t> row(static_cast<size_t>(w) * 3u);
+    for (int y = 0; y < h; ++y) {
+        const uint32_t *src = px + static_cast<size_t>(y) * w;
+        for (int x = 0; x < w; ++x) {
+            row[x * 3 + 0] = static_cast<uint8_t>((src[x] >> 16) & 0xFFu);
+            row[x * 3 + 1] = static_cast<uint8_t>((src[x] >> 8) & 0xFFu);
+            row[x * 3 + 2] = static_cast<uint8_t>(src[x] & 0xFFu);
+        }
+        std::fwrite(row.data(), 1, row.size(), fp);
+    }
+    std::fclose(fp);
+}
+
 static bool copyFile(const std::string &src, const std::string &dst)
 {
     int inFd = ::open(src.c_str(), O_RDONLY);
@@ -187,6 +205,9 @@ static void verifyThemeSchema2(const std::string &dir, const std::string &expect
     assert((r.statusLayerMask() & HK_SLAYER_BATTERY) != 0u);
     assert((r.statusLayerMask() & HK_SLAYER_CLOCK) != 0u);
     assert((r.statusLayerMask() & HK_SLAYER_GEAR) == 0u); // theme-drawn by default
+    if (expectedId == "com.harukaze.theme.cf6hva") {
+        assert((r.statusLayerMask() & HK_SLAYER_CRUISE) == 0u); // mapped into theme in 1.8.0
+    }
     assert(!r.isElfMode());
 
     hk_telem::Snapshot snap{};
@@ -310,33 +331,32 @@ static void verifyThemeSchema2(const std::string &dir, const std::string &expect
             // Verify speed_num actually updated and was NOT wiped out
             assert(countNonBlackPixels(r.pixels(), 468, 186, 452, 166) > 200);
         } else if (expectedId == "com.harukaze.theme.vbox") {
-            // slot_curr (872,114) changed -> slot_volt (736,114), lbl_elec (736,86),
-            // tpms_front (736,352), imu_lean (104,112), gear_badge (414,288) MUST stay pixel-identical!
-            assert(countDiffInRect(fullSnap, r.pixels(), 736, 86, 210, 20) == 0);
-            assert(countDiffInRect(fullSnap, r.pixels(), 736, 114, 128, 54) == 0);
-            assert(countDiffInRect(fullSnap, r.pixels(), 736, 352, 128, 54) == 0);
-            assert(countDiffInRect(fullSnap, r.pixels(), 104, 112, 260, 184) == 0);
-            assert(countDiffInRect(fullSnap, r.pixels(), 414, 288, 72, 54) == 0);
-            // Now change ONLY speed_num (which sits inside speed_arc/needle bbox) ->
-            // gear_badge (414,288), mode_badge (498,298), status_badge (612,298) MUST stay identical!
+            // vbox v3.3.0: v_g0_1 changed -> left tire cards, bottom trip/odo, gear_badge, status_badge stay identical!
+            assert(countDiffInRect(fullSnap, r.pixels(), 74, 140, 136, 98) == 0);
+            assert(countDiffInRect(fullSnap, r.pixels(), 218, 140, 136, 98) == 0);
+            assert(countDiffInRect(fullSnap, r.pixels(), 74, 446, 280, 84) == 0);
+            assert(countDiffInRect(fullSnap, r.pixels(), 490, 398, 104, 62) == 0);
+            assert(countDiffInRect(fullSnap, r.pixels(), 368, 472, 348, 56) == 0);
+            // Now change ONLY speed_num (372,182,340,176) ->
+            // gear_badge (490,398,104,62), top_mode (76,68,154,38), status_badge (368,472,348,56) MUST stay identical!
             const std::vector<uint32_t> preSpd(r.pixels(), r.pixels() + pxCount);
             oneChange.speed_kmh = 95.0f;
             r.stepFrame(oneChange, t + 90, false, didRaster, dirty);
             assert(didRaster);
-            assert(countDiffInRect(preSpd, r.pixels(), 414, 288, 72, 54) == 0);
-            assert(countDiffInRect(preSpd, r.pixels(), 498, 298, 104, 34) == 0);
-            assert(countDiffInRect(preSpd, r.pixels(), 612, 298, 78, 34) == 0);
-            // Verify speed_unit "KM/H" (488,256,120,22) is still drawn and NOT wiped out!
-            assert(countNonBlackPixels(r.pixels(), 488, 256, 120, 22) > 40);
+            assert(countDiffInRect(preSpd, r.pixels(), 490, 398, 104, 62) == 0);
+            assert(countDiffInRect(preSpd, r.pixels(), 76, 68, 154, 38) == 0);
+            assert(countDiffInRect(preSpd, r.pixels(), 368, 472, 348, 56) == 0);
+            // Verify speed_unit "KM/H" (490,360,104,22) is still drawn and NOT wiped out!
+            assert(countNonBlackPixels(r.pixels(), 490, 360, 104, 22) > 40);
         }
         // Restore settled state before FN7 tests
         r.stepFrame(snap, t + 95, true, didRaster, dirty);
     }
 
-    // Verify 26/30px CJK & degree glyph prewarm (fixes "未播放" -> "???" in Music tab)
-    assert(r.hasCachedGlyph(0x672Au, 26)); // '未'
-    assert(r.hasCachedGlyph(0x64ADu, 26)); // '播'
-    assert(r.hasCachedGlyph(0x653Eu, 26)); // '放'
+    // Verify 24/26/30px CJK & degree glyph prewarm (fixes "未播放" -> "???" in Music tab)
+    assert(r.hasCachedGlyph(0x672Au, 26) || r.hasCachedGlyph(0x672Au, 24)); // '未'
+    assert(r.hasCachedGlyph(0x64ADu, 26) || r.hasCachedGlyph(0x64ADu, 24)); // '播'
+    assert(r.hasCachedGlyph(0x653Eu, 26) || r.hasCachedGlyph(0x653Eu, 24)); // '放'
     assert(r.hasCachedGlyph(0x00B0u, 30) || r.hasCachedGlyph(0x00B0u, 28) || r.hasCachedGlyph(0x00B0u, 26)); // '°'
     assert(r.hasCachedGlyph(0x00D7u, 12)); // '×'
 
@@ -361,7 +381,11 @@ static void verifyThemeSchema2(const std::string &dir, const std::string &expect
         snap.home_toolbar_state = nonHomeTabs[ti];
         r.stepFrame(snap, tabT, false, didRaster, dirty);
         assert(didRaster);
-        assert(dirty.size() == 1 && dirty[0].w == 1024 && dirty[0].h == 600);
+        {
+            size_t dArea = 0;
+            for (size_t di = 0; di < dirty.size(); ++di) dArea += static_cast<size_t>(dirty[di].w) * static_cast<size_t>(dirty[di].h);
+            assert(dArea > 0 && dArea < (1024u * 600u));
+        }
         // Speedometer box MUST remain visibly rendered on EVERY tab!
         assert(countNonBlackPixels(r.pixels(), speedX, speedY, speedW, speedH) > 150);
         if (!prevTabFb.empty()) {
@@ -795,6 +819,333 @@ int main()
         }
     }
 
-    std::printf("PASS test_theme_engine (v0.11.6: 60Hz + intro_anim + riding_guard + tab_rail slide + boot/shutdown gates + PART48 + Safety 5/5)\n");
+    // 8. v0.11.8: partial-dirty tab/FN7 switching, call_log stays themed, charging views,
+    //    and declarative home/settings.json customization overrides
+    {
+        const char *fullThemes[2] = { "HaruKaze/themes/cf6hva", "HaruKaze/themes/vbox" };
+        const size_t fullArea = 1024u * 600u;
+        for (int ti = 0; ti < 2; ++ti) {
+            hk_theme::ThemeRenderer r;
+            std::string lerr;
+            assert(r.loadThemeDir(fullThemes[ti], lerr));
+            assert(r.wantsChargingView());
+            assert(r.wantsKeepOnTabs());
+
+            hk_telem::Snapshot sn{};
+            sn.vehicle_online = true;
+            sn.gear = 2;
+            sn.speed_kmh = 46.0f;
+            sn.power_w = 2400.0f;
+            sn.power_kw = 2.4f;
+            sn.soc_pct = 78.0f;
+            sn.pack_voltage_v = 74.2f;
+            sn.pack_current_a = 18.5f;
+            sn.est_range_km = 68.0f;
+            sn.home_toolbar_state = 12u; // home
+            sn.home_info_group = 0u;
+            bool dr = false;
+            std::vector<hk_theme::DirtyBox> dirty;
+            r.stepFrame(sn, 1000, true, dr, dirty);
+            assert(dr);
+
+            // Switch home -> music: MUST be partial (strictly < 60% of 1024x600!)
+            sn.home_toolbar_state = 9u;
+            r.stepFrame(sn, 1033, false, dr, dirty);
+            assert(dr);
+            size_t dArea = 0;
+            for (size_t k = 0; k < dirty.size(); ++k) {
+                std::fprintf(stderr, "[DIRTY ti=%d h->m] %d,%d %dx%d\n", ti, dirty[k].x, dirty[k].y, dirty[k].w, dirty[k].h);
+                dArea += static_cast<size_t>(dirty[k].w) * static_cast<size_t>(dirty[k].h);
+            }
+            std::fprintf(stderr, "[DIRTY ti=%d h->m] total=%zu / %zu (%.1f%%)\n", ti, dArea, fullArea, 100.0 * dArea / fullArea);
+            assert(dArea > 0 && dArea < (fullArea * 6u) / 10u);
+
+            // Switch music -> call_log (tb==4): MUST remain themed & partial!
+            sn.home_toolbar_state = 4u;
+            r.stepFrame(sn, 1066, false, dr, dirty);
+            assert(dr);
+            dArea = 0;
+            for (size_t k = 0; k < dirty.size(); ++k) dArea += static_cast<size_t>(dirty[k].w) * static_cast<size_t>(dirty[k].h);
+            assert(dArea > 0 && dArea < (fullArea * 6u) / 10u);
+            if (ti == 0) {
+                writePpm("/tmp/hk-v0118-cf6hva-calllog.ppm", r.pixels(), 1024, 600);
+            }
+
+            // Return to home & test FN7 group switch 0 -> 1 -> 2 (MUST be partial!)
+            sn.home_toolbar_state = 12u;
+            r.stepFrame(sn, 1100, false, dr, dirty);
+            assert(dr);
+            std::vector<uint32_t> g0Fb(r.pixels(), r.pixels() + fullArea);
+            if (ti == 0) writePpm("/tmp/hk-v0118-cf6hva-home.ppm", r.pixels(), 1024, 600);
+
+            sn.home_info_group = 1u;
+            r.stepFrame(sn, 1133, false, dr, dirty);
+            assert(dr);
+            dArea = 0;
+            for (size_t k = 0; k < dirty.size(); ++k) dArea += static_cast<size_t>(dirty[k].w) * static_cast<size_t>(dirty[k].h);
+            assert(dArea > 0 && dArea < (fullArea * 5u) / 10u);
+            assert(countDiffInRect(g0Fb, r.pixels(), 0, 0, 1024, 600) > 100);
+
+            sn.home_info_group = 2u;
+            r.stepFrame(sn, 1166, false, dr, dirty);
+            assert(dr);
+
+            // Dedicated charging view via home_charge_widget=1 (no BLE/Purser dependency!)
+            sn.gear = 0;
+            sn.speed_kmh = 0.0f;
+            sn.power_w = -1240.0f;
+            sn.power_kw = -1.24f;
+            sn.charge_power_w = 1240.0f;
+            sn.pack_current_a = -16.7f;
+            sn.has_charge_remain = 1u;
+            sn.charge_remain_min = 85u; // 1h 25m
+            sn.home_charge_widget = 1u;
+            sn.home_lang_en = 0u;
+            r.stepFrame(sn, 1500, false, dr, dirty);
+            assert(dr);
+            assert(r.isChargingActive());
+            assert(r.isAnimating());
+            assert(countNonBlackPixels(r.pixels(), 100, 100, 824, 420) > 2000);
+            if (ti == 0) writePpm("/tmp/hk-v0119-cf6hva-charge-zh.ppm", r.pixels(), 1024, 600);
+            else writePpm("/tmp/hk-v0119-vbox-charge-zh.ppm", r.pixels(), 1024, 600);
+
+            // English charging view + live lang switch pixel delta
+            std::vector<uint32_t> chgZh(r.pixels(), r.pixels() + fullArea);
+            sn.home_lang_en = 1u;
+            r.stepFrame(sn, 1650, false, dr, dirty);
+            assert(dr);
+            assert(countDiffInRect(chgZh, r.pixels(), 0, 0, 1024, 600) > 200);
+            if (ti == 0) writePpm("/tmp/hk-v0119-cf6hva-charge-en.ppm", r.pixels(), 1024, 600);
+            else writePpm("/tmp/hk-v0119-vbox-charge-en.ppm", r.pixels(), 1024, 600);
+
+            // Leaving charging restores Home immediately (still English -> verify live zh->en switch!)
+            sn.home_charge_widget = 0u;
+            sn.power_w = 0.0f;
+            sn.power_kw = 0.0f;
+            sn.home_info_group = 1u;
+            r.stepFrame(sn, 1800, false, dr, dirty);
+            assert(dr);
+            assert(!r.isChargingActive());
+            std::vector<uint32_t> enG1(r.pixels(), r.pixels() + fullArea);
+            sn.home_lang_en = 0u;
+            r.stepFrame(sn, 1850, false, dr, dirty);
+            assert(dr);
+            assert(countDiffInRect(enG1, r.pixels(), 0, 0, 1024, 600) > 50);
+
+            if (ti == 0) {
+                sn.home_lang_en = 1u;
+                sn.home_toolbar_state = 8u; // call_log branch 2 (tb==8) in English
+                sn.phone_connected = 1u;
+                r.stepFrame(sn, 1900, false, dr, dirty);
+                assert(dr);
+                writePpm("/tmp/hk-v01111-cf6hva-calllog-tb8.ppm", r.pixels(), 1024, 600);
+                sn.home_lang_en = 0u;
+                sn.home_toolbar_state = 12u;
+                sn.home_info_group = 0u;
+                sn.gear = 2;
+                sn.speed_kmh = 68.0f;
+                sn.power_w = 4800.0f;
+                sn.power_kw = 4.8f;
+                sn.imu_online = true;
+                sn.imu_calibrated = true;
+                sn.imu_roll_deg = 24.0f;
+                sn.imu_lon_g = 0.25f;
+                sn.imu_lat_g = 0.35f;
+                sn.combined_g = 0.43f;
+                sn.tire_unit = 2u; // kPa
+                sn.front_tire_kpa = 220; sn.front_tire_c = 28;
+                sn.rear_tire_kpa = 245; sn.rear_tire_c = 31;
+                sn.valid_mask |= hk_telem::HAS_FRONT_TIRE | hk_telem::HAS_REAR_TIRE |
+                                 hk_telem::HAS_IMU_ONLINE | hk_telem::HAS_IMU_CAL;
+                r.stepFrame(sn, 1950, false, dr, dirty);
+                assert(dr);
+                for (int k = 0; k < 20; ++k) r.stepFrame(sn, 1970 + k * 33, false, dr, dirty);
+                // Verify TPMS strip under IMU/G bars actually drew non-black pixels on group 0!
+                assert(countNonBlackPixels(r.pixels(), 86, 374, 404, 38) > 1000);
+                writePpm("/tmp/hk-v01111-cf6hva-home-tpms-kpa.ppm", r.pixels(), 1024, 600);
+
+                // Bar + F + English preview check
+                sn.home_lang_en = 1u;
+                sn.tire_unit = 1u; // bar
+                sn.temp_f = 1u;    // F
+                r.stepFrame(sn, 2700, false, dr, dirty);
+                assert(dr);
+                writePpm("/tmp/hk-v01111-cf6hva-home-tpms-bar-en.ppm", r.pixels(), 1024, 600);
+
+                // Cast tab QR slot spacing
+                sn.home_lang_en = 0u;
+                sn.home_toolbar_state = 1u;
+                r.stepFrame(sn, 2750, false, dr, dirty);
+                assert(dr);
+                writePpm("/tmp/hk-v01111-cf6hva-cast.ppm", r.pixels(), 1024, 600);
+
+                // Music tab title + artist + progress bar + timestamps (NO note icon!)
+                sn.home_lang_en = 1u;
+                sn.home_toolbar_state = 10u;
+                sn.music_playing = 1u;
+                sn.music_has_time = 1u;
+                sn.music_cur_s = 84u;
+                sn.music_tot_s = 228u;
+                sn.phone_connected = 1u;
+                std::snprintf(sn.music_title, sizeof(sn.music_title), "Night Cruise");
+                std::snprintf(sn.music_artist, sizeof(sn.music_artist), "ZEEHO Sound");
+                r.stepFrame(sn, 2800, false, dr, dirty);
+                assert(dr);
+                // v0.11.13 / cf6hva 1.9.0: instant zero-lag tab switch (no card fade, no rail slide!)
+                assert(!r.isCardAnimActive());
+                assert(!r.isAnimating());
+                assert(countNonBlackPixels(r.pixels(), 130, 342, 298, 34) > 150);
+                assert(countNonBlackPixels(r.pixels(), 130, 378, 298, 24) > 80);
+                assert(countNonBlackPixels(r.pixels(), 130, 418, 120, 6) > 300); // progress bar filled
+                assert(countNonBlackPixels(r.pixels(), 130, 430, 84, 22) > 40);   // 01:24
+                assert(countNonBlackPixels(r.pixels(), 344, 430, 84, 22) > 40);   // 03:48
+                writePpm("/tmp/hk-v01112-cf6hva-music.ppm", r.pixels(), 1024, 600);
+
+                // Phone, Settings, HaruKaze redesigned card previews (zh)
+                sn.home_lang_en = 0u;
+                sn.home_toolbar_state = 3u; // phone
+                r.stepFrame(sn, 3000, false, dr, dirty);
+                r.stepFrame(sn, 3160, false, dr, dirty);
+                writePpm("/tmp/hk-v01112-cf6hva-phone.ppm", r.pixels(), 1024, 600);
+
+                sn.home_toolbar_state = 13u; // settings
+                r.stepFrame(sn, 3200, false, dr, dirty);
+                r.stepFrame(sn, 3360, false, dr, dirty);
+                writePpm("/tmp/hk-v01112-cf6hva-settings.ppm", r.pixels(), 1024, 600);
+
+                sn.home_toolbar_state = 14u; // harukaze
+                r.stepFrame(sn, 3400, false, dr, dirty);
+                r.stepFrame(sn, 3560, false, dr, dirty);
+                writePpm("/tmp/hk-v01112-cf6hva-harukaze.ppm", r.pixels(), 1024, 600);
+
+                // Home with Cruise ON (check badge & cruise speed rendered) + left tab rail check during charging
+                sn.home_toolbar_state = 12u;
+                sn.home_info_group = 0u;
+                sn.cruise = false;
+                r.stepFrame(sn, 3600, true, dr, dirty);
+                const std::vector<uint32_t> noCruiseFb(r.pixels(), r.pixels() + fullArea);
+                sn.cruise = true;
+                std::snprintf(sn.cruise_str, sizeof(sn.cruise_str), "45 km/h");
+                r.stepFrame(sn, 3650, false, dr, dirty);
+                assert(dr);
+                assert(countDiffInRect(noCruiseFb, r.pixels(), 526, 352, 216, 28) > 300);
+                writePpm("/tmp/hk-v01112-cf6hva-home-cruise.ppm", r.pixels(), 1024, 600);
+                // Switching Cruise OFF must cleanly erase badge & speed back to wallpaper
+                sn.cruise = false;
+                r.stepFrame(sn, 3680, false, dr, dirty);
+                assert(dr);
+                assert(countDiffInRect(noCruiseFb, r.pixels(), 526, 352, 216, 28) == 0);
+                sn.cruise = true;
+
+                // Charging view retains left WT_TabRail icons, throttles to 10 FPS, AND supports switching tabs!
+                sn.home_charge_widget = 1u;
+                sn.charge_power_w = 1240.0f;
+                sn.pack_current_a = -16.7f;
+                sn.has_charge_remain = 1u;
+                sn.charge_remain_min = 85u;
+                r.stepFrame(sn, 3700, false, dr, dirty);
+                assert(dr);
+                assert(countNonBlackPixels(r.pixels(), 8, 176, 56, 276) > 400);
+                writePpm("/tmp/hk-v01113-cf6hva-charge-home.ppm", r.pixels(), 1024, 600);
+                // Inside 100 ms throttle window with unchanged state -> zero rasterization!
+                r.stepFrame(sn, 3733, false, dr, dirty);
+                assert(!dr);
+                // After 100 ms -> redraws comet animation cleanly
+                r.stepFrame(sn, 3810, false, dr, dirty);
+                assert(dr);
+                // Switching tab to Music while charging MUST redraw immediately & render Music card!
+                sn.home_toolbar_state = 10u;
+                sn.home_lang_en = 1u;
+                r.stepFrame(sn, 3825, false, dr, dirty);
+                assert(dr);
+                assert(countNonBlackPixels(r.pixels(), 130, 342, 298, 34) > 150); // music title
+                assert(countNonBlackPixels(r.pixels(), 130, 418, 120, 6) > 300);  // music progress
+                writePpm("/tmp/hk-v01113-cf6hva-charge-music.ppm", r.pixels(), 1024, 600);
+                sn.home_charge_widget = 0u;
+                sn.home_toolbar_state = 12u;
+                sn.cruise = false;
+            }
+        }
+
+        // Power redline customization test (8 kW vs 15 kW off)
+        {
+            const std::string rl8Cfg = "/tmp/hk-v01112-rl8.json";
+            writeFile(rl8Cfg, "{\"power_redline_kw\":\"8\",\"intro_anim\":false}");
+            hk_theme::ThemeRenderer r8;
+            std::string e8;
+            assert(r8.loadThemeDirWithConfig("HaruKaze/themes/cf6hva", rl8Cfg, e8));
+            hk_telem::Snapshot sn{};
+            sn.vehicle_online = true;
+            sn.gear = 2;
+            sn.speed_kmh = 52.0f;
+            sn.power_w = 9500.0f;
+            sn.power_kw = 9.5f;
+            sn.home_toolbar_state = 12u;
+            bool dr = false;
+            std::vector<hk_theme::DirtyBox> dirty;
+            r8.stepFrame(sn, 1000, true, dr, dirty);
+            assert(dr);
+            // At 8 kW redline: critX = round(954*(0.1971 + 0.8029*8/15)) = 597 -> screenX = 667
+            // Vertical drop tick at screenX=667, y=68+35=103 MUST be red!
+            const uint32_t tickPx = r8.pixels()[(68 + 35) * 1024 + (70 + 597)];
+            assert(((tickPx >> 16) & 0xFFu) > 200u && ((tickPx >> 8) & 0xFFu) < 80u);
+            writePpm("/tmp/hk-v01112-cf6hva-redline8.ppm", r8.pixels(), 1024, 600);
+            ::unlink(rl8Cfg.c_str());
+
+            const std::string rl15Cfg = "/tmp/hk-v01112-rl15.json";
+            writeFile(rl15Cfg, "{\"power_redline_kw\":\"15\",\"intro_anim\":false}");
+            hk_theme::ThemeRenderer r15;
+            std::string e15;
+            assert(r15.loadThemeDirWithConfig("HaruKaze/themes/cf6hva", rl15Cfg, e15));
+            r15.stepFrame(sn, 1000, true, dr, dirty);
+            // At 15 kW (redline off): former 12 kW top rail at screenX=70+860=930, y=68+25=93 is NOT red!
+            const uint32_t railPx = r15.pixels()[(68 + 25) * 1024 + (70 + 860)];
+            assert(((railPx >> 8) & 0xFFu) > 180u);
+            ::unlink(rl15Cfg.c_str());
+        }
+
+        // Declarative customization override test (theme_cfg JSON)
+        const std::string cfgPath = "/tmp/hk-v0118-cfg.json";
+        writeFile(cfgPath, "{\"slot_c4\":\"wh_per_km\",\"show_imu_bars\":false,\"charging_anim\":false,\"intro_anim\":false,\"accent_color\":\"#FF3366\"}");
+        hk_theme::ThemeRenderer rc;
+        std::string cerr;
+        assert(rc.loadThemeDirWithConfig("HaruKaze/themes/cf6hva", cfgPath, cerr));
+        assert(!rc.wantsChargingView());
+        hk_telem::Snapshot sn{};
+        sn.vehicle_online = true;
+        sn.gear = 0;
+        sn.speed_kmh = 0.0f;
+        sn.charging = true;
+        bool dr = false;
+        std::vector<hk_theme::DirtyBox> dirty;
+        rc.stepFrame(sn, 1000, true, dr, dirty);
+        assert(dr);
+        assert(!rc.isChargingActive()); // charging_anim=false disables theme charging screen
+        assert(!rc.isAnimating());      // intro_anim=false skips intro
+        ::unlink(cfgPath.c_str());
+
+        // Fast boot load + deferred charging prewarm check (v0.11.11)
+        hk_theme::ThemeRenderer rf;
+        std::string ferr;
+        assert(rf.loadThemeDirFast("HaruKaze/themes/cf6hva", ferr));
+        hk_telem::Snapshot fsn{};
+        fsn.vehicle_online = true;
+        fsn.gear = 0;
+        fsn.home_toolbar_state = 12u;
+        bool fdr = false;
+        std::vector<hk_theme::DirtyBox> fdirty;
+        rf.stepFrame(fsn, 1000, true, fdr, fdirty);
+        assert(fdr);
+        assert(rf.isIntroActive());
+        rf.finishDeferredPrewarm();
+        assert(rf.hasCachedGlyph(0x5145u, 20)); // '充' from deferred charging prewarm
+        // Verify deferred non-Home tab PNGs (e.g. tab_settings.png) loaded after prewarm
+        fsn.home_toolbar_state = 13u; // settings
+        rf.stepFrame(fsn, 2500, false, fdr, fdirty);
+        assert(fdr);
+        assert(countNonBlackPixels(rf.pixels(), 134, 340, 64, 64) > 400);
+    }
+
+    std::printf("PASS test_theme_engine (v0.11.13: instant tabs + chg tab switch/10fps + deferred PNG/CJK + sparsePx + redline)\n");
     return 0;
 }

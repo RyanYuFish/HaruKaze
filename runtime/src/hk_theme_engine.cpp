@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <deque>
 #include <errno.h>
 #include <fcntl.h>
 #include <map>
@@ -300,14 +301,19 @@ struct ScopedClip {
     ~ScopedClip() { g_clip = prev; }
 };
 
+static inline uint8_t div255(uint32_t x)
+{
+    return static_cast<uint8_t>((x + 1u + (x >> 8)) >> 8);
+}
+
 static inline uint32_t blendPixel(uint32_t dst, uint32_t src, uint8_t alpha)
 {
     if (alpha == 0) return dst;
     if (alpha == 255) return 0xFF000000u | (src & 0x00FFFFFFu);
     const uint32_t inv = 255u - alpha;
-    const uint32_t r = ((((src >> 16) & 0xFFu) * alpha) + (((dst >> 16) & 0xFFu) * inv) + 127u) / 255u;
-    const uint32_t g = ((((src >> 8)  & 0xFFu) * alpha) + (((dst >> 8)  & 0xFFu) * inv) + 127u) / 255u;
-    const uint32_t b = (((src & 0xFFu) * alpha) + ((dst & 0xFFu) * inv) + 127u) / 255u;
+    const uint32_t r = div255(((src >> 16) & 0xFFu) * alpha + ((dst >> 16) & 0xFFu) * inv);
+    const uint32_t g = div255(((src >> 8)  & 0xFFu) * alpha + ((dst >> 8)  & 0xFFu) * inv);
+    const uint32_t b = div255((src & 0xFFu) * alpha + (dst & 0xFFu) * inv);
     return 0xFF000000u | (r << 16) | (g << 8) | b;
 }
 
@@ -602,8 +608,10 @@ static void blitImageScaled(uint32_t *fb, int ch, const ImageBuf &img, int dx, i
             uint32_t *drow = fb + py * kCanvasW;
             for (int px = x0; px < x1; ++px) {
                 const uint32_t sp = srow[px - dx];
-                const uint8_t sa = static_cast<uint8_t>((((sp >> 24) & 0xFFu) * alpha) / 255u);
-                drow[px] = blendPixel(drow[px], sp, sa);
+                const uint8_t sa = (alpha == 255) ? static_cast<uint8_t>((sp >> 24) & 0xFFu)
+                                                  : div255(((sp >> 24) & 0xFFu) * alpha);
+                if (sa == 255u) drow[px] = sp;
+                else if (sa) drow[px] = blendPixel(drow[px], sp, sa);
             }
         }
         return;
@@ -615,8 +623,9 @@ static void blitImageScaled(uint32_t *fb, int ch, const ImageBuf &img, int dx, i
         uint32_t *drow = fb + py * kCanvasW;
         for (int px = x0; px < x1; ++px) {
             const uint32_t sp = sampleImageBilinear(img, (px - dx) * stepX, syFx);
-            const uint8_t sa = static_cast<uint8_t>((((sp >> 24) & 0xFFu) * alpha) / 255u);
-            drow[px] = blendPixel(drow[px], sp, sa);
+            const uint8_t sa = (alpha == 255) ? static_cast<uint8_t>((sp >> 24) & 0xFFu)
+                                              : div255(((sp >> 24) & 0xFFu) * alpha);
+            if (sa) drow[px] = blendPixel(drow[px], sp, sa);
         }
     }
 }
@@ -634,7 +643,8 @@ static void blitTintedAlphaScaled(uint32_t *fb, int ch, const ImageBuf &img, int
             const uint32_t *srow = img.argb.data() + (py - dy) * img.w;
             uint32_t *drow = fb + py * kCanvasW;
             for (int px = x0; px < x1; ++px) {
-                const uint8_t sa = static_cast<uint8_t>((((srow[px - dx] >> 24) & 0xFFu) * baseA) / 255u);
+                const uint8_t sa = (baseA == 255) ? static_cast<uint8_t>((srow[px - dx] >> 24) & 0xFFu)
+                                                  : div255(((srow[px - dx] >> 24) & 0xFFu) * baseA);
                 if (sa) drow[px] = blendPixel(drow[px], color, sa);
             }
         }
@@ -647,9 +657,42 @@ static void blitTintedAlphaScaled(uint32_t *fb, int ch, const ImageBuf &img, int
         uint32_t *drow = fb + py * kCanvasW;
         for (int px = x0; px < x1; ++px) {
             const uint32_t sp = sampleImageBilinear(img, (px - dx) * stepX, syFx);
-            const uint8_t sa = static_cast<uint8_t>((((sp >> 24) & 0xFFu) * baseA) / 255u);
+            const uint8_t sa = (baseA == 255) ? static_cast<uint8_t>((sp >> 24) & 0xFFu)
+                                              : div255(((sp >> 24) & 0xFFu) * baseA);
             if (sa) drow[px] = blendPixel(drow[px], color, sa);
         }
+    }
+}
+
+struct SparsePx {
+    uint16_t x;
+    uint16_t y;
+    uint32_t argb;
+};
+
+static void blitSparsePx(uint32_t *fb, int ch, const std::vector<SparsePx> &spx,
+                         int sw, int sh, int dx, int dy, int dw, int dh,
+                         uint32_t color, bool tint)
+{
+    const uint8_t baseA = static_cast<uint8_t>((color >> 24) & 0xFFu);
+    if (spx.empty() || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 || baseA == 0) return;
+    const int x0 = std::max(g_clip.x0, dx), y0 = std::max(g_clip.y0, dy);
+    const int x1 = std::min(std::min(kCanvasW, g_clip.x1), dx + dw);
+    const int y1 = std::min(std::min(ch, g_clip.y1), dy + dh);
+    if (x0 >= x1 || y0 >= y1) return;
+    const bool exact1to1 = (sw == dw && sh == dh);
+    for (size_t i = 0; i < spx.size(); ++i) {
+        const SparsePx &p = spx[i];
+        const int py = exact1to1 ? (dy + p.y) : (dy + (static_cast<int>(p.y) * dh) / sh);
+        if (py < y0) continue;
+        if (py >= y1) break;
+        const int px = exact1to1 ? (dx + p.x) : (dx + (static_cast<int>(p.x) * dw) / sw);
+        if (px < x0 || px >= x1) continue;
+        const uint32_t srcA = (p.argb >> 24) & 0xFFu;
+        const uint8_t sa = (baseA == 255) ? static_cast<uint8_t>(srcA) : div255(srcA * baseA);
+        if (!sa) continue;
+        uint32_t &dst = fb[static_cast<size_t>(py) * kCanvasW + static_cast<size_t>(px)];
+        dst = blendPixel(dst, tint ? color : p.argb, sa);
     }
 }
 
@@ -766,6 +809,8 @@ public:
         loadedEver_ = false;
         fontPath_.clear();
         curPx_ = 0;
+        mruPx_ = -1;
+        std::memset(mruAscii_, 0, sizeof(mruAscii_));
         cache_.clear();
     }
 
@@ -819,6 +864,26 @@ public:
         }
     }
 
+    static size_t decodeUtf8Buf(const std::string &s, uint32_t *out, size_t maxOut) {
+        size_t n = 0;
+        const unsigned char *p = reinterpret_cast<const unsigned char *>(s.data());
+        const unsigned char *e = p + s.size();
+        while (p < e && n < maxOut) {
+            uint32_t c = *p++;
+            if (c < 0x80u) { out[n++] = c; }
+            else if ((c & 0xE0u) == 0xC0u && p < e) {
+                out[n++] = ((c & 0x1Fu) << 6) | (*p++ & 0x3Fu);
+            } else if ((c & 0xF0u) == 0xE0u && p + 1 < e) {
+                uint32_t b1 = *p++, b2 = *p++;
+                out[n++] = ((c & 0x0Fu) << 12) | ((b1 & 0x3Fu) << 6) | (b2 & 0x3Fu);
+            } else if ((c & 0xF8u) == 0xF0u && p + 2 < e) {
+                uint32_t b1 = *p++, b2 = *p++, b3 = *p++;
+                out[n++] = ((c & 0x07u) << 18) | ((b1 & 0x3Fu) << 12) | ((b2 & 0x3Fu) << 6) | (b3 & 0x3Fu);
+            }
+        }
+        return n;
+    }
+
     static void decodeUtf8(const std::string &s, std::vector<uint32_t> &cps) {
         cps.clear();
         const unsigned char *p = reinterpret_cast<const unsigned char *>(s.data());
@@ -857,9 +922,20 @@ public:
     const CachedGlyph &getGlyph(uint32_t cp, int px) {
         if (px < 8) px = 8;
         if (px > 240) px = 240;
+        if (cp >= 0x20u && cp < 0x80u) {
+            if (mruPx_ == px) {
+                if (const CachedGlyph *hit = mruAscii_[cp - 0x20u]) return *hit;
+            } else {
+                mruPx_ = px;
+                std::memset(mruAscii_, 0, sizeof(mruAscii_));
+            }
+        }
         const uint64_t key = (static_cast<uint64_t>(px) << 32) | cp;
         auto it = cache_.find(key);
-        if (it != cache_.end()) return it->second;
+        if (it != cache_.end()) {
+            if (cp >= 0x20u && cp < 0x80u && mruPx_ == px) mruAscii_[cp - 0x20u] = &it->second;
+            return it->second;
+        }
 
         CachedGlyph g;
         bool ok = false;
@@ -907,14 +983,24 @@ public:
             }
         }
         auto ins = cache_.emplace(key, std::move(g));
+        if (cp >= 0x20u && cp < 0x80u && mruPx_ == px) mruAscii_[cp - 0x20u] = &ins.first->second;
         return ins.first->second;
     }
 
     int measureWidth(const std::string &text, int px) {
-        std::vector<uint32_t> cps;
-        decodeUtf8(text, cps);
+        uint32_t stackCps[96];
+        std::vector<uint32_t> heapCps;
+        const uint32_t *cps = stackCps;
+        size_t n = 0;
+        if (text.size() <= 96u) {
+            n = decodeUtf8Buf(text, stackCps, 96u);
+        } else {
+            decodeUtf8(text, heapCps);
+            cps = heapCps.data();
+            n = heapCps.size();
+        }
         int w = 0;
-        for (size_t i = 0; i < cps.size(); ++i) w += getGlyph(cps[i], px).adv;
+        for (size_t i = 0; i < n; ++i) w += getGlyph(cps[i], px).adv;
         return w;
     }
 
@@ -923,15 +1009,24 @@ public:
         if (text.empty()) return;
         const uint8_t baseA = static_cast<uint8_t>((color >> 24) & 0xFFu);
         if (baseA == 0) return;
-        std::vector<uint32_t> cps;
-        decodeUtf8(text, cps);
+        uint32_t stackCps[96];
+        std::vector<uint32_t> heapCps;
+        const uint32_t *cps = stackCps;
+        size_t n = 0;
+        if (text.size() <= 96u) {
+            n = decodeUtf8Buf(text, stackCps, 96u);
+        } else {
+            decodeUtf8(text, heapCps);
+            cps = heapCps.data();
+            n = heapCps.size();
+        }
         int totalW = 0;
-        for (size_t i = 0; i < cps.size(); ++i) totalW += getGlyph(cps[i], px).adv;
+        for (size_t i = 0; i < n; ++i) totalW += getGlyph(cps[i], px).adv;
         int penX = x;
         if (align == 1) penX = x + (w - totalW) / 2;
         else if (align == 2) penX = x + w - totalW;
         const int baseline = y + (h + (px * 72) / 100) / 2;
-        for (size_t i = 0; i < cps.size(); ++i) {
+        for (size_t i = 0; i < n; ++i) {
             const CachedGlyph &g = getGlyph(cps[i], px);
             const int gx0 = penX + g.left;
             const int gy0 = baseline - g.top;
@@ -943,7 +1038,8 @@ public:
                 for (int rx = 0; rx < g.w; ++rx) {
                     const int pxPos = gx0 + rx;
                     if (pxPos < g_clip.x0 || pxPos >= g_clip.x1 || pxPos >= kCanvasW) continue;
-                    const uint8_t a = static_cast<uint8_t>((static_cast<uint32_t>(arow[rx]) * baseA) / 255u);
+                    const uint8_t a = (baseA == 255) ? arow[rx]
+                                                     : div255(static_cast<uint32_t>(arow[rx]) * baseA);
                     if (a) drow[pxPos] = blendPixel(drow[pxPos], color, a);
                 }
             }
@@ -965,6 +1061,8 @@ private:
     bool loadedEver_ = false;
     std::string fontPath_;
     int curPx_ = 0;
+    int mruPx_ = -1;
+    const CachedGlyph *mruAscii_[96] = {};
     std::map<uint64_t, CachedGlyph> cache_;
 };
 
@@ -992,13 +1090,70 @@ struct ColorThreshold {
     uint32_t color;
 };
 
+static const char *translateZhToEn(const std::string &zh)
+{
+    static const struct { const char *zh; const char *en; } kDict[] = {
+        { "\xE6\x89\x8B\xE6\x9C\xBA\xE6\x8A\x95\xE5\xB1\x8F", "Cast" },
+        { "\xE9\x80\x9A\xE8\xAF\x9D\xE8\xAE\xB0\xE5\xBD\x95", "Recents" },
+        { "\xE8\xAE\xBE\xE7\xBD\xAE", "Settings" },
+        { "\xE6\x8A\x95\xE5\xB1\x8F", "Cast" },
+        { "\xE9\x80\x9A\xE8\xAF\x9D", "Phone" },
+        { "\xE9\x9F\xB3\xE4\xB9\x90", "Music" },
+        { "\xE4\xB8\xBB\xE9\xA1\xB5", "Home" },
+        { "\xE6\x8C\x89\xE3\x80\x8CSET\xE3\x80\x8D\xE8\xBF\x9B\xE5\x85\xA5", "Press SET" },
+        { "\xE5\xB7\xB2\xE8\xBF\x9E\xE6\x8E\xA5 \xC2\xB7 \xE6\x8C\x89\xE3\x80\x8CSET\xE3\x80\x8D\xE8\xBF\x9B\xE5\x85\xA5", "Connected \xC2\xB7 SET" },
+        { "\xE8\xAF\xB7\xE8\xBF\x9E\xE6\x8E\xA5\xE6\x89\x8B\xE6\x9C\xBA", "Pair Phone" },
+        { "\xE6\x9C\xAA\xE6\x92\xAD\xE6\x94\xBE", "Not Playing" },
+        { "\xE5\x8D\x95\xE6\xAC\xA1\xE9\x87\x8C\xE7\xA8\x8B", "Trip" },
+        { "\xE6\x80\xBB\xE9\x87\x8C\xE7\xA8\x8B ODO", "ODO" },
+        { "\xE7\x94\xB5\xE6\xB1\xA0\xE6\xAF\x8D\xE7\xBA\xBF", "Battery" },
+        { "\xE5\x8A\xA8\xE8\x83\xBD\xE5\x9B\x9E\xE6\x94\xB6", "Regen" },
+        { "\xE5\xB9\xB3\xE5\x9D\x87\xE8\x83\xBD\xE8\x80\x97", "Avg. Cons." },
+        { "\xE4\xBB\x8A\xE6\x97\xA5\xE9\x87\x8C\xE7\xA8\x8B", "Today" },
+        { "\xE4\xBB\x8A\xE6\x97\xA5\xE7\x94\xB5\xE8\x80\x97", "Today kWh" },
+        { "\xE8\xA1\x8C\xE9\xA9\xB6\xE6\x97\xB6\xE9\x97\xB4", "Time" },
+        { "\xE5\x89\x8D\xE8\xBD\xAE\xE8\x83\x8E\xE5\x8E\x8B", "Front Tire" },
+        { "\xE5\x90\x8E\xE8\xBD\xAE\xE8\x83\x8E\xE5\x8E\x8B", "Rear Tire" },
+        { "\xE5\x89\x8D\xE8\xBD\xAE\xE6\xB8\xA9\xE5\xBA\xA6", "Front Temp" },
+        { "\xE5\x90\x8E\xE8\xBD\xAE\xE6\xB8\xA9\xE5\xBA\xA6", "Rear Temp" },
+        { "\xE5\xB9\xB3\xE5\x9D\x87\xE8\xBD\xA6\xE9\x80\x9F", "Avg. Speed" },
+        { "\xE6\x9C\xAC\xE6\xAC\xA1\xE6\x9C\x80\xE9\xAB\x98\xE8\xBD\xA6\xE9\x80\x9F", "Max Speed" },
+        { "\xE6\x9C\x80\xE9\xAB\x98\xE8\xBD\xA6\xE9\x80\x9F", "Max Speed" },
+        { "\xE9\xA2\x84\xE8\xAE\xA1\xE7\xBB\xAD\xE8\x88\xAA", "Range" },
+        { "\xE7\x94\xB5\xE6\x8E\xA7\xE6\xB8\xA9\xE5\xBA\xA6", "ECU Temp" },
+        { "\xE7\x94\xB5\xE6\x9C\xBA\xE6\xB8\xA9\xE5\xBA\xA6", "Motor Temp" },
+        { "\xE7\x94\xB5\xE6\xB1\xA0\xE6\xB8\xA9\xE5\xBA\xA6", "Batt Temp" },
+        { "\xE7\x94\xB5\xE8\x8A\xAF\xE5\x8E\x8B\xE5\xB7\xAE", "Cell Diff" },
+        { "\xE6\x80\xBB\xE7\x94\xB5\xE5\x8E\x8B", "Voltage" },
+        { "\xE6\x80\xBB\xE7\x94\xB5\xE6\xB5\x81", "Current" },
+        { "\xE4\xBB\x8A\xE6\x97\xA5\xE9\xAA\x91\xE8\xA1\x8C\xE7\xBB\x9F\xE8\xAE\xA1", "Today Stats" },
+        { "\xE8\x83\x8E\xE5\x8E\x8B\xE4\xB8\x8E\xE9\xAA\x91\xE8\xA1\x8C\xE6\x9E\x81\xE5\x80\xBC", "TPMS & Peak" },
+        { "\xE6\xAD\xA3\xE5\x9C\xA8\xE5\x85\x85\xE7\x94\xB5", "CHARGING" },
+        { "\xE5\xB7\xB2\xE5\x85\x85\xE6\xBB\xA1", "FULL" },
+        { "\xE5\x80\xBE\xE8\xA7\x92", "Lean" },
+        { "G \xE5\x80\xBC", "G-Force" }
+    };
+    for (size_t i = 0; i < sizeof(kDict) / sizeof(kDict[0]); ++i) {
+        if (zh == kDict[i].zh) return kDict[i].en;
+    }
+    return nullptr;
+}
+
+static std::string pickText(const std::string &zh, const std::string &en, bool isEn)
+{
+    if (!isEn) return zh;
+    if (!en.empty()) return en;
+    const char *fb = translateZhToEn(zh);
+    return fb ? std::string(fb) : zh;
+}
+
 struct AdaptiveCand {
-    std::string bind, label, fmt, unit;
+    std::string bind, label, labelEn, fmt, unit;
     uint32_t color = 0xFFFFFFFFu;
 };
 
 struct StateCase {
-    std::string match, text;
+    std::string match, text, textEn;
     uint32_t color = 0xFFFFFFFFu;
     uint32_t bgColor = 0x00000000u;
 };
@@ -1058,7 +1213,7 @@ static uint8_t parseGroupMask(const JVal *arr)
 
 struct WidgetSpec {
     WidgetType type = WT_Text;
-    std::string id, bind, fmt, suffix, label, source, style;
+    std::string id, bind, fmt, suffix, label, labelEn, source, style;
     int x = 0, y = 0, w = 0, h = 0, radius = 16;
     int cx = 0, cy = 0, rOuter = 0, rInner = 0;
     int fontSize = 24;
@@ -1079,6 +1234,7 @@ struct WidgetSpec {
     int railSlideMs = 140;
     float curRailPos = -1.0f;
     uint32_t railBgColor = 0x00000000u;
+    std::string railStyle;
     uint8_t tabMask = TB_ALL;
     uint8_t groupMask = 0x07u;
     int segments = 0;
@@ -1098,9 +1254,24 @@ struct WidgetSpec {
     std::vector<StateCase> cases;
 
     ImageBuf img;
+    const ImageBuf *imgPtr = nullptr; // zero-copy shared cache entry when deduplicated
+    const ImageBuf *getImg() const { return imgPtr ? imgPtr : ((img.w > 0 && img.h > 0) ? &img : nullptr); }
+    std::vector<uint8_t> ribbonMask;
+    int maskW = 0, maskH = 0;
+    std::vector<SparsePx> sparsePx;
+    int sparseW = 0, sparseH = 0;
+    bool redlineBind = false;
+    float tickKw = -1.0f;
     ImageBuf tabIcons[6];
     ImageBuf tabIconsActive[6];
+    const ImageBuf *tabIconPtrs[6] = {};
+    const ImageBuf *tabIconActivePtrs[6] = {};
+    // Cached pre-rendered Aero glass rail housing & active jewel pill (zero sqrt per tab switch!)
+    ImageBuf aeroHousingBuf;
+    ImageBuf aeroActiveBuf;
+    uint32_t aeroActiveColor = 0u;
     std::string tabLabels[6];
+    std::string tabLabelsEn[6];
     int pivotX = 0, pivotY = 0;
     std::vector<int16_t> arcAngleLut;
     std::vector<uint8_t> arcAlphaLut;
@@ -1108,6 +1279,10 @@ struct WidgetSpec {
     std::string lastSig;
     float peakHoldPos = 0.0f;
     float peakHoldNeg = 0.0f;
+    bool hasPrevRibbon = false;
+    int prevFillX = 0, prevPeakPosX = -1, prevPeakNegX = -1;
+    bool prevPos = true;
+    uint32_t prevRibbonCol = 0;
 };
 
 static bool isWidgetActive(const WidgetSpec &w, uint8_t tabBit, uint8_t groupBit)
@@ -1261,11 +1436,9 @@ static inline uint32_t rgb565ToArgb(uint16_t p)
 
 static inline uint32_t blendRgb565(uint16_t a565, uint16_t b565, uint8_t alpha)
 {
-    const uint32_t a = rgb565ToArgb(a565);
-    if (alpha == 0u) return a;
-    const uint32_t b = rgb565ToArgb(b565);
-    if (alpha >= 255u) return b;
-    return blendPixel(a, b, alpha);
+    if (a565 == b565 || alpha == 0u) return rgb565ToArgb(a565);
+    if (alpha >= 255u) return rgb565ToArgb(b565);
+    return blendPixel(rgb565ToArgb(a565), rgb565ToArgb(b565), alpha);
 }
 
 static void restoreBgRect(uint32_t *fb, const uint16_t *bg565, int ch, const DirtyBox &b)
@@ -1498,6 +1671,7 @@ struct ThemeRenderer::Impl {
 
     std::vector<uint16_t> baseBg565;
     std::vector<uint16_t> bgBuf565;
+    std::vector<uint8_t>  ctxActive;
     std::vector<uint8_t>  ctxBaked;
     std::vector<uint8_t>  ctxHasOverlap;
     std::vector<uint32_t> fbBuf;
@@ -1509,6 +1683,25 @@ struct ThemeRenderer::Impl {
     uint8_t lastGroupBit = 0;
     uint8_t bakedTabBit = 0;
     uint8_t bakedGroupBit = 0;
+    uint8_t lastLangEn = 2; // 2=uninitialized
+    bool wasCharging = false;
+
+    // Declarative theme customization (`home/settings.json` + `theme_cfg/<id>.json`)
+    std::map<std::string, std::string> cfgStr;
+    std::map<std::string, bool> cfgBool;
+    std::string overrideCfgPath;
+
+    // Dedicated in-system charging view (`charging` block in layout.json)
+    bool chargingEnabled = false;
+    std::string chargingStyle = "cyan_tech";
+    uint32_t chargingAccent = 0xFF00D4FFu;
+    uint32_t chargingAccent2 = 0xFF00E5A0u;
+    std::string chargingTitle;
+    std::string chargingTitleEn;
+    int chgRibbonIdx = -1;
+    int chgShelfIdx = -1;
+    int chgRibbonMinX = 0;
+    int chgRibbonMaxX = 0;
 
     bool dampInit = false;
     bool dampPending = false;
@@ -1528,7 +1721,117 @@ struct ThemeRenderer::Impl {
     bool introDone = true;
     uint64_t introStartMs = 0;
 
-    bool parseLayoutFile(const std::string &dir, std::string &errOut, bool bakeAssets) {
+    struct DeferredImg {
+        int widgetIdx;
+        std::string fullPath;
+    };
+    bool hasDeferredPrewarm = false;
+    std::vector<DeferredImg> deferredImgs;
+    std::map<int, std::set<uint32_t>> deferredSizeCps;
+    std::map<int, std::set<uint32_t>> deferredDigitSizeCps;
+
+    // 2010s Frutiger Aero / Office 2007 glossy glass capsule primitive (fast row LUT, zero alloc).
+    static void drawAeroGlassPill(uint32_t *fb, int ch, int x, int y, int w, int h, int radius,
+                                  uint32_t cTop, uint32_t cMidHi, uint32_t cMidLo, uint32_t cBot,
+                                  uint32_t rimTop, uint32_t rimBot, uint8_t alpha = 255u) {
+        if (!fb || w <= 2 || h <= 2 || alpha == 0u) return;
+        const int r = std::max(0, std::min(radius, std::min(w, h) / 2));
+        const int x0 = std::max(0, x), y0 = std::max(0, y);
+        const int x1 = std::min(kCanvasW, x + w), y1 = std::min(ch, y + h);
+        const float rf = static_cast<float>(r);
+        const float invH = 1.0f / static_cast<float>(std::max(1, h - 1));
+        auto lerpCol = [](uint32_t a, uint32_t b, float t) -> uint32_t {
+            if (t <= 0.0f) return a;
+            if (t >= 1.0f) return b;
+            const uint32_t aa = (a >> 24) & 0xFFu, ba = (b >> 24) & 0xFFu;
+            const uint32_t ar = (a >> 16) & 0xFFu, br = (b >> 16) & 0xFFu;
+            const uint32_t ag = (a >> 8)  & 0xFFu, bg = (b >> 8)  & 0xFFu;
+            const uint32_t ab = a & 0xFFu,         bb = b & 0xFFu;
+            const uint32_t oa = static_cast<uint32_t>(aa + (static_cast<float>(ba) - aa) * t + 0.5f);
+            const uint32_t or_ = static_cast<uint32_t>(ar + (static_cast<float>(br) - ar) * t + 0.5f);
+            const uint32_t og = static_cast<uint32_t>(ag + (static_cast<float>(bg) - ag) * t + 0.5f);
+            const uint32_t ob = static_cast<uint32_t>(ab + (static_cast<float>(bb) - ab) * t + 0.5f);
+            return (oa << 24) | (or_ << 16) | (og << 8) | ob;
+        };
+        for (int py = y0; py < y1; ++py) {
+            const float v = static_cast<float>(py - y) * invH;
+            uint32_t fillCol;
+            if (v < 0.46f) {
+                fillCol = lerpCol(cTop, cMidHi, v / 0.46f);
+            } else if (v < 0.52f) {
+                // Crisp Office 2007 glass waterline reflection break
+                fillCol = lerpCol(cMidHi, cMidLo, (v - 0.46f) / 0.06f);
+            } else {
+                fillCol = lerpCol(cMidLo, cBot, (v - 0.52f) / 0.48f);
+            }
+            const uint32_t rimCol = lerpCol(rimTop, rimBot, v);
+            uint32_t *drow = fb + static_cast<size_t>(py) * kCanvasW;
+            const float dyCorner = (py < y + r) ? static_cast<float>(y + r - py)
+                                 : ((py >= y + h - r) ? static_cast<float>(py - (y + h - 1 - r)) : 0.0f);
+            for (int px = x0; px < x1; ++px) {
+                const float dxCorner = (px < x + r) ? static_cast<float>(x + r - px)
+                                     : ((px >= x + w - r) ? static_cast<float>(px - (x + w - 1 - r)) : 0.0f);
+                float dist = 0.0f;
+                if (dxCorner > 0.0f && dyCorner > 0.0f) {
+                    dist = std::sqrt(dxCorner * dxCorner + dyCorner * dyCorner) - rf;
+                } else {
+                    const float ex = std::max(static_cast<float>(x - px), static_cast<float>(px - (x + w - 1)));
+                    const float ey = std::max(static_cast<float>(y - py), static_cast<float>(py - (y + h - 1)));
+                    dist = std::max(ex, ey);
+                }
+                if (dist > 0.7f) continue;
+                const float cov = std::max(0.0f, std::min(1.0f, 0.7f - dist));
+                uint32_t c = fillCol;
+                const bool onOuterRim = (dist > -1.35f) || (py == y) || (py == y + h - 1) || (px == x) || (px == x + w - 1);
+                const bool onInnerTop = (!onOuterRim && py == y + 1 && px > x + r / 2 && px < x + w - 1 - r / 2);
+                if (onOuterRim) c = rimCol;
+                else if (onInnerTop) c = blendPixel(fillCol, 0xFFFFFFFFu, 150u);
+                const uint32_t effA = (static_cast<uint32_t>((c >> 24) & 0xFFu) * alpha * static_cast<uint32_t>(cov * 255.0f)) / (255u * 255u);
+                if (effA > 0u) drow[px] = blendPixel(drow[px], c, static_cast<uint8_t>(effA));
+            }
+        }
+    }
+
+    // Zero-copy shared PNG cache (avoids duplicating 470KB tab_panel.png x5 + tiles x15).
+    std::deque<ImageBuf> imgPool;
+    std::map<std::string, const ImageBuf *> imgCache;
+    bool wantsSysStats = false;
+
+    const ImageBuf *loadCachedPng(const std::string &fullPath) {
+        auto it = imgCache.find(fullPath);
+        if (it != imgCache.end()) return it->second;
+        ImageBuf tmp;
+        if (!png.load(fullPath, tmp) || tmp.w <= 0 || tmp.h <= 0) return nullptr;
+        imgPool.push_back(std::move(tmp));
+        const ImageBuf *ptr = &imgPool.back();
+        imgCache[fullPath] = ptr;
+        return ptr;
+    }
+
+    // v0.11.13: charging frame-rate throttle (10 FPS) & dirty-skip cache
+    uint64_t lastChgMs = 0;
+    uint8_t  lastChgTabBit = 0;
+    uint8_t  lastChgLang = 2;
+    uint8_t  lastChgFull = 2;
+    int      lastChgSoc = -1;
+    int      lastChgPwr = -1;
+    int      lastChgVolt = -1;
+    int      lastChgCurr = -1;
+    int      lastChgEta = -1;
+    int      lastChgRng = -1;
+    int      lastChgTemp = -999;
+    bool     chgFullDrawn = false;
+
+    // v0.11.12: load-time power redline customization + lightweight card fade transition
+    bool hasRedlineOverride = false;
+    float redlineKw = 12.0f;
+    int tabTransitionMs = 0;
+    bool cardAnimActive = false;
+    uint64_t cardAnimStartMs = 0;
+    uint8_t cardAnimTabBit = 0;
+    DirtyBox cardAnimBox{ 0, 0, 0, 0 };
+
+    bool parseLayoutFile(const std::string &dir, std::string &errOut, bool bakeAssets, bool deferChargingPrewarm = false) {
         std::string tStr;
         if (!readFileToString(dir + "/theme.json", tStr)) {
             errOut = "E_THEME: missing theme.json";
@@ -1583,6 +1886,11 @@ struct ThemeRenderer::Impl {
         botFadePx    = lj.numi("bottom_fade_px", (schemaVer >= 2) ? 0 : 48);
         customTabBar = lj.flag("custom_tab_bar", false);
         keepOnTabs   = lj.flag("keep_on_tabs", schemaVer >= 2);
+        tabTransitionMs = std::max(0, std::min(400, lj.numi("tab_transition_ms", 0)));
+        cardAnimActive = false;
+        cardAnimStartMs = 0;
+        cardAnimTabBit = 0;
+        cardAnimBox = { 0, 0, 0, 0 };
 
         statusMask = HK_SLAYER_DEFAULT_MASK;
         gearPosX = -1;
@@ -1615,6 +1923,79 @@ struct ThemeRenderer::Impl {
         const std::string fontRel = lj.str("font", "");
         const std::string digitFontRel = lj.str("digit_font", "");
 
+        // Load declarative theme customization defaults (`home/settings.json`) + user overrides.
+        cfgStr.clear();
+        cfgBool.clear();
+        auto loadCfgObj = [&](const JVal &o, bool isSchema) {
+            if (isSchema) {
+                const JVal *items = o.get("items");
+                if (!items || items->type != JVal::Arr) return;
+                for (size_t i = 0; i < items->a.size(); ++i) {
+                    const JVal &it = items->a[i];
+                    if (it.type != JVal::Obj) continue;
+                    const std::string k = it.str("key");
+                    const std::string typ = it.str("type", "enum");
+                    if (k.empty()) continue;
+                    const JVal *dv = it.get("default");
+                    if (!dv) continue;
+                    if (typ == "bool" && dv->type == JVal::Bool) cfgBool[k] = dv->b;
+                    else if (dv->type == JVal::Str) cfgStr[k] = dv->s;
+                }
+            } else {
+                for (std::map<std::string, JVal>::const_iterator it = o.o.begin(); it != o.o.end(); ++it) {
+                    const std::string &k = it->first;
+                    const JVal &v = it->second;
+                    if (v.type == JVal::Bool) cfgBool[k] = v.b;
+                    else if (v.type == JVal::Str) cfgStr[k] = v.s;
+                }
+            }
+        };
+        {
+            std::string sStr;
+            if (readFileToString(dir + "/home/settings.json", sStr)) {
+                JVal sj;
+                if (JParser(sStr.data(), sStr.size()).parse(sj) && sj.type == JVal::Obj) {
+                    loadCfgObj(sj, true);
+                }
+            }
+            std::string uPath = overrideCfgPath;
+            if (uPath.empty()) {
+                const char *envRoot = std::getenv("HARUKAZE_ROOT");
+                const std::string hkRoot = (envRoot && envRoot[0]) ? std::string(envRoot)
+                                                                   : std::string("/media/flash/userdata/harukaze");
+                uPath = hkRoot + "/theme_cfg/" + themeId + ".json";
+            }
+            std::string uStr;
+            if (readFileToString(uPath, uStr)) {
+                JVal uj;
+                if (JParser(uStr.data(), uStr.size()).parse(uj) && uj.type == JVal::Obj) {
+                    loadCfgObj(uj, false);
+                }
+            }
+        }
+        uint32_t accentOverride = 0u;
+        bool hasAccentOverride = false;
+        {
+            auto ait = cfgStr.find("accent_color");
+            if (ait != cfgStr.end() && ait->second.size() >= 7 && ait->second[0] == '#') {
+                accentOverride = parseHexColor(ait->second, 0xFF00D4FFu);
+                hasAccentOverride = true;
+            }
+        }
+        hasRedlineOverride = false;
+        redlineKw = 12.0f;
+        {
+            auto rit = cfgStr.find("power_redline_kw");
+            if (rit != cfgStr.end() && !rit->second.empty()) {
+                char *ep = nullptr;
+                double v = std::strtod(rit->second.c_str(), &ep);
+                if (ep != rit->second.c_str()) {
+                    redlineKw = static_cast<float>(std::max(6.0, std::min(15.0, v)));
+                    hasRedlineOverride = true;
+                }
+            }
+        }
+
         introEnabled = false;
         introDurationMs = 1150;
         introSweepSpeed = true;
@@ -1631,12 +2012,48 @@ struct ThemeRenderer::Impl {
                 introSweepLean     = ia->flag("sweep_lean", true);
             }
         }
+        {
+            auto it = cfgBool.find("intro_anim");
+            if (it != cfgBool.end()) introEnabled = it->second;
+        }
         introStarted = false;
         introDone = !introEnabled;
         introStartMs = 0;
 
+        chargingEnabled = false;
+        chargingStyle = "cyan_tech";
+        chargingAccent = hasAccentOverride ? accentOverride : 0xFF00D4FFu;
+        chargingAccent2 = 0xFF00E5A0u;
+        chargingTitle.clear();
+        chargingTitleEn.clear();
+        chgRibbonIdx = -1;
+        chgShelfIdx = -1;
+        chgRibbonMinX = 0;
+        chgRibbonMaxX = 0;
+        if (const JVal *cg = lj.get("charging")) {
+            if (cg->type == JVal::Obj) {
+                chargingEnabled = cg->flag("enabled", true);
+                chargingStyle   = cg->str("style", "cyan_tech");
+                chargingAccent  = hasAccentOverride ? accentOverride : parseHexColor(cg->str("accent", "#00D4FF"), 0xFF00D4FFu);
+                chargingAccent2 = parseHexColor(cg->str("accent2", "#00E5A0"), 0xFF00E5A0u);
+                chargingTitle   = cg->str("title", "");
+                chargingTitleEn = cg->str("title_en", "");
+            }
+        }
+        {
+            auto it = cfgBool.find("charging_anim");
+            if (it != cfgBool.end() && chargingEnabled) chargingEnabled = it->second;
+        }
+
         cards.clear();
         widgets.clear();
+        imgCache.clear();
+        imgPool.clear();
+        wantsSysStats = false;
+        deferredImgs.clear();
+        deferredSizeCps.clear();
+        deferredDigitSizeCps.clear();
+        hasDeferredPrewarm = false;
         std::map<int, std::set<uint32_t>> sizeCps;
         std::map<int, std::set<uint32_t>> digitSizeCps;
         static const char *kDigitsStr = "0123456789.-+PHDRN ";
@@ -1672,7 +2089,6 @@ struct ThemeRenderer::Impl {
             s.insert(0x00B7u); // ·
             s.insert(0x2014u); // —
         };
-        auto addAscii = [&](int px) { addAsciiTo(sizeCps, px); };
         auto addCjk = [&](int px) {
             if (px < 8 || px > 240) return;
             collectUtf8Cps(std::string(kBaseCjkStr), sizeCps[px]);
@@ -1741,6 +2157,7 @@ struct ThemeRenderer::Impl {
             ws.fmt       = wo.str("fmt", "%.0f");
             ws.suffix    = wo.str("suffix");
             ws.label     = wo.str("label");
+            ws.labelEn   = wo.str("label_en");
             ws.source    = wo.str("source", "power_ring");
             ws.style     = wo.str("style");
             ws.x         = wo.numi("x"); ws.y = wo.numi("y");
@@ -1782,6 +2199,66 @@ struct ThemeRenderer::Impl {
             ws.hasCondition = (ws.tabMask != TB_ALL || ws.groupMask != 0x07u);
             ws.useDigitFont = (wo.str("font") == "digit");
             ws.tint = wo.flag("tint", false);
+            ws.redlineBind = wo.flag("redline_bind", false);
+            ws.tickKw = static_cast<float>(wo.num("tick_kw", -1.0));
+
+            if (hasAccentOverride && wo.flag("accent_bind", false)) {
+                ws.color = accentOverride;
+                if ((ws.borderColor >> 24) > 0) {
+                    ws.borderColor = (ws.borderColor & 0xFF000000u) | (accentOverride & 0x00FFFFFFu);
+                }
+            }
+            if (hasRedlineOverride && ws.redlineBind && ws.type == WT_Bar) {
+                ws.critVal = redlineKw * 1000.0f;
+            }
+            if (hasRedlineOverride && ws.tickKw > 0.0f && ws.type == WT_Text) {
+                ws.color = (ws.tickKw >= redlineKw - 0.01f && redlineKw < 14.99f) ? 0xFFFF2E40u : 0xFFC6DCE4u;
+            }
+            const std::string cfgToggle = wo.str("config_toggle");
+            if (!cfgToggle.empty()) {
+                auto ti = cfgBool.find(cfgToggle);
+                if (ti != cfgBool.end() && !ti->second) ws.visible = false;
+            }
+            const std::string cfgSlot = wo.str("config_slot");
+            bool presetApplied = false;
+            if (!cfgSlot.empty()) {
+                auto si = cfgStr.find(cfgSlot);
+                const JVal *presets = wo.get("slot_presets");
+                if (si != cfgStr.end() && presets && presets->type == JVal::Obj) {
+                    const JVal *po = presets->get(si->second.c_str());
+                    if (po && po->type == JVal::Obj) {
+                        presetApplied = true;
+                        const std::string pBind    = po->str("bind");
+                        const std::string pLabel   = po->str("label");
+                        const std::string pLabelEn = po->str("label_en");
+                        const std::string pFmt     = po->str("fmt", ws.fmt);
+                        const std::string pUnit    = po->str("unit", ws.suffix);
+                        const std::string pSuf     = po->str("suffix", pUnit);
+                        const uint32_t pCol = po->get("color") ? parseHexColor(po->str("color"), ws.color) : ws.color;
+                        if (ws.type == WT_AdaptiveSlot) {
+                            ws.candidates.clear();
+                            AdaptiveCand ac;
+                            ac.bind    = pBind;
+                            ac.label   = pLabel;
+                            ac.labelEn = pLabelEn;
+                            ac.fmt     = pFmt;
+                            ac.unit    = pUnit;
+                            ac.color   = pCol;
+                            const int ls = ws.labelSize > 0 ? ws.labelSize : 13;
+                            collectUtf8Cps(ac.label, sizeCps[ls]);
+                            collectUtf8Cps(ac.unit, sizeCps[ws.fontSize]);
+                            ws.candidates.push_back(ac);
+                        } else {
+                            if (!pBind.empty()) ws.bind = pBind;
+                            if (!pLabel.empty()) ws.label = pLabel;
+                            if (!pLabelEn.empty()) ws.labelEn = pLabelEn;
+                            ws.fmt = pFmt;
+                            ws.suffix = pSuf;
+                            ws.color = pCol;
+                        }
+                    }
+                }
+            }
 
             if (ws.type == WT_TabRail) {
                 keepOnTabs = true;
@@ -1793,10 +2270,11 @@ struct ThemeRenderer::Impl {
                 ws.railSlideMs = std::max(0, std::min(600, wo.numi("slide_ms", 140)));
                 ws.curRailPos = -1.0f;
                 ws.railBgColor = parseHexColor(wo.str("rail_bg", "#00000000"), 0x00000000u);
+                ws.railStyle = wo.str("rail_style", "");
                 if (!wo.get("border_color")) {
                     ws.borderColor = ws.color;
                 }
-                auto loadTabIconObj = [&](const char *field, ImageBuf outArr[6]) {
+                auto loadTabIconObj = [&](const char *field, const ImageBuf *outArr[6]) {
                     if (!bakeAssets) return;
                     const JVal *io = wo.get(field);
                     if (!io || io->type != JVal::Obj) return;
@@ -1808,35 +2286,45 @@ struct ThemeRenderer::Impl {
                             if (rel.empty()) rel = io->str("call_log");
                         }
                         if (!rel.empty() && rel.find("..") == std::string::npos && rel[0] != '/') {
-                            (void)png.load(dir + "/" + rel, outArr[k]);
+                            outArr[k] = loadCachedPng(dir + "/" + rel);
                         }
                     }
                 };
-                loadTabIconObj("icons", ws.tabIcons);
-                loadTabIconObj("icons_active", ws.tabIconsActive);
-                if (const JVal *lb = wo.get("labels")) {
-                    static const char *kKeys[6] = { "cast", "phone", "music", "home", "settings", "harukaze" };
-                    if (lb->type == JVal::Obj) {
-                        for (int k = 0; k < 6; ++k) {
-                            std::string s = lb->str(kKeys[k]);
-                            if (s.empty() && k == 1) {
-                                s = lb->str("call");
-                                if (s.empty()) s = lb->str("call_log");
+                loadTabIconObj("icons", ws.tabIconPtrs);
+                loadTabIconObj("icons_active", ws.tabIconActivePtrs);
+                auto loadTabLabels = [&](const char *field, std::string outArr[6]) {
+                    if (const JVal *lb = wo.get(field)) {
+                        static const char *kKeys[6] = { "cast", "phone", "music", "home", "settings", "harukaze" };
+                        if (lb->type == JVal::Obj) {
+                            for (int k = 0; k < 6; ++k) {
+                                std::string s = lb->str(kKeys[k]);
+                                if (s.empty() && k == 1) {
+                                    s = lb->str("call");
+                                    if (s.empty()) s = lb->str("call_log");
+                                }
+                                outArr[k] = s;
                             }
-                            ws.tabLabels[k] = s;
-                        }
-                    } else if (lb->type == JVal::Arr) {
-                        for (int k = 0; k < 6 && static_cast<size_t>(k) < lb->a.size(); ++k) {
-                            if (lb->a[k].type == JVal::Str) ws.tabLabels[k] = lb->a[k].s;
+                        } else if (lb->type == JVal::Arr) {
+                            for (int k = 0; k < 6 && static_cast<size_t>(k) < lb->a.size(); ++k) {
+                                if (lb->a[k].type == JVal::Str) outArr[k] = lb->a[k].s;
+                            }
                         }
                     }
-                }
+                };
+                loadTabLabels("labels", ws.tabLabels);
+                loadTabLabels("labels_en", ws.tabLabelsEn);
             }
 
-            std::map<int, std::set<uint32_t>> &wCps = ws.useDigitFont ? digitSizeCps : sizeCps;
+            // v0.11.13: During fast boot, defer PNG decodes & glyph prewarm for non-Home tabs
+            // and FN7 groups 1/2 until right AFTER Frame #1 is published on screen!
+            const bool needAtBoot = !deferChargingPrewarm ||
+                                    (((ws.tabMask & TB_HOME) != 0u) && ((ws.groupMask & 1u) != 0u));
+            std::map<int, std::set<uint32_t>> &targetSizeCps  = needAtBoot ? sizeCps : deferredSizeCps;
+            std::map<int, std::set<uint32_t>> &targetDigitCps = needAtBoot ? digitSizeCps : deferredDigitSizeCps;
+            std::map<int, std::set<uint32_t>> &wCps = ws.useDigitFont ? targetDigitCps : targetSizeCps;
             if (!ws.label.empty())  {
                 collectUtf8Cps(ws.label, wCps[ws.fontSize]);
-                if (ws.labelSize > 0) collectUtf8Cps(ws.label, sizeCps[ws.labelSize]);
+                if (ws.labelSize > 0) collectUtf8Cps(ws.label, targetSizeCps[ws.labelSize]);
             }
             if (!ws.suffix.empty()) {
                 collectUtf8Cps(ws.suffix, wCps[ws.fontSize]);
@@ -1851,17 +2339,18 @@ struct ThemeRenderer::Impl {
                 }
             }
             if (const JVal *ca = wo.get("candidates")) {
-                if (ca->type == JVal::Arr) {
+                if (!presetApplied && ca->type == JVal::Arr) {
                     const int ls = ws.labelSize > 0 ? ws.labelSize : 13;
                     for (size_t k = 0; k < ca->a.size(); ++k) {
                         AdaptiveCand ac;
-                        ac.bind  = ca->a[k].str("bind");
-                        ac.label = ca->a[k].str("label");
-                        ac.fmt   = ca->a[k].str("fmt", "%.1f");
-                        ac.unit  = ca->a[k].str("unit");
-                        ac.color = parseHexColor(ca->a[k].str("color", "#FFFFFF"));
-                        collectUtf8Cps(ac.label, sizeCps[ls]);
-                        collectUtf8Cps(ac.unit, sizeCps[ws.fontSize]);
+                        ac.bind    = ca->a[k].str("bind");
+                        ac.label   = ca->a[k].str("label");
+                        ac.labelEn = ca->a[k].str("label_en");
+                        ac.fmt     = ca->a[k].str("fmt", "%.1f");
+                        ac.unit    = ca->a[k].str("unit");
+                        ac.color   = parseHexColor(ca->a[k].str("color", "#FFFFFF"));
+                        collectUtf8Cps(ac.label, targetSizeCps[ls]);
+                        collectUtf8Cps(ac.unit, targetSizeCps[ws.fontSize]);
                         ws.candidates.push_back(ac);
                     }
                 }
@@ -1872,6 +2361,7 @@ struct ThemeRenderer::Impl {
                         StateCase sc;
                         sc.match   = cs->a[k].str("match");
                         sc.text    = cs->a[k].str("text", sc.match);
+                        sc.textEn  = cs->a[k].str("text_en");
                         sc.color   = parseHexColor(cs->a[k].str("color", "#FFFFFF"));
                         sc.bgColor = parseHexColor(cs->a[k].str("bg_color", "#00000000"), 0x00000000u);
                         collectUtf8Cps(sc.text, wCps[ws.fontSize]);
@@ -1879,18 +2369,130 @@ struct ThemeRenderer::Impl {
                     }
                 }
             }
+            if (ws.bind.rfind("sys.", 0) == 0) wantsSysStats = true;
             const std::string srcRel = wo.str("src");
             if (bakeAssets && !srcRel.empty() && srcRel.find("..") == std::string::npos && srcRel[0] != '/') {
-                png.load(dir + "/" + srcRel, ws.img);
+                const std::string fullSrc = dir + "/" + srcRel;
+                if (ws.type == WT_Bar || (ws.type == WT_Image && ws.redlineBind && hasRedlineOverride)) {
+                    if (needAtBoot) {
+                        png.load(fullSrc, ws.img);
+                    } else {
+                        deferredImgs.push_back({ static_cast<int>(widgets.size()), fullSrc });
+                        hasDeferredPrewarm = true;
+                    }
+                } else if (ws.type == WT_Image) {
+                    if (needAtBoot) {
+                        ws.imgPtr = loadCachedPng(fullSrc);
+                    } else {
+                        auto cit = imgCache.find(fullSrc);
+                        if (cit != imgCache.end()) {
+                            ws.imgPtr = cit->second;
+                        } else {
+                            deferredImgs.push_back({ static_cast<int>(widgets.size()), fullSrc });
+                            hasDeferredPrewarm = true;
+                        }
+                    }
+                } else if (needAtBoot) {
+                    png.load(fullSrc, ws.img);
+                } else {
+                    deferredImgs.push_back({ static_cast<int>(widgets.size()), fullSrc });
+                    hasDeferredPrewarm = true;
+                }
+            }
+            // v0.11.12: Compress masked WT_Bar ribbons to 1-byte alpha mask (saves ~675 KB on 954x236!)
+            if (bakeAssets && ws.type == WT_Bar && ws.img.w > 0 && ws.img.h > 0) {
+                const size_t n = static_cast<size_t>(ws.img.w) * static_cast<size_t>(ws.img.h);
+                ws.maskW = ws.img.w;
+                ws.maskH = ws.img.h;
+                ws.ribbonMask.resize(n);
+                for (size_t k = 0; k < n; ++k) {
+                    ws.ribbonMask[k] = static_cast<uint8_t>((ws.img.argb[k] >> 24) & 0xFFu);
+                }
+                std::vector<uint32_t>().swap(ws.img.argb);
+                ws.img.w = 0;
+                ws.img.h = 0;
+            }
+            // v0.11.12: Zero-cost load-time power redline recolor + sparse packing for WT_Image overlays
+            if (bakeAssets && ws.type == WT_Image && ws.img.w > 0 && ws.img.h > 0) {
+                const int iw = ws.img.w, ih = ws.img.h;
+                if (ws.redlineBind && hasRedlineOverride && std::fabs(redlineKw - 12.0f) > 0.1f) {
+                    // Neutralize factory-baked 12 kW red pixels to crisp white preserving alpha
+                    for (int py = 0; py < ih; ++py) {
+                        uint32_t *row = ws.img.argb.data() + static_cast<size_t>(py) * iw;
+                        for (int px = 0; px < iw; ++px) {
+                            const uint32_t p = row[px];
+                            const uint32_t a = (p >> 24) & 0xFFu;
+                            if (!a) continue;
+                            const uint32_t r = (p >> 16) & 0xFFu;
+                            const uint32_t g = (p >> 8) & 0xFFu;
+                            const uint32_t b = p & 0xFFu;
+                            if (r > 180u && g < 90u && b < 100u) {
+                                row[px] = (a << 24) | 0xEEF8FCu;
+                            }
+                        }
+                    }
+                    // Recolor top rail [critX..w-1] and draw crisp 3px vertical red drop tick at critX
+                    if (redlineKw < 14.99f && iw >= 100 && ih >= 90) {
+                        const int critX = std::max(1, std::min(iw - 2,
+                            static_cast<int>(std::lround(iw * (0.1971f + (1.0f - 0.1971f) * (redlineKw / 15.0f))))));
+                        for (int px = critX; px < iw; ++px) {
+                            int topY = -1;
+                            for (int py = 0; py <= 32; ++py) {
+                                if ((ws.img.argb[static_cast<size_t>(py) * iw + px] >> 24) > 10u) {
+                                    topY = py;
+                                    break;
+                                }
+                            }
+                            if (topY < 0) continue;
+                            const int limY = std::min(ih - 1, topY + 5);
+                            for (int py = topY; py <= limY; ++py) {
+                                uint32_t &p = ws.img.argb[static_cast<size_t>(py) * iw + px];
+                                const uint32_t a = (p >> 24) & 0xFFu;
+                                if (a) p = (a << 24) | 0xFF2034u;
+                            }
+                        }
+                        const int botY = (critX > 802) ? std::min(ih - 1, 80) : std::min(ih - 1, 62);
+                        for (int py = 24; py <= botY; ++py) {
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                const int px = critX + dx;
+                                if (px >= 0 && px < iw) {
+                                    ws.img.argb[static_cast<size_t>(py) * iw + px] = 0xFFFF2034u;
+                                }
+                            }
+                        }
+                    }
+                }
+                const size_t n = static_cast<size_t>(iw) * static_cast<size_t>(ih);
+                size_t opaqueCnt = 0;
+                for (size_t k = 0; k < n; ++k) {
+                    if ((ws.img.argb[k] >> 24) > 0u) ++opaqueCnt;
+                }
+                if (opaqueCnt > 0 && opaqueCnt * 100u < n * 30u && iw <= 65535 && ih <= 65535) {
+                    ws.sparsePx.reserve(opaqueCnt);
+                    for (int py = 0; py < ih; ++py) {
+                        const uint32_t *row = ws.img.argb.data() + static_cast<size_t>(py) * iw;
+                        for (int px = 0; px < iw; ++px) {
+                            if ((row[px] >> 24) > 0u) {
+                                ws.sparsePx.push_back({ static_cast<uint16_t>(px), static_cast<uint16_t>(py), row[px] });
+                            }
+                        }
+                    }
+                    ws.sparseW = iw;
+                    ws.sparseH = ih;
+                    std::vector<uint32_t>().swap(ws.img.argb);
+                    ws.img.w = 0;
+                    ws.img.h = 0;
+                }
             }
             // Per-widget exact font-size glyph sets (avoids rasterizing CJK at unused sizes)
+            auto addAsciiTarget = [&](int px) { addAsciiTo(targetSizeCps, px); };
             if (ws.type == WT_TabRail) {
                 if (ws.showLabels) {
                     const int ls = ws.labelSize > 0 ? ws.labelSize : 11;
-                    addAscii(ls);
-                    collectUtf8Cps(std::string("投屏通话音乐主页设置HK"), sizeCps[ls]);
+                    addAsciiTarget(ls);
+                    collectUtf8Cps(std::string("投屏通话音乐主页设置HK"), targetSizeCps[ls]);
                     for (int k = 0; k < 6; ++k) {
-                        if (!ws.tabLabels[k].empty()) collectUtf8Cps(ws.tabLabels[k], sizeCps[ls]);
+                        if (!ws.tabLabels[k].empty()) collectUtf8Cps(ws.tabLabels[k], targetSizeCps[ls]);
                     }
                 }
             } else if (ws.type == WT_GearRail) {
@@ -1899,65 +2501,117 @@ struct ThemeRenderer::Impl {
                 addDigitsTo(wCps, std::max(22, (ws.fontSize * 75) / 100));
             } else if (ws.type == WT_LeanGauge) {
                 if (ws.style == "bar") {
-                    addAscii(11);
-                    addAscii(15);
-                    if (!ws.label.empty()) collectUtf8Cps(ws.label, sizeCps[15]);
-                    else collectUtf8Cps(std::string("倾角"), sizeCps[15]);
-                    addAscii(20);
+                    addAsciiTarget(11);
+                    addAsciiTarget(15);
+                    if (!ws.label.empty()) collectUtf8Cps(ws.label, targetSizeCps[15]);
+                    else collectUtf8Cps(std::string("倾角"), targetSizeCps[15]);
+                    addAsciiTarget(20);
                 } else if (ws.style == "minimal_bar") {
                     const int numPx = (ws.fontSize == 24) ? 18 : ws.fontSize;
                     addAsciiTo(wCps, numPx);
                     if (numPx != ws.fontSize) addAsciiTo(wCps, ws.fontSize);
                 } else {
-                    addAscii(13);
-                    addAscii(16);
-                    addAscii(26);
+                    addAsciiTarget(13);
+                    addAsciiTarget(16);
+                    addAsciiTarget(26);
                 }
             } else if (ws.type == WT_GBall) {
                 if (ws.style == "bar") {
-                    addAscii(11);
-                    addAscii(15);
-                    if (!ws.label.empty()) collectUtf8Cps(ws.label, sizeCps[15]);
-                    else collectUtf8Cps(std::string("G值"), sizeCps[15]);
-                    addAscii(20);
+                    addAsciiTarget(11);
+                    addAsciiTarget(15);
+                    if (!ws.label.empty()) collectUtf8Cps(ws.label, targetSizeCps[15]);
+                    else collectUtf8Cps(std::string("G值"), targetSizeCps[15]);
+                    addAsciiTarget(20);
                 } else if (ws.style == "minimal_bar") {
                     const int numPx = (ws.fontSize == 24) ? 18 : ws.fontSize;
                     addAsciiTo(wCps, numPx);
                     if (numPx != ws.fontSize) addAsciiTo(wCps, ws.fontSize);
                 } else {
-                    addAscii(14);
-                    addAscii(15);
+                    addAsciiTarget(14);
+                    addAsciiTarget(15);
                 }
             } else if (ws.type == WT_AdaptiveSlot) {
                 const int ls = ws.labelSize > 0 ? ws.labelSize : 13;
-                addAscii(ls);
-                if (ws.fontSize < 48) addAscii(ws.fontSize);
-                else addDigitsTo(sizeCps, ws.fontSize);
+                addAsciiTarget(ls);
+                if (ws.fontSize < 48) addAsciiTarget(ws.fontSize);
+                else addDigitsTo(targetSizeCps, ws.fontSize);
             } else if (ws.type == WT_StateSwitch) {
                 if (ws.fontSize < 48) addAsciiTo(wCps, ws.fontSize);
-                else if (ws.useDigitFont) addDigitFontTo(digitSizeCps, ws.fontSize);
-                else addDigitsTo(sizeCps, ws.fontSize);
+                else if (ws.useDigitFont) addDigitFontTo(targetDigitCps, ws.fontSize);
+                else addDigitsTo(targetSizeCps, ws.fontSize);
             } else if (ws.type == WT_Text) {
                 if (ws.useDigitFont) {
                     if (!ws.bind.empty()) {
-                        if (ws.fontSize < 48) addAsciiTo(digitSizeCps, ws.fontSize);
-                        else addDigitFontTo(digitSizeCps, ws.fontSize);
+                        if (ws.fontSize < 48) addAsciiTo(targetDigitCps, ws.fontSize);
+                        else addDigitFontTo(targetDigitCps, ws.fontSize);
                     }
                 } else {
-                    if (ws.fontSize < 48) addAscii(ws.fontSize);
-                    else addDigitsTo(sizeCps, ws.fontSize);
+                    if (ws.fontSize < 48) addAsciiTarget(ws.fontSize);
+                    else addDigitsTo(targetSizeCps, ws.fontSize);
                     if (ws.bind.rfind("home.", 0) == 0 || ws.bind.rfind("music.", 0) == 0 ||
                         ws.bind.rfind("tab.", 0) == 0 || ws.bind.rfind("cast.", 0) == 0 ||
                         ws.bind.rfind("phone.", 0) == 0) {
-                        addCjk(ws.fontSize);
+                        // Defer the large 120+ CJK block until after Frame #1 during fast boot.
+                        if (deferChargingPrewarm) {
+                            collectUtf8Cps(std::string(kBaseCjkStr), deferredSizeCps[ws.fontSize]);
+                            deferredSizeCps[ws.fontSize].insert(0x300Cu);
+                            deferredSizeCps[ws.fontSize].insert(0x300Du);
+                            hasDeferredPrewarm = true;
+                        } else {
+                            addCjk(ws.fontSize);
+                        }
                     }
                 }
+            }
+            const int wi = static_cast<int>(widgets.size());
+            if (ws.id == "power_ribbon" && ws.maskW > 0 && ws.maskH > 0) {
+                chgRibbonIdx = wi;
+                int minX = ws.maskW, maxX = 0;
+                for (int py = 0; py < ws.maskH; ++py) {
+                    const uint8_t *row = ws.ribbonMask.data() + static_cast<size_t>(py) * ws.maskW;
+                    for (int px = 0; px < ws.maskW; ++px) {
+                        if (row[px] > 20u) {
+                            if (px < minX) minX = px;
+                            if (px > maxX) maxX = px;
+                        }
+                    }
+                }
+                if (minX <= maxX) {
+                    chgRibbonMinX = ws.x + (minX * (ws.w > 0 ? ws.w : ws.maskW)) / ws.maskW;
+                    chgRibbonMaxX = ws.x + (maxX * (ws.w > 0 ? ws.w : ws.maskW)) / ws.maskW;
+                }
+            } else if (ws.id == "bottom_shelf" && (ws.getImg() != nullptr || !ws.sparsePx.empty())) {
+                chgShelfIdx = wi;
             }
             widgets.push_back(std::move(ws));
         }
 
         if (!validateWidgets(widgets, canvasH, statusMask, keepOnTabs, errOut)) return false;
         if (!bakeAssets) return true;
+
+        if (chargingEnabled) {
+            std::map<int, std::set<uint32_t>> &chgSizeCps  = deferChargingPrewarm ? deferredSizeCps : sizeCps;
+            std::map<int, std::set<uint32_t>> &chgDigitCps = deferChargingPrewarm ? deferredDigitSizeCps : digitSizeCps;
+            static const char *kChgCjk = "正在充电已充满功率电压电流预计耗时续航小时分秒待机电池温度当前模式充入中满电状态量完成功能页%";
+            static const int kChgAsciiPx[] = { 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 26, 28, 36, 42, 76, 88 };
+            for (size_t k = 0; k < sizeof(kChgAsciiPx) / sizeof(kChgAsciiPx[0]); ++k) {
+                addAsciiTo(chgSizeCps, kChgAsciiPx[k]);
+            }
+            static const int kChgCjkPx[] = { 11, 12, 13, 14, 15, 16, 20, 22, 24 };
+            for (size_t k = 0; k < sizeof(kChgCjkPx) / sizeof(kChgCjkPx[0]); ++k) {
+                collectUtf8Cps(std::string(kChgCjk), chgSizeCps[kChgCjkPx[k]]);
+            }
+            if (!chargingTitle.empty()) collectUtf8Cps(chargingTitle, chgSizeCps[20]);
+            if (!digitFontRel.empty()) {
+                static const int kChgDigPx[] = { 13, 14, 18, 24, 28, 32, 42, 76, 88, 110, 156 };
+                static const char *kChgDigExtra = "VACSOFUL\xC2\xB0";
+                for (size_t k = 0; k < sizeof(kChgDigPx) / sizeof(kChgDigPx[0]); ++k) {
+                    addDigitFontTo(chgDigitCps, kChgDigPx[k]);
+                    collectUtf8Cps(std::string(kChgDigExtra), chgDigitCps[kChgDigPx[k]]);
+                }
+            }
+            if (deferChargingPrewarm) hasDeferredPrewarm = true;
+        }
 
         std::string fontFull;
         if (!fontRel.empty() && fontRel.find("..") == std::string::npos && fontRel[0] != '/') {
@@ -1982,10 +2636,61 @@ struct ThemeRenderer::Impl {
         }
         font.prewarm(sizeCps);
         bakeStaticBg(dir);
+        if (!hasDeferredPrewarm) {
+            font.releaseLoader();
+            digitFont.releaseLoader();
+            png.unload();
+        }
+        return true;
+    }
+
+    void finishDeferredPrewarm() {
+        if (!hasDeferredPrewarm) return;
+        hasDeferredPrewarm = false;
+        for (size_t i = 0; i < deferredImgs.size(); ++i) {
+            const DeferredImg &di = deferredImgs[i];
+            if (di.widgetIdx < 0 || di.widgetIdx >= static_cast<int>(widgets.size())) continue;
+            WidgetSpec &ws = widgets[di.widgetIdx];
+            if (ws.type == WT_Image && !(ws.redlineBind && hasRedlineOverride)) {
+                ws.imgPtr = loadCachedPng(di.fullPath);
+            } else if (png.load(di.fullPath, ws.img) && ws.img.w > 0 && ws.img.h > 0) {
+                const int iw = ws.img.w, ih = ws.img.h;
+                const size_t n = static_cast<size_t>(iw) * static_cast<size_t>(ih);
+                size_t opaqueCnt = 0;
+                for (size_t k = 0; k < n; ++k) if ((ws.img.argb[k] >> 24) > 0u) ++opaqueCnt;
+                if (opaqueCnt > 0 && opaqueCnt * 100u < n * 30u && iw <= 65535 && ih <= 65535) {
+                    ws.sparsePx.reserve(opaqueCnt);
+                    for (int py = 0; py < ih; ++py) {
+                        const uint32_t *row = ws.img.argb.data() + static_cast<size_t>(py) * iw;
+                        for (int px = 0; px < iw; ++px) {
+                            if ((row[px] >> 24) > 0u) {
+                                ws.sparsePx.push_back({ static_cast<uint16_t>(px), static_cast<uint16_t>(py), row[px] });
+                            }
+                        }
+                    }
+                    ws.sparseW = iw;
+                    ws.sparseH = ih;
+                    std::vector<uint32_t>().swap(ws.img.argb);
+                    ws.img.w = 0;
+                    ws.img.h = 0;
+                }
+            }
+        }
+        deferredImgs.clear();
+        if (digitFont.wasLoaded()) {
+            digitFont.prewarm(deferredDigitSizeCps);
+        } else {
+            for (auto it = deferredDigitSizeCps.begin(); it != deferredDigitSizeCps.end(); ++it) {
+                deferredSizeCps[it->first].insert(it->second.begin(), it->second.end());
+            }
+        }
+        font.prewarm(deferredSizeCps);
+        deferredSizeCps.clear();
+        deferredDigitSizeCps.clear();
+        imgCache.clear(); // pointers into std::deque imgPool remain valid permanently
         font.releaseLoader();
         digitFont.releaseLoader();
         png.unload();
-        return true;
     }
 
     void bakeStaticBg(const std::string &dir) {
@@ -1996,6 +2701,33 @@ struct ThemeRenderer::Impl {
             ImageBuf bgImg;
             if (png.load(dir + "/" + bgImageRel, bgImg)) {
                 blitImageScaled(bgBuf.data(), canvasH, bgImg, 0, 0, kCanvasW, canvasH, 255);
+            }
+        }
+        // v0.11.12: Match baked power-track redzone/teal tint inside home_bg.png to custom power_redline_kw
+        if (hasRedlineOverride && std::fabs(redlineKw - 12.0f) > 0.1f &&
+            chgRibbonIdx >= 0 && chgRibbonIdx < static_cast<int>(widgets.size()) &&
+            !widgets[chgRibbonIdx].ribbonMask.empty()) {
+            const WidgetSpec &rb = widgets[chgRibbonIdx];
+            int dw, dh, zeroX, critX, fillX, peakPosX, peakNegX;
+            uint32_t posMainCol;
+            bool isPos;
+            computeRibbonMetrics(rb, rb.zeroVal, dw, dh, zeroX, critX, fillX, peakPosX, peakNegX, posMainCol, isPos);
+            const int oldCritX = rb.x + static_cast<int>(std::lround(dw * (0.1971f + (1.0f - 0.1971f) * (12.0f / 15.0f))));
+            const bool exact1to1 = (rb.maskW == dw && rb.maskH == dh);
+            const int x0 = std::max(0, zeroX), x1 = std::min(kCanvasW, rb.x + dw);
+            const int y0 = std::max(0, rb.y), y1 = std::min(canvasH, rb.y + dh);
+            for (int py = y0; py < y1; ++py) {
+                const int sy = exact1to1 ? (py - rb.y) : (((py - rb.y) * rb.maskH) / dh);
+                const uint8_t *mrow = rb.ribbonMask.data() + static_cast<size_t>(sy) * rb.maskW;
+                uint32_t *drow = bgBuf.data() + static_cast<size_t>(py) * kCanvasW;
+                for (int px = x0; px < x1; ++px) {
+                    const int sx = exact1to1 ? (px - rb.x) : (((px - rb.x) * rb.maskW) / dw);
+                    if (mrow[sx] < 128u) continue;
+                    const bool wantRed = (redlineKw < 14.99f && px >= critX);
+                    const bool wasRed  = (px >= oldCritX);
+                    if (wantRed && !wasRed) drow[px] = 0xFF230E15u;
+                    else if (!wantRed && wasRed) drow[px] = 0xFF09232Cu;
+                }
             }
         }
         applyQuinticEdgeFade(bgBuf.data(), canvasH, topFadePx, botFadePx);
@@ -2013,6 +2745,7 @@ struct ThemeRenderer::Impl {
         fbBuf.swap(bgBuf);
         bakedTabBit = 0;
         bakedGroupBit = 0;
+        ctxActive.clear();
     }
 
     static bool boxIntersects(const DirtyBox &a, const DirtyBox &b) {
@@ -2021,36 +2754,85 @@ struct ThemeRenderer::Impl {
                a.y < (b.y + b.h) && (a.y + a.h) > b.y;
     }
 
-    void bakeContextBg(uint8_t tabBit, uint8_t groupBit) {
+    static DirtyBox unionBox(const DirtyBox &a, const DirtyBox &b) {
+        if (a.w <= 0 || a.h <= 0) return b;
+        if (b.w <= 0 || b.h <= 0) return a;
+        const int x0 = std::min(a.x, b.x);
+        const int y0 = std::min(a.y, b.y);
+        const int x1 = std::max(a.x + a.w, b.x + b.w);
+        const int y1 = std::max(a.y + a.h, b.y + b.h);
+        return { x0, y0, x1 - x0, y1 - y0 };
+    }
+
+    void bakeContextBg(uint8_t tabBit, uint8_t groupBit, bool langEn, bool &partialOut, DirtyBox &dirtyBoxOut) {
+        partialOut = false;
+        dirtyBoxOut = { 0, 0, kCanvasW, canvasH };
         if (bakedTabBit == tabBit && bakedGroupBit == groupBit && ctxBaked.size() == widgets.size()) {
             return;
         }
-        bakedTabBit = tabBit;
-        bakedGroupBit = groupBit;
-        ScopedClip fullClip(0, 0, kCanvasW, canvasH);
-
-        const size_t nPix = static_cast<size_t>(kCanvasW) * static_cast<size_t>(canvasH);
-        std::vector<uint32_t> bg(nPix);
-        for (size_t i = 0; i < nPix; ++i) bg[i] = rgb565ToArgb(baseBg565[i]);
-
+        const bool canPartial = (bakedTabBit != 0 && ctxActive.size() == widgets.size() &&
+                                 bgBuf565.size() == baseBg565.size() && !bgBuf565.empty());
         const size_t nw = widgets.size();
-        ctxBaked.assign(nw, 0);
-        ctxHasOverlap.assign(nw, 0);
-
         std::vector<DirtyBox> boxes(nw, DirtyBox{0, 0, 0, 0});
         std::vector<uint8_t> active(nw, 0);
+        DirtyBox sw{0, 0, 0, 0};
         for (size_t i = 0; i < nw; ++i) {
-            widgets[i].staticBaked = false;
-            widgets[i].backdropBaked = false;
             if (isWidgetActive(widgets[i], tabBit, groupBit)) {
                 active[i] = 1;
                 boxes[i] = widgetBBox(widgets[i], canvasH);
             }
+            if (canPartial && active[i] != ctxActive[i]) {
+                DirtyBox b = (active[i] ? boxes[i] : widgetBBox(widgets[i], canvasH));
+                sw = unionBox(sw, b);
+            }
+        }
+        if (canPartial && sw.w > 0 && sw.h > 0) {
+            sw.x = std::max(0, sw.x - 2);
+            sw.y = std::max(0, sw.y - 2);
+            sw.w = std::min(kCanvasW - sw.x, sw.w + 4);
+            sw.h = std::min(canvasH - sw.y, sw.h + 4);
+            const size_t swArea = static_cast<size_t>(sw.w) * static_cast<size_t>(sw.h);
+            const size_t fullArea = static_cast<size_t>(kCanvasW) * static_cast<size_t>(canvasH);
+            if (swArea < (fullArea * 3u) / 4u) {
+                partialOut = true;
+                dirtyBoxOut = sw;
+            }
+        }
+
+        bakedTabBit = tabBit;
+        bakedGroupBit = groupBit;
+        ctxActive = active;
+
+        const DirtyBox clipB = partialOut ? dirtyBoxOut : DirtyBox{ 0, 0, kCanvasW, canvasH };
+        ScopedClip bakeClip(clipB.x, clipB.y, clipB.x + clipB.w, clipB.y + clipB.h);
+
+        const size_t nPix = static_cast<size_t>(kCanvasW) * static_cast<size_t>(canvasH);
+        // Zero-alloc fast path: reuse extFb (inactive backSlot) strictly inside clipB;
+        // stepFrame always restores bgBuf565 over clipB right afterwards!
+        std::vector<uint32_t> bgOwned;
+        uint32_t *bgPtr = nullptr;
+        if (partialOut && extFb) {
+            bgPtr = extFb;
+        } else {
+            bgOwned.assign(nPix, 0u);
+            bgPtr = bgOwned.data();
+        }
+        for (int y = clipB.y; y < clipB.y + clipB.h; ++y) {
+            const size_t row = static_cast<size_t>(y) * kCanvasW;
+            for (int x = clipB.x; x < clipB.x + clipB.w; ++x) {
+                bgPtr[row + x] = rgb565ToArgb(baseBg565[row + x]);
+            }
+        }
+
+        ctxBaked.assign(nw, 0);
+        ctxHasOverlap.assign(nw, 0);
+        for (size_t i = 0; i < nw; ++i) {
+            widgets[i].staticBaked = false;
+            widgets[i].backdropBaked = false;
         }
 
         // Pass A: bake static cards, static labels/images (with no earlier dynamic widget
-        // underneath them), and static widget backdrops (arc tracks, G-ball target rings,
-        // lean ticks, sparkline frames) straight into bgBuf565 for this (tab, group).
+        // underneath them), and static widget backdrops into bgBuf565 (clipped to clipB).
         for (size_t i = 0; i < nw; ++i) {
             if (!active[i]) continue;
             WidgetSpec &w = widgets[i];
@@ -2066,72 +2848,92 @@ struct ThemeRenderer::Impl {
                 (w.type == WT_Card) ||
                 (w.type == WT_Image && w.bind.empty()) ||
                 (w.type == WT_Text && w.bind.empty() && !w.label.empty());
+            const bool inClip = !partialOut || boxIntersects(boxes[i], clipB);
             if (isStaticKind && !underDynamic) {
-                if (w.type == WT_Card) {
-                    fillRoundRect(bg.data(), canvasH, w.x, w.y, w.w, w.h, w.radius, w.color);
-                    if ((w.borderColor >> 24) > 0) {
-                        strokeRoundRect(bg.data(), canvasH, w.x, w.y, w.w, w.h, w.radius, 1.0f, w.borderColor);
+                if (inClip) {
+                    if (w.type == WT_Card) {
+                        fillRoundRect(bgPtr, canvasH, w.x, w.y, w.w, w.h, w.radius, w.color);
+                        if ((w.borderColor >> 24) > 0) {
+                            strokeRoundRect(bgPtr, canvasH, w.x, w.y, w.w, w.h, w.radius, 1.0f, w.borderColor);
+                        }
+                    } else if (w.type == WT_Image) {
+                        const ImageBuf *ip = w.getImg();
+                        if (!w.sparsePx.empty()) {
+                            blitSparsePx(bgPtr, canvasH, w.sparsePx, w.sparseW, w.sparseH,
+                                         w.x, w.y, w.w, w.h, w.color, w.tint);
+                        } else if (ip && ip->w > 0) {
+                            if (w.tint) blitTintedAlphaScaled(bgPtr, canvasH, *ip, w.x, w.y, w.w, w.h, w.color);
+                            else blitImageScaled(bgPtr, canvasH, *ip, w.x, w.y, w.w, w.h,
+                                                 static_cast<uint8_t>((w.color >> 24) & 0xFFu));
+                        } else fillRoundRect(bgPtr, canvasH, w.x, w.y, w.w, w.h, w.radius, w.color);
+                    } else {
+                        pickFont(w).drawText(bgPtr, canvasH, pickText(w.label, w.labelEn, langEn), w.x, w.y, w.w, w.h, w.fontSize, w.align, w.color);
                     }
-                } else if (w.type == WT_Image) {
-                    if (w.img.w > 0) {
-                        if (w.tint) blitTintedAlphaScaled(bg.data(), canvasH, w.img, w.x, w.y, w.w, w.h, w.color);
-                        else blitImageScaled(bg.data(), canvasH, w.img, w.x, w.y, w.w, w.h,
-                                             static_cast<uint8_t>((w.color >> 24) & 0xFFu));
-                    } else fillRoundRect(bg.data(), canvasH, w.x, w.y, w.w, w.h, w.radius, w.color);
-                } else {
-                    pickFont(w).drawText(bg.data(), canvasH, w.label, w.x, w.y, w.w, w.h, w.fontSize, w.align, w.color);
                 }
                 ctxBaked[i] = 1;
                 w.staticBaked = true;
             } else if (!underDynamic) {
                 if (w.type == WT_Arc) {
-                    if (w.arcAngleLut.empty()) {
-                        prebakeArcLut(w, bg.data(), canvasH);
-                    } else {
-                        const DirtyBox b = boxes[i];
-                        const uint32_t bgA = (w.bgColor >> 24) & 0xFFu;
-                        for (int ry = 0; ry < b.h; ++ry) {
-                            const size_t base = static_cast<size_t>(ry) * b.w;
-                            for (int rx = 0; rx < b.w; ++rx) {
-                                const uint8_t aa = w.arcAlphaLut[base + rx];
-                                if (aa) putPix(bg.data(), canvasH, b.x + rx, b.y + ry, w.bgColor,
-                                               static_cast<uint8_t>((static_cast<uint32_t>(aa) * bgA) / 255u));
+                    if (inClip) {
+                        if (w.arcAngleLut.empty()) {
+                            prebakeArcLut(w, bgPtr, canvasH);
+                        } else {
+                            const DirtyBox b = boxes[i];
+                            const uint32_t bgA = (w.bgColor >> 24) & 0xFFu;
+                            for (int ry = 0; ry < b.h; ++ry) {
+                                const size_t base = static_cast<size_t>(ry) * b.w;
+                                for (int rx = 0; rx < b.w; ++rx) {
+                                    const uint8_t aa = w.arcAlphaLut[base + rx];
+                                    if (aa) putPix(bgPtr, canvasH, b.x + rx, b.y + ry, w.bgColor,
+                                                   static_cast<uint8_t>((static_cast<uint32_t>(aa) * bgA) / 255u));
+                                }
                             }
                         }
                     }
                     w.backdropBaked = true;
                 } else if (w.type == WT_GBall && !isBarStyle(w.style)) {
-                    const float r = static_cast<float>(w.rOuter);
-                    drawCircleAA(bg.data(), canvasH, static_cast<float>(w.cx), static_cast<float>(w.cy), r, true, 1.0f, 0xFF161616u);
-                    drawCircleAA(bg.data(), canvasH, static_cast<float>(w.cx), static_cast<float>(w.cy), r, false, 1.5f, 0xFF3A3A3Au);
-                    drawCircleAA(bg.data(), canvasH, static_cast<float>(w.cx), static_cast<float>(w.cy), r * 0.5f, false, 1.0f, 0xFF2C2C2Cu);
-                    drawLineAA(bg.data(), canvasH, w.cx - r, static_cast<float>(w.cy), w.cx + r, static_cast<float>(w.cy), 1.0f, 0xFF282828u);
-                    drawLineAA(bg.data(), canvasH, static_cast<float>(w.cx), w.cy - r, static_cast<float>(w.cx), w.cy + r, 1.0f, 0xFF282828u);
+                    if (inClip) {
+                        const float r = static_cast<float>(w.rOuter);
+                        drawCircleAA(bgPtr, canvasH, static_cast<float>(w.cx), static_cast<float>(w.cy), r, true, 1.0f, 0xFF161616u);
+                        drawCircleAA(bgPtr, canvasH, static_cast<float>(w.cx), static_cast<float>(w.cy), r, false, 1.5f, 0xFF3A3A3Au);
+                        drawCircleAA(bgPtr, canvasH, static_cast<float>(w.cx), static_cast<float>(w.cy), r * 0.5f, false, 1.0f, 0xFF2C2C2Cu);
+                        drawLineAA(bgPtr, canvasH, w.cx - r, static_cast<float>(w.cy), w.cx + r, static_cast<float>(w.cy), 1.0f, 0xFF282828u);
+                        drawLineAA(bgPtr, canvasH, static_cast<float>(w.cx), w.cy - r, static_cast<float>(w.cx), w.cy + r, 1.0f, 0xFF282828u);
+                    }
                     w.backdropBaked = true;
                 } else if (w.type == WT_LeanGauge && !isBarStyle(w.style)) {
-                    const float cx = w.x + w.w * 0.5f;
-                    const float cy = w.y + w.h * 0.72f;
-                    const float rad = std::min(w.w * 0.42f, w.h * 0.58f);
-                    for (int deg = -60; deg <= 60; deg += 15) {
-                        const float a = (-90.0f + deg) * (kPi / 180.0f);
-                        const float r0 = (deg == 0 || std::abs(deg) == 45) ? (rad - 12.0f) : (rad - 7.0f);
-                        const uint32_t tc = (std::abs(deg) >= 45) ? 0xFF663355u : ((deg == 0) ? 0xFF888888u : 0xFF444444u);
-                        drawLineAA(bg.data(), canvasH, cx + std::cos(a) * r0, cy + std::sin(a) * r0,
-                                   cx + std::cos(a) * rad, cy + std::sin(a) * rad, (deg == 0) ? 2.0f : 1.5f, tc);
+                    if (inClip) {
+                        const float cx = w.x + w.w * 0.5f;
+                        const float cy = w.y + w.h * 0.72f;
+                        const float rad = std::min(w.w * 0.42f, w.h * 0.58f);
+                        for (int deg = -60; deg <= 60; deg += 15) {
+                            const float a = (-90.0f + deg) * (kPi / 180.0f);
+                            const float r0 = (deg == 0 || std::abs(deg) == 45) ? (rad - 12.0f) : (rad - 7.0f);
+                            const uint32_t tc = (std::abs(deg) >= 45) ? 0xFF663355u : ((deg == 0) ? 0xFF888888u : 0xFF444444u);
+                            drawLineAA(bgPtr, canvasH, cx + std::cos(a) * r0, cy + std::sin(a) * r0,
+                                       cx + std::cos(a) * rad, cy + std::sin(a) * rad, (deg == 0) ? 2.0f : 1.5f, tc);
+                        }
                     }
                     w.backdropBaked = true;
                 } else if (w.type == WT_Sparkline) {
-                    fillRoundRect(bg.data(), canvasH, w.x, w.y, w.w, w.h, 10, w.bgColor);
-                    const int midY = w.y + w.h / 2;
-                    drawLineAA(bg.data(), canvasH, static_cast<float>(w.x + 6), static_cast<float>(midY),
-                               static_cast<float>(w.x + w.w - 6), static_cast<float>(midY), 1.0f, 0xFF333333u);
+                    if (inClip) {
+                        fillRoundRect(bgPtr, canvasH, w.x, w.y, w.w, w.h, 10, w.bgColor);
+                        const int midY = w.y + w.h / 2;
+                        drawLineAA(bgPtr, canvasH, static_cast<float>(w.x + 6), static_cast<float>(midY),
+                                   static_cast<float>(w.x + w.w - 6), static_cast<float>(midY), 1.0f, 0xFF333333u);
+                    }
                     w.backdropBaked = true;
                 }
             }
         }
 
         bgBuf565.resize(nPix);
-        for (size_t i = 0; i < nPix; ++i) bgBuf565[i] = argbTo565(bg[i]);
+        for (int y = clipB.y; y < clipB.y + clipB.h; ++y) {
+            const size_t row = static_cast<size_t>(y) * kCanvasW;
+            for (int x = clipB.x; x < clipB.x + clipB.w; ++x) {
+                bgBuf565[row + x] = argbTo565(bgPtr[row + x]);
+            }
+        }
 
         // Pass B: flag dynamic widgets whose bbox overlaps any other dynamic widget.
         for (size_t i = 0; i < nw; ++i) {
@@ -2146,50 +2948,665 @@ struct ThemeRenderer::Impl {
         }
     }
 
-    void drawMaskedRibbon(uint32_t *fb, const WidgetSpec &w, float v) {
+    void renderChargingTabOverlay(const hk_telem::Snapshot &snap, uint8_t tabBit) {
+        if (tabBit != TB_HOME) {
+            // Render active non-Home function tab card & widgets over the charging canvas!
+            for (size_t wi = 0; wi < widgets.size(); ++wi) {
+                WidgetSpec &w = widgets[wi];
+                if (!w.visible || w.type == WT_TabRail) continue;
+                if (w.tabMask == TB_ALL || (w.tabMask & TB_HOME) != 0u) continue;
+                if ((w.tabMask & tabBit) == 0u) continue;
+                bool dummy = false;
+                DirtyBox dbox{ 0, 0, 0, 0 };
+                // Render static cards/labels/images too because we're on the charging canvas.
+                const bool savedBaked = w.staticBaked;
+                w.staticBaked = false;
+                renderWidget(w, snap, snap, true, false, false, false, dummy, dbox, 255u);
+                w.staticBaked = savedBaked;
+            }
+        }
+        // Always draw left WT_TabRail icons cleanly synced to the current tab
+        for (size_t wi = 0; wi < widgets.size(); ++wi) {
+            if (widgets[wi].type == WT_TabRail && widgets[wi].visible) {
+                const int savedSlide = widgets[wi].railSlideMs;
+                widgets[wi].railSlideMs = 0;
+                bool dummy = false;
+                DirtyBox dbox{ 0, 0, 0, 0 };
+                renderWidget(widgets[wi], snap, snap, true, false, false, false, dummy, dbox, 255u);
+                widgets[wi].railSlideMs = savedSlide;
+            }
+        }
+    }
+
+    static uint32_t scaleRgb(uint32_t col, float f) {
+        const uint32_t a = (col >> 24) & 0xFFu;
+        const uint32_t r = std::min(255u, static_cast<uint32_t>(std::lround(((col >> 16) & 0xFFu) * f)));
+        const uint32_t g = std::min(255u, static_cast<uint32_t>(std::lround(((col >> 8) & 0xFFu) * f)));
+        const uint32_t b = std::min(255u, static_cast<uint32_t>(std::lround((col & 0xFFu) * f)));
+        return (a << 24) | (r << 16) | (g << 8) | b;
+    }
+
+    void drawVboxAeroChargePulseDot(uint32_t *fb, bool isFull, float pulse, uint32_t ac1, uint32_t ac2,
+                                    const std::string &statusStr) {
+        drawAeroGlassPill(fb, canvasH, 368, 66, 348, 48, 8,
+                          isFull ? 0xFF42AE62u : 0xFF3E98DEu,
+                          isFull ? 0xFF288244u : 0xFF2272B4u,
+                          isFull ? 0xFF18602Eu : 0xFF144E82u,
+                          isFull ? 0xFF104220u : 0xFF0C345Au,
+                          isFull ? 0xFF9AE8B0u : 0xFF9AD4FAu,
+                          isFull ? 0xFF1E5C32u : 0xFF184C78u, 255u);
+        const uint32_t dc = isFull ? ac2 : ac1;
+        drawCircleAA(fb, canvasH, 393.0f, 90.0f, 11.0f, true, 1.0f, scaleAlpha(dc, static_cast<uint8_t>(45 + pulse * 85)));
+        drawCircleAA(fb, canvasH, 393.0f, 90.0f, 6.2f, true, 1.0f, scaleAlpha(isFull ? 0xFF7BFFAAu : 0xFF8BE2FFu, static_cast<uint8_t>(185 + pulse * 70)));
+        drawCircleAA(fb, canvasH, 391.0f, 88.0f, 2.2f, true, 1.0f, 0xFFFFFFFFu);
+        font.drawText(fb, canvasH, statusStr.c_str(), 416, 66, 212, 48, 20, 0, 0xFFFFFFFFu);
+        FontAtlas &bigF = digitFont.wasLoaded() ? digitFont : font;
+        bigF.drawText(fb, canvasH, isFull ? "FULL" : "SOC", 632, 66, 70, 48, 13, 2, 0xFFDCEEFFu);
+    }
+
+    void drawVboxAeroChargeBoltHero(uint32_t *fb, bool isFull, float pulse, uint32_t ac1, uint32_t ac2) {
+        // Redraw interior glow + bolt cleanly inside left hero card (x=140..288, y=142..262)
+        drawAeroGlassPill(fb, canvasH, 146, 146, 136, 118, 18,
+                          isFull ? 0xFF287C44u : 0xFF246EA8u,
+                          isFull ? 0xFF18562Eu : 0xFF144B7Bu,
+                          isFull ? 0xFF0E381Du : 0xFF0B3054u,
+                          isFull ? 0xFF0A2815u : 0xFF08223Eu,
+                          isFull ? 0xFF56A872u : 0xFF4B96CEu,
+                          isFull ? 0xFF164A2Au : 0xFF12406Eu, 255u);
+        const uint32_t ringCol = isFull ? ac2 : 0xFF68C8FFu;
+        drawCircleAA(fb, canvasH, 214.0f, 205.0f, 44.0f, false, 2.0f, scaleAlpha(ringCol, static_cast<uint8_t>(70 + pulse * 105)));
+        drawCircleAA(fb, canvasH, 214.0f, 205.0f, 34.0f, false, 3.5f, scaleAlpha(isFull ? 0xFF70F0A4u : 0xFF8BE2FFu, static_cast<uint8_t>(120 + pulse * 115)));
+        // Crisp bold white lightning bolt icon
+        const uint32_t bCol = 0xFFF4FBFFu;
+        drawLineAA(fb, canvasH, 220.0f, 179.0f, 201.0f, 207.0f, 6.0f, bCol);
+        drawLineAA(fb, canvasH, 201.0f, 207.0f, 216.0f, 207.0f, 5.5f, bCol);
+        drawLineAA(fb, canvasH, 216.0f, 207.0f, 206.0f, 231.0f, 6.0f, bCol);
+        drawLineAA(fb, canvasH, 206.0f, 231.0f, 227.0f, 201.0f, 5.5f, bCol);
+        drawLineAA(fb, canvasH, 227.0f, 201.0f, 212.0f, 201.0f, 5.0f, bCol);
+        drawLineAA(fb, canvasH, 212.0f, 201.0f, 220.0f, 179.0f, 4.5f, bCol);
+    }
+
+    void drawVboxAeroChargeBar(uint32_t *fb, float soc, bool isFull, float phase, float pulse) {
+        // Beveled dark smoked-glass trough at (368, 304, 642, 52)
+        drawAeroGlassPill(fb, canvasH, 368, 304, 642, 52, 10,
+                          0xFF222830u, 0xFF14181Eu, 0xFF0A0C10u, 0xFF050709u,
+                          0xFF8C98A6u, 0xFF343C46u, 255u);
+        const int bx = 380, by = 313, bw = 618, bh = 34;
+        const int segs = 20, gap = 5;
+        const int sw = (bw - gap * (segs - 1)) / segs; // 26 px
+        const int totalW = segs * sw + (segs - 1) * gap;
+        const int ox = bx + (bw - totalW) / 2;
+        const int lit = static_cast<int>(std::lround((soc / 100.0f) * segs));
+        const int cometPos = static_cast<int>(phase * static_cast<float>(segs + 3)) - 1;
+        for (int i = 0; i < segs; ++i) {
+            const int sx = ox + i * (sw + gap);
+            if (i < lit) {
+                const float frac = static_cast<float>(i) / static_cast<float>(segs - 1);
+                // Smooth Aero emerald -> aqua -> sapphire gradient (emerald-rich when full)
+                const uint32_t baseMid = isFull
+                    ? blendPixel(0xFF1FA64Eu, 0xFF4BE48Au, static_cast<uint8_t>(frac * 180.0f))
+                    : blendPixel(0xFF1A7AD0u, 0xFF28C87Au, static_cast<uint8_t>(frac * 255.0f));
+                uint32_t cTop = blendPixel(baseMid, 0xFFFFFFFFu, 118u);
+                uint32_t cHi  = blendPixel(baseMid, 0xFFFFFFFFu, 52u);
+                uint32_t cLo  = scaleRgb(baseMid, 0.78f);
+                uint32_t cBot = scaleRgb(baseMid, 0.52f);
+                uint32_t rTop = blendPixel(baseMid, 0xFFFFFFFFu, 168u);
+                uint32_t rBot = scaleRgb(baseMid, 0.44f);
+                if (!isFull) {
+                    const int d = std::abs(i - cometPos);
+                    if (d <= 1) {
+                        const uint8_t boost = (d == 0) ? 148u : 64u;
+                        cTop = blendPixel(cTop, 0xFFFFFFFFu, boost);
+                        cHi  = blendPixel(cHi,  0xFFFFFFFFu, boost);
+                        cLo  = blendPixel(cLo,  0xFFE6FAFFu, static_cast<uint8_t>(boost / 2));
+                        rTop = 0xFFFFFFFFu;
+                    }
+                }
+                drawAeroGlassPill(fb, canvasH, sx, by, sw, bh, 5, cTop, cHi, cLo, cBot, rTop, rBot, 255u);
+            } else if (!isFull && i == lit) {
+                const uint8_t pa = static_cast<uint8_t>(55 + pulse * 105);
+                drawAeroGlassPill(fb, canvasH, sx, by, sw, bh, 5,
+                                  0xFF405468u, 0xFF263442u, 0xFF161E28u, 0xFF0E141Cu,
+                                  0xFF607890u, 0xFF28323Eu, 255u);
+                drawAeroGlassPill(fb, canvasH, sx, by, sw, bh, 5,
+                                  0xFF7CD4FFu, 0xFF3EA4E6u, 0xFF1A6CA8u, 0xFF104878u,
+                                  0xFFB6E8FFu, 0xFF1E6CA8u, pa);
+            } else {
+                drawAeroGlassPill(fb, canvasH, sx, by, sw, bh, 5,
+                                  0xFF2E343Cu, 0xFF1E2228u, 0xFF12151Au, 0xFF0A0C10u,
+                                  0xFF4A525Cu, 0xFF1C2026u, 255u);
+            }
+        }
+    }
+
+    void renderChargingFrame(uint32_t *fb, const hk_telem::Snapshot &snap, uint64_t nowMs,
+                             bool fullChg = true, std::vector<DirtyBox> *dirtyOut = nullptr) {
+        ScopedClip fullClip(0, 0, kCanvasW, canvasH);
+        const size_t nPix = static_cast<size_t>(kCanvasW) * static_cast<size_t>(canvasH);
+        const bool isEn = (snap.home_lang_en != 0u);
+        const uint8_t chgTabBit = tabNameToBit(hk_telem::homeTabName(snap.home_toolbar_state ? snap.home_toolbar_state : 12u));
+        const bool showTabCard = (chgTabBit != TB_HOME);
+        const float soc = std::max(0.0f, std::min(100.0f, snap.soc_pct));
+        const bool isFull = (soc >= 99.5f);
+        const float chgKw = (snap.charge_power_w >= 10.0f) ? (snap.charge_power_w * 0.001f) : std::fabs(snap.power_kw);
+        const float pulse = 0.5f + 0.5f * std::sin(static_cast<float>(nowMs % 2400ULL) * (2.0f * kPi / 2400.0f));
+        const float phase = static_cast<float>(nowMs % 2000ULL) / 2000.0f;
+        const uint32_t ac1 = isFull ? chargingAccent2 : chargingAccent;
+        const uint32_t ac2 = chargingAccent2;
+        const uint16_t ac1_565 = argbTo565(ac1);
+        const uint16_t ac2_565 = argbTo565(ac2);
+
+        const std::string statusStr = isFull
+            ? (isEn ? "FULL" : "\xE5\xB7\xB2\xE5\x85\x85\xE6\xBB\xA1")
+            : (chargingTitle.empty()
+                ? (isEn ? "CHARGING" : "\xE6\xAD\xA3\xE5\x9C\xA8\xE5\x85\x85\xE7\x94\xB5")
+                : pickText(chargingTitle, chargingTitleEn, isEn));
+
+        char socBuf[16], pwrBuf[32], voltBuf[32], currBuf[32], etaBuf[32], rngBuf[32], tempBuf[32];
+        std::snprintf(socBuf, sizeof(socBuf), "%.0f", static_cast<double>(soc));
+        if (chgKw >= 0.01f) std::snprintf(pwrBuf, sizeof(pwrBuf), "%.2f kW", static_cast<double>(chgKw));
+        else std::snprintf(pwrBuf, sizeof(pwrBuf), "-- kW");
+        if (snap.pack_voltage_v > 1.0f) std::snprintf(voltBuf, sizeof(voltBuf), "%.1f V", static_cast<double>(snap.pack_voltage_v));
+        else std::snprintf(voltBuf, sizeof(voltBuf), "-- V");
+        if (std::fabs(snap.pack_current_a) >= 0.05f) std::snprintf(currBuf, sizeof(currBuf), "%.1f A", static_cast<double>(std::fabs(snap.pack_current_a)));
+        else std::snprintf(currBuf, sizeof(currBuf), "-- A");
+        const bool hasEta = (snap.has_charge_remain != 0u && snap.charge_remain_min > 0u);
+        if (hasEta) {
+            const unsigned h = snap.charge_remain_min / 60u;
+            const unsigned m = snap.charge_remain_min % 60u;
+            if (h > 0u) std::snprintf(etaBuf, sizeof(etaBuf), "%uh %02um", h, m);
+            else std::snprintf(etaBuf, sizeof(etaBuf), "%um", m);
+        } else {
+            std::snprintf(etaBuf, sizeof(etaBuf), "--");
+        }
+        if (snap.est_range_km > 0.0f) std::snprintf(rngBuf, sizeof(rngBuf), "%.0f km", static_cast<double>(snap.est_range_km));
+        else std::snprintf(rngBuf, sizeof(rngBuf), "-- km");
+        const bool hasTemp = (snap.valid_mask & hk_telem::HAS_PACK_TEMP) != 0u;
+        if (hasTemp) std::snprintf(tempBuf, sizeof(tempBuf), "%.0f\xC2\xB0""C", static_cast<double>(snap.pack_temp_c));
+        else std::snprintf(tempBuf, sizeof(tempBuf), "--\xC2\xB0""C");
+
+        FontAtlas &bigF = digitFont.wasLoaded() ? digitFont : font;
+        const bool useCfmotoTach = (chargingStyle == "cfmoto_tach" ||
+                                    (chargingStyle == "cyan_tech" && chgRibbonIdx >= 0));
+
+        if (useCfmotoTach && chgRibbonIdx >= 0 && chgRibbonIdx < static_cast<int>(widgets.size()) &&
+            widgets[chgRibbonIdx].maskW > 0 && baseBg565.size() == nPix) {
+            // CFMOTO 8AJ1/6HVA style: pure-black diagonal-hatch background + curved tach ribbon as 0..100% SOC bar
+            for (size_t i = 0; i < nPix; ++i) fb[i] = rgb565ToArgb(baseBg565[i]);
+
+            const WidgetSpec &rb = widgets[chgRibbonIdx];
+            const int dw = rb.w > 0 ? rb.w : rb.maskW;
+            const int dh = rb.h > 0 ? rb.h : rb.maskH;
+            const int minX = (chgRibbonMaxX > chgRibbonMinX) ? chgRibbonMinX : rb.x;
+            const int maxX = (chgRibbonMaxX > chgRibbonMinX) ? chgRibbonMaxX : (rb.x + dw - 1);
+            const int spanX = std::max(1, maxX - minX);
+            const int fillX = minX + static_cast<int>(std::lround((soc / 100.0f) * static_cast<float>(spanX)));
+            const int fillLen = std::max(1, fillX - minX);
+            const int cometCenter = minX + static_cast<int>(phase * static_cast<float>(fillLen));
+            const int x0 = std::max(0, rb.x), y0 = std::max(0, rb.y);
+            const int x1 = std::min(kCanvasW, rb.x + dw), y1 = std::min(canvasH, rb.y + dh);
+            for (int py = y0; py < y1; ++py) {
+                const int sy = ((py - rb.y) * rb.maskH) / dh;
+                const uint8_t *srow = rb.ribbonMask.data() + static_cast<size_t>(sy) * rb.maskW;
+                const uint8_t *sUp = (sy > 0) ? (rb.ribbonMask.data() + static_cast<size_t>(sy - 1) * rb.maskW) : nullptr;
+                const uint8_t *sDn = (sy + 1 < rb.maskH) ? (rb.ribbonMask.data() + static_cast<size_t>(sy + 1) * rb.maskW) : nullptr;
+                uint32_t *drow = fb + static_cast<size_t>(py) * kCanvasW;
+                for (int px = x0; px < x1; ++px) {
+                    const int sx = ((px - rb.x) * rb.maskW) / dw;
+                    const uint8_t ma = srow[sx];
+                    if (!ma) continue;
+                    const bool isEdge = (!sUp || sUp[sx] < 20u || !sDn || sDn[sx] < 20u);
+                    const bool filled = (px <= fillX);
+                    uint32_t tint = 0xFF132630u;
+                    uint8_t effA = ma;
+                    if (filled) {
+                        const float gT = std::max(0.0f, std::min(1.0f, static_cast<float>(px - minX) / static_cast<float>(spanX)));
+                        tint = blendRgb565(ac1_565, ac2_565, static_cast<uint8_t>(gT * 255.0f));
+                        if (!isFull) {
+                            const int dist = std::abs(px - cometCenter);
+                            if (dist < 44) {
+                                const uint8_t ga = static_cast<uint8_t>(((44 - dist) * 145) / 44);
+                                tint = blendPixel(tint, 0xFFFFFFFFu, ga);
+                            }
+                        }
+                        if (isEdge) tint = blendPixel(tint, 0xFFFFFFFFu, 110u);
+                    } else if (isEdge) {
+                        tint = 0xFF3E6574u;
+                    }
+                    // Subtle 20% tick divider notches
+                    for (int pct = 20; pct <= 80; pct += 20) {
+                        const int tx = minX + (spanX * pct) / 100;
+                        if (std::abs(px - tx) <= 1) {
+                            tint = 0xFF060C10u;
+                            effA = ma;
+                            break;
+                        }
+                    }
+                    drow[px] = blendPixel(drow[px], tint, effA);
+                }
+            }
+
+            // Clean 0..100% SOC scale labels matching the exact 8AJ1 curved tach contour
+            static const struct { const char *t; int x, y, w, h, align; uint32_t col; } kSocTicks[6] = {
+                { "0",   76, 304, 32, 22, 0, 0xFF9CBBC6u },
+                { "20", 242,  66, 44, 24, 1, 0xFFC6DCE4u },
+                { "40", 432,  66, 44, 24, 1, 0xFFC6DCE4u },
+                { "60", 621,  66, 44, 24, 1, 0xFFC6DCE4u },
+                { "80", 811,  66, 44, 24, 1, 0xFF90E8D4u },
+                { "100",960,  66, 56, 24, 2, 0xFF00E5A0u }
+            };
+            for (int i = 0; i < 6; ++i) {
+                bigF.drawText(fb, canvasH, kSocTicks[i].t, kSocTicks[i].x, kSocTicks[i].y,
+                              kSocTicks[i].w, kSocTicks[i].h, 18, kSocTicks[i].align, kSocTicks[i].col);
+            }
+            bigF.drawText(fb, canvasH, "SOC %", 916, 154, 100, 22, 14, 2, 0xFF9CBBC6u);
+
+            // Left-center status badge & secondary bar (hidden when a non-Home function tab card occupies that slot)
+            if (!showTabCard) {
+                fillRoundRect(fb, canvasH, 146, 266, 250, 44, 22, 0xFF0A141Au);
+                strokeRoundRect(fb, canvasH, 146, 266, 250, 44, 22, 1.5f, scaleAlpha(ac1, static_cast<uint8_t>(145 + pulse * 95)));
+                drawCircleAA(fb, canvasH, 174.0f, 288.0f, 6.0f, true, 1.0f, scaleAlpha(isFull ? ac2 : ac1, static_cast<uint8_t>(155 + pulse * 100)));
+                font.drawText(fb, canvasH, statusStr.c_str(), 188, 266, 194, 44, 20, 1, isFull ? ac2 : ac1);
+
+                fillRoundRect(fb, canvasH, 146, 326, 250, 6, 3, 0xFF132229u);
+                const int sfw = std::max(8, static_cast<int>(std::lround((soc / 100.0f) * 250.0f)));
+                fillRoundRect(fb, canvasH, 146, 326, sfw, 6, 3, ac1);
+                if (!isFull) {
+                    const int gx = 146 + static_cast<int>(phase * static_cast<float>(std::max(1, sfw - 56)));
+                    fillRoundRect(fb, canvasH, gx, 326, std::min(56, 146 + sfw - gx), 6, 3, scaleAlpha(ac2, 235));
+                }
+                char rngLine[48];
+                std::snprintf(rngLine, sizeof(rngLine), "%s  %s", isEn ? "RANGE" : "\xE9\xA2\x84\xE8\xAE\xA1\xE7\xBB\xAD\xE8\x88\xAA", rngBuf);
+                font.drawText(fb, canvasH, rngLine, 146, 344, 250, 26, 16, 1, 0xFF9CBBC6u);
+            }
+
+            // Right hero slanted SOC% (same heroic geometry as speed_num!)
+            bigF.drawText(fb, canvasH, socBuf, 468, 186, 412, 166, 156, 2, isFull ? ac2 : 0xFFFFFFFFu);
+            bigF.drawText(fb, canvasH, "%", 888, 286, 56, 56, 42, 0, ac1);
+            bigF.drawText(fb, canvasH, isFull ? "FULL" : "SOC", 818, 354, 100, 28, 18, 2, 0xFFB8D0DAu);
+
+            // Bottom frosted shelf (full 4-col when Home; crisp 2x2 right panel when a tab card is open!)
+            if (!showTabCard) {
+                if (chgShelfIdx >= 0 && chgShelfIdx < static_cast<int>(widgets.size()) &&
+                    (!widgets[chgShelfIdx].sparsePx.empty() || widgets[chgShelfIdx].img.w > 0)) {
+                    const WidgetSpec &sh = widgets[chgShelfIdx];
+                    if (!sh.sparsePx.empty()) {
+                        blitSparsePx(fb, canvasH, sh.sparsePx, sh.sparseW, sh.sparseH, sh.x, sh.y, sh.w, sh.h, 0xFFFFFFFFu, false);
+                    } else {
+                        blitImageScaled(fb, canvasH, sh.img, sh.x, sh.y, sh.w, sh.h, 255);
+                    }
+                } else {
+                    fillRoundRect(fb, canvasH, 74, 424, 946, 100, 14, 0xE60B1E26u);
+                    strokeRoundRect(fb, canvasH, 74, 424, 946, 100, 14, 1.0f, 0xFF265260u);
+                }
+                static const int kColX[4] = { 86, 322, 559, 796 };
+                const char *cLbls[4] = {
+                    isEn ? "POWER"     : "\xE5\x85\x85\xE7\x94\xB5\xE5\x8A\x9F\xE7\x8E\x87",
+                    isEn ? "CURRENT"   : "\xE5\x85\x85\xE7\x94\xB5\xE7\x94\xB5\xE6\xB5\x81",
+                    isEn ? "VOLTAGE"   : "\xE7\x94\xB5\xE6\xB1\xA0\xE7\x94\xB5\xE5\x8E\x8B",
+                    isEn ? "EST. TIME" : "\xE9\xA2\x84\xE8\xAE\xA1\xE8\x80\x97\xE6\x97\xB6"
+                };
+                const char *cVals[4] = { pwrBuf, currBuf, voltBuf, etaBuf };
+                const uint32_t cCols[4] = { ac2, ac1, 0xFFFFFFFFu, hasEta ? 0xFFFFB020u : 0xFF7B8E98u };
+                for (int c = 0; c < 4; ++c) {
+                    font.drawText(fb, canvasH, cLbls[c], kColX[c], 438, 212, 20, 13, 1, 0xFF95B4C2u);
+                    font.drawText(fb, canvasH, cVals[c], kColX[c], 462, 212, 40, 26, 1, cCols[c]);
+                }
+            } else {
+                // Keep all 4 charging metrics legible right beside the open tab card (zero overlap!)
+                fillRoundRect(fb, canvasH, 472, 412, 540, 104, 14, 0xE607141Bu);
+                strokeRoundRect(fb, canvasH, 472, 412, 540, 104, 14, 1.0f, 0xFF265260u);
+                fillRect(fb, canvasH, 742, 424, 1, 80, 0xFF1A3A46u);
+                fillRect(fb, canvasH, 488, 464, 508, 1, 0xFF1A3A46u);
+                const char *cLbls[4] = {
+                    isEn ? "POWER"     : "\xE5\x8A\x9F\xE7\x8E\x87",
+                    isEn ? "CURRENT"   : "\xE7\x94\xB5\xE6\xB5\x81",
+                    isEn ? "VOLTAGE"   : "\xE7\x94\xB5\xE5\x8E\x8B",
+                    isEn ? "EST. TIME" : "\xE8\x80\x97\xE6\x97\xB6"
+                };
+                const char *cVals[4] = { pwrBuf, currBuf, voltBuf, etaBuf };
+                const uint32_t cCols[4] = { ac2, ac1, 0xFFFFFFFFu, hasEta ? 0xFFFFB020u : 0xFF7B8E98u };
+                for (int c = 0; c < 4; ++c) {
+                    const int gx = (c & 1) ? 756 : 490;
+                    const int gy = (c >= 2) ? 470 : 422;
+                    font.drawText(fb, canvasH, cLbls[c], gx, gy, 92, 34, 13, 0, 0xFF8AA8B6u);
+                    font.drawText(fb, canvasH, cVals[c], gx + 94, gy, 146, 34, 20, 2, cCols[c]);
+                }
+            }
+            // Keep left WT_TabRail icons AND active non-Home function tab card visible during charging
+            renderChargingTabOverlay(snap, chgTabBit);
+            return;
+        }
+
+        if (chargingStyle == "vbox_grid") {
+            const int socQ  = static_cast<int>(std::lround(soc));
+            const int pwrQ  = static_cast<int>(std::lround(chgKw * 100.0f));
+            const int voltQ = static_cast<int>(std::lround(snap.pack_voltage_v * 10.0f));
+            const int currQ = static_cast<int>(std::lround(std::fabs(snap.pack_current_a) * 10.0f));
+            const int etaQ  = hasEta ? static_cast<int>(snap.charge_remain_min) : -1;
+            const int rngQ  = static_cast<int>(std::lround(snap.est_range_km));
+            const int tmpQ  = hasTemp ? static_cast<int>(std::lround(snap.pack_temp_c)) : -999;
+
+            if (fullChg) {
+                for (size_t i = 0; i < nPix; ++i) fb[i] = 0xFF000000u;
+                // Subtle outer DDU-10 bezel frame inside strictly safe y=60..543 region
+                strokeRoundRect(fb, canvasH, 64, 61, 954, 477, 8, 1.0f, 0xFF1E242Cu);
+
+                // Left column header pill (strictly clears Cast QR y=114!)
+                drawAeroGlassPill(fb, canvasH, 74, 66, 280, 44, 7,
+                                  0xFF444C56u, 0xFF282E36u, 0xFF181C22u, 0xFF101216u,
+                                  0xFF9EA8B4u, 0xFF3E4650u, 255u);
+                font.drawText(fb, canvasH,
+                              showTabCard ? (isEn ? "CHARGING · TAB" : "\xE5\x85\x85\xE7\x94\xB5\xE4\xB8\xAD \xC2\xB7 \xE5\x8A\x9F\xE8\x83\xBD\xE9\xA1\xB5")
+                                          : (isEn ? "EV CHARGER · MODE" : "EV CHARGER \xC2\xB7 \xE5\x85\x85\xE7\x94\xB5\xE6\xA8\xA1\xE5\xBC\x8F"),
+                              80, 66, 268, 44, 13, 1, 0xFFE6EEF6u);
+
+                // Right top Aero status bar + pulse dot (x=368..716, y=66..114)
+                drawVboxAeroChargePulseDot(fb, isFull, pulse, ac1, ac2, statusStr);
+
+                // Right top Range pill (x=730..1010, y=66..114) — always visible on every tab!
+                drawAeroGlassPill(fb, canvasH, 730, 66, 280, 48, 8,
+                                  0xFF4C545Eu, 0xFF2A2F36u, 0xFF181B20u, 0xFF101216u,
+                                  0xFFA8B4C0u, 0xFF3C444Eu, 255u);
+                font.drawText(fb, canvasH, isEn ? "RANGE" : "\xE9\xA2\x84\xE8\xAE\xA1\xE7\xBB\xAD\xE8\x88\xAA", 746, 66, 108, 48, 13, 0, 0xFFD0DCE8u);
+                bigF.drawText(fb, canvasH, rngBuf, 858, 66, 136, 48, 24, 2, 0xFFFFFFFFu);
+
+                if (!showTabCard) {
+                    // Upper left glossy Sapphire/Emerald Aero card with pulsing bolt hero
+                    drawAeroGlassPill(fb, canvasH, 74, 128, 280, 190, 10,
+                                      isFull ? 0xFF3CA45Eu : 0xFF3490D6u,
+                                      isFull ? 0xFF22723Cu : 0xFF1A5E9Cu,
+                                      isFull ? 0xFF144A26u : 0xFF103E6Cu,
+                                      isFull ? 0xFF0C2E18u : 0xFF0A2848u,
+                                      isFull ? 0xFF8BE2A8u : 0xFF8ED0FAu,
+                                      isFull ? 0xFF184A2Au : 0xFF14446Cu, 255u);
+                    font.drawText(fb, canvasH,
+                                  isFull ? (isEn ? "CHARGE COMPLETE" : "\xE5\x85\x85\xE7\x94\xB5\xE5\xB7\xB2\xE5\xAE\x8C\xE6\x88\x90")
+                                         : (isEn ? "ACTIVE CHARGE"   : "\xE6\xAD\xA3\xE5\x9C\xA8\xE5\x85\x85\xE5\x85\xA5\xE7\x94\xB5\xE9\x87\x8F"),
+                                  86, 276, 256, 28, 15, 1, 0xFFEAF6FFu);
+
+                    // Lower left recessed Bosch glass cell: Current Status & Est. Range
+                    drawAeroGlassPill(fb, canvasH, 74, 334, 280, 192, 10,
+                                      0xFF1C2026u, 0xFF0E1014u, 0xFF07080Bu, 0xFF040507u,
+                                      0xFF8A94A0u, 0xFF3A424Cu, 255u);
+                    drawAeroGlassPill(fb, canvasH, 76, 336, 276, 28, 7,
+                                      0xFF565E68u, 0xFF30353Cu, 0xFF1C1F24u, 0xFF14161Au,
+                                      0xFFADB6C2u, 0xFF282C32u, 255u);
+                    font.drawText(fb, canvasH, isEn ? "EST. RANGE" : "\xE5\xBD\x93\xE5\x89\x8D\xE7\xBB\xAD\xE8\x88\xAA", 86, 336, 256, 28, 12, 1, 0xFFE4ECF4u);
+                    bigF.drawText(fb, canvasH, rngBuf, 86, 376, 256, 62, 32, 1, 0xFFFFFFFFu);
+                    fillRect(fb, canvasH, 94, 448, 240, 1, 0xFF2A323Cu);
+                    font.drawText(fb, canvasH, isEn ? "BATT TEMP" : "\xE7\x94\xB5\xE6\xB1\xA0\xE6\xB8\xA9\xE5\xBA\xA6", 94, 464, 120, 40, 14, 0, 0xFFAAB8C6u);
+                    bigF.drawText(fb, canvasH, tempBuf, 214, 464, 120, 40, 24, 2, hasTemp ? 0xFF8EE0FFu : 0xFF7B8E98u);
+                }
+
+                // Giant brushed-white platinum SOC hero tile (matches DDU-10 center speed block!)
+                strokeRoundRect(fb, canvasH, 366, 126, 352, 162, 12, 2.0f, isFull ? 0xFF4AD87Au : 0xFF4AA8F0u);
+                drawAeroGlassPill(fb, canvasH, 368, 128, 348, 158, 10,
+                                  0xFFFCFDFFu, 0xFFEDF2F8u, 0xFFE0E6EEu, 0xFFC2CAD4u,
+                                  0xFFFFFFFFu, 0xFF8C98A6u, 255u);
+                bigF.drawText(fb, canvasH, socBuf, 384, 142, 248, 126, 110, 2, 0xFF0A0C10u);
+                bigF.drawText(fb, canvasH, "%", 638, 198, 58, 60, 42, 0, isFull ? 0xFF1A843Cu : 0xFF1464AAu);
+
+                // Right 2x1 anodized Aero quick tiles: POWER & CURRENT
+                drawAeroGlassPill(fb, canvasH, 730, 128, 280, 74, 8,
+                                  0xFF48BC6Cu, 0xFF288C48u, 0xFF186832u, 0xFF104822u,
+                                  0xFFA4EEB8u, 0xFF1F6636u, 255u);
+                font.drawText(fb, canvasH, isEn ? "POWER" : "\xE5\x85\x85\xE7\x94\xB5\xE5\x8A\x9F\xE7\x8E\x87", 746, 134, 248, 20, 12, 1, 0xFFE6FFE8u);
+                bigF.drawText(fb, canvasH, pwrBuf, 746, 156, 248, 38, 28, 1, 0xFFFFFFFFu);
+
+                drawAeroGlassPill(fb, canvasH, 730, 212, 280, 74, 8,
+                                  0xFF44A4ECu, 0xFF1E70B6u, 0xFF12508Cu, 0xFF0A3662u,
+                                  0xFFA6DCFCu, 0xFF1A588Eu, 255u);
+                font.drawText(fb, canvasH, isEn ? "CURRENT" : "\xE5\x85\x85\xE7\x94\xB5\xE7\x94\xB5\xE6\xB5\x81", 746, 218, 248, 20, 12, 1, 0xFFE6F4FFu);
+                bigF.drawText(fb, canvasH, currBuf, 746, 240, 248, 38, 28, 1, 0xFFFFFFFFu);
+
+                // Bottom 3-tile anodized glossy telemetry row (368..1010, y=374..526)
+                // Tile 1: Smoked graphite recessed VOLTAGE
+                drawAeroGlassPill(fb, canvasH, 368, 374, 204, 152, 10,
+                                  0xFF1C2026u, 0xFF0E1014u, 0xFF07080Bu, 0xFF040507u,
+                                  0xFF8A94A0u, 0xFF3A424Cu, 255u);
+                drawAeroGlassPill(fb, canvasH, 370, 376, 200, 28, 7,
+                                  0xFF565E68u, 0xFF30353Cu, 0xFF1C1F24u, 0xFF14161Au,
+                                  0xFFADB6C2u, 0xFF282C32u, 255u);
+                font.drawText(fb, canvasH, isEn ? "VOLTAGE" : "\xE7\x94\xB5\xE6\xB1\xA0\xE7\x94\xB5\xE5\x8E\x8B", 376, 376, 188, 28, 12, 1, 0xFFE4ECF4u);
+                bigF.drawText(fb, canvasH, voltBuf, 376, 434, 188, 52, 32, 1, 0xFFFFFFFFu);
+
+                // Tile 2: Brushed Gold EST. TIME
+                drawAeroGlassPill(fb, canvasH, 587, 374, 204, 152, 10,
+                                  0xFFF0D076u, 0xFFCFA248u, 0xFFB08230u, 0xFF805C1Eu,
+                                  0xFFFFF2C4u, 0xFF846426u, 255u);
+                font.drawText(fb, canvasH, isEn ? "EST. TIME" : "\xE9\xA2\x84\xE8\xAE\xA1\xE8\x80\x97\xE6\x97\xB6", 595, 382, 188, 24, 12, 1, 0xFF261E0Cu);
+                bigF.drawText(fb, canvasH, etaBuf, 595, 434, 188, 52, 28, 1, 0xFF141008u);
+
+                // Tile 3: Steel Blue BATT TEMP
+                drawAeroGlassPill(fb, canvasH, 806, 374, 204, 152, 10,
+                                  0xFF42A2EAu, 0xFF1E72B6u, 0xFF12528Cu, 0xFF0B3864u,
+                                  0xFFA8DCFCu, 0xFF18568Au, 255u);
+                font.drawText(fb, canvasH, isEn ? "BATT TEMP" : "\xE7\x94\xB5\xE6\xB1\xA0\xE6\xB8\xA9\xE5\xBA\xA6", 814, 382, 188, 24, 12, 1, 0xFFE6F4FFu);
+                bigF.drawText(fb, canvasH, tempBuf, 814, 434, 188, 52, 32, 1, 0xFFFFFFFFu);
+
+                // Draw dynamic bolt hero, energy ribbon, and tab rail / active tab card
+                if (!showTabCard) drawVboxAeroChargeBoltHero(fb, isFull, pulse, ac1, ac2);
+                drawVboxAeroChargeBar(fb, soc, isFull, phase, pulse);
+                renderChargingTabOverlay(snap, chgTabBit);
+                if (dirtyOut) dirtyOut->push_back({ 0, 0, kCanvasW, canvasH });
+            } else {
+                // Fast incremental update (zero extra heap buffer, ~90% less blit traffic!)
+                drawVboxAeroChargePulseDot(fb, isFull, pulse, ac1, ac2, statusStr);
+                if (dirtyOut) dirtyOut->push_back({ 368, 66, 348, 48 });
+
+                if (!showTabCard) {
+                    drawVboxAeroChargeBoltHero(fb, isFull, pulse, ac1, ac2);
+                    if (dirtyOut) dirtyOut->push_back({ 144, 144, 140, 122 });
+                }
+
+                drawVboxAeroChargeBar(fb, soc, isFull, phase, pulse);
+                if (dirtyOut) dirtyOut->push_back({ 368, 304, 642, 52 });
+
+                if (socQ != lastChgSoc) {
+                    drawAeroGlassPill(fb, canvasH, 368, 128, 348, 158, 10,
+                                      0xFFFCFDFFu, 0xFFEDF2F8u, 0xFFE0E6EEu, 0xFFC2CAD4u,
+                                      0xFFFFFFFFu, 0xFF8C98A6u, 255u);
+                    bigF.drawText(fb, canvasH, socBuf, 384, 142, 248, 126, 110, 2, 0xFF0A0C10u);
+                    bigF.drawText(fb, canvasH, "%", 638, 198, 58, 60, 42, 0, isFull ? 0xFF1A843Cu : 0xFF1464AAu);
+                    if (dirtyOut) dirtyOut->push_back({ 368, 128, 348, 158 });
+                }
+                if (pwrQ != lastChgPwr) {
+                    drawAeroGlassPill(fb, canvasH, 730, 128, 280, 74, 8,
+                                      0xFF48BC6Cu, 0xFF288C48u, 0xFF186832u, 0xFF104822u,
+                                      0xFFA4EEB8u, 0xFF1F6636u, 255u);
+                    font.drawText(fb, canvasH, isEn ? "POWER" : "\xE5\x85\x85\xE7\x94\xB5\xE5\x8A\x9F\xE7\x8E\x87", 746, 134, 248, 20, 12, 1, 0xFFE6FFE8u);
+                    bigF.drawText(fb, canvasH, pwrBuf, 746, 156, 248, 38, 28, 1, 0xFFFFFFFFu);
+                    if (dirtyOut) dirtyOut->push_back({ 730, 128, 280, 74 });
+                }
+                if (currQ != lastChgCurr) {
+                    drawAeroGlassPill(fb, canvasH, 730, 212, 280, 74, 8,
+                                      0xFF44A4ECu, 0xFF1E70B6u, 0xFF12508Cu, 0xFF0A3662u,
+                                      0xFFA6DCFCu, 0xFF1A588Eu, 255u);
+                    font.drawText(fb, canvasH, isEn ? "CURRENT" : "\xE5\x85\x85\xE7\x94\xB5\xE7\x94\xB5\xE6\xB5\x81", 746, 218, 248, 20, 12, 1, 0xFFE6F4FFu);
+                    bigF.drawText(fb, canvasH, currBuf, 746, 240, 248, 38, 28, 1, 0xFFFFFFFFu);
+                    if (dirtyOut) dirtyOut->push_back({ 730, 212, 280, 74 });
+                }
+                if (voltQ != lastChgVolt) {
+                    drawAeroGlassPill(fb, canvasH, 368, 374, 204, 152, 10,
+                                      0xFF1C2026u, 0xFF0E1014u, 0xFF07080Bu, 0xFF040507u,
+                                      0xFF8A94A0u, 0xFF3A424Cu, 255u);
+                    drawAeroGlassPill(fb, canvasH, 370, 376, 200, 28, 7,
+                                      0xFF565E68u, 0xFF30353Cu, 0xFF1C1F24u, 0xFF14161Au,
+                                      0xFFADB6C2u, 0xFF282C32u, 255u);
+                    font.drawText(fb, canvasH, isEn ? "VOLTAGE" : "\xE7\x94\xB5\xE6\xB1\xA0\xE7\x94\xB5\xE5\x8E\x8B", 376, 376, 188, 28, 12, 1, 0xFFE4ECF4u);
+                    bigF.drawText(fb, canvasH, voltBuf, 376, 434, 188, 52, 32, 1, 0xFFFFFFFFu);
+                    if (dirtyOut) dirtyOut->push_back({ 368, 374, 204, 152 });
+                }
+                if (etaQ != lastChgEta) {
+                    drawAeroGlassPill(fb, canvasH, 587, 374, 204, 152, 10,
+                                      0xFFF0D076u, 0xFFCFA248u, 0xFFB08230u, 0xFF805C1Eu,
+                                      0xFFFFF2C4u, 0xFF846426u, 255u);
+                    font.drawText(fb, canvasH, isEn ? "EST. TIME" : "\xE9\xA2\x84\xE8\xAE\xA1\xE8\x80\x97\xE6\x97\xB6", 595, 382, 188, 24, 12, 1, 0xFF261E0Cu);
+                    bigF.drawText(fb, canvasH, etaBuf, 595, 434, 188, 52, 28, 1, 0xFF141008u);
+                    if (dirtyOut) dirtyOut->push_back({ 587, 374, 204, 152 });
+                }
+                if (tmpQ != lastChgTemp) {
+                    drawAeroGlassPill(fb, canvasH, 806, 374, 204, 152, 10,
+                                      0xFF42A2EAu, 0xFF1E72B6u, 0xFF12528Cu, 0xFF0B3864u,
+                                      0xFFA8DCFCu, 0xFF18568Au, 255u);
+                    font.drawText(fb, canvasH, isEn ? "BATT TEMP" : "\xE7\x94\xB5\xE6\xB1\xA0\xE6\xB8\xA9\xE5\xBA\xA6", 814, 382, 188, 24, 12, 1, 0xFFE6F4FFu);
+                    bigF.drawText(fb, canvasH, tempBuf, 814, 434, 188, 52, 32, 1, 0xFFFFFFFFu);
+                    if (dirtyOut) dirtyOut->push_back({ 806, 374, 204, 152 });
+                }
+                if (rngQ != lastChgRng) {
+                    drawAeroGlassPill(fb, canvasH, 730, 66, 280, 48, 8,
+                                      0xFF4C545Eu, 0xFF2A2F36u, 0xFF181B20u, 0xFF101216u,
+                                      0xFFA8B4C0u, 0xFF3C444Eu, 255u);
+                    font.drawText(fb, canvasH, isEn ? "RANGE" : "\xE9\xA2\x84\xE8\xAE\xA1\xE7\xBB\xAD\xE8\x88\xAA", 746, 66, 108, 48, 13, 0, 0xFFD0DCE8u);
+                    bigF.drawText(fb, canvasH, rngBuf, 858, 66, 136, 48, 24, 2, 0xFFFFFFFFu);
+                    if (dirtyOut) dirtyOut->push_back({ 730, 66, 280, 48 });
+                }
+                if ((rngQ != lastChgRng || tmpQ != lastChgTemp) && !showTabCard) {
+                    drawAeroGlassPill(fb, canvasH, 74, 334, 280, 192, 10,
+                                      0xFF1C2026u, 0xFF0E1014u, 0xFF07080Bu, 0xFF040507u,
+                                      0xFF8A94A0u, 0xFF3A424Cu, 255u);
+                    drawAeroGlassPill(fb, canvasH, 76, 336, 276, 28, 7,
+                                      0xFF565E68u, 0xFF30353Cu, 0xFF1C1F24u, 0xFF14161Au,
+                                      0xFFADB6C2u, 0xFF282C32u, 255u);
+                    font.drawText(fb, canvasH, isEn ? "EST. RANGE" : "\xE5\xBD\x93\xE5\x89\x8D\xE7\xBB\xAD\xE8\x88\xAA", 86, 336, 256, 28, 12, 1, 0xFFE4ECF4u);
+                    bigF.drawText(fb, canvasH, rngBuf, 86, 376, 256, 62, 32, 1, 0xFFFFFFFFu);
+                    fillRect(fb, canvasH, 94, 448, 240, 1, 0xFF2A323Cu);
+                    font.drawText(fb, canvasH, isEn ? "BATT TEMP" : "\xE7\x94\xB5\xE6\xB1\xA0\xE6\xB8\xA9\xE5\xBA\xA6", 94, 464, 120, 40, 14, 0, 0xFFAAB8C6u);
+                    bigF.drawText(fb, canvasH, tempBuf, 214, 464, 120, 40, 24, 2, hasTemp ? 0xFF8EE0FFu : 0xFF7B8E98u);
+                    if (dirtyOut) dirtyOut->push_back({ 74, 334, 280, 192 });
+                }
+                // Tab rail & active tab card stay fresh on every incremental charging tick
+                if (showTabCard) {
+                    renderChargingTabOverlay(snap, chgTabBit);
+                    if (dirtyOut) dirtyOut->push_back({ 72, 116, 284, 414 });
+                }
+            }
+            lastChgFull = isFull ? 1u : 0u;
+            lastChgVolt = voltQ;
+            lastChgCurr = currQ;
+            lastChgEta  = etaQ;
+            lastChgRng  = rngQ;
+            lastChgTemp = tmpQ;
+            chgFullDrawn = true;
+            return;
+        } else {
+            // Solid black base & top pill badge for fallback cyan_tech ring style
+            for (size_t i = 0; i < nPix; ++i) fb[i] = 0xFF000000u;
+            fillRoundRect(fb, canvasH, 422, 100, 180, 36, 18, 0xFF0E181Eu);
+            strokeRoundRect(fb, canvasH, 422, 100, 180, 36, 18, 1.5f, scaleAlpha(ac1, static_cast<uint8_t>(160 + pulse * 80)));
+            font.drawText(fb, canvasH, statusStr.c_str(), 422, 100, 180, 36, 20, 1, ac1);
+            // Fallback concentric energy ring + sleek telemetry card + bottom wave
+            const float cx = 312.0f, cy = 324.0f, rad = 128.0f;
+            drawCircleAA(fb, canvasH, cx, cy, rad + 18.0f, false, 1.5f, scaleAlpha(ac1, static_cast<uint8_t>(26 + pulse * 44)));
+            drawCircleAA(fb, canvasH, cx, cy, rad, false, 14.0f, 0xFF16242Cu);
+            const int arcSegs = 96;
+            const int litSegs = std::max(1, static_cast<int>(std::lround((soc / 100.0f) * arcSegs)));
+            const float startA = -kPi * 0.5f;
+            for (int i = 0; i < litSegs; ++i) {
+                const float a0 = startA + (static_cast<float>(i) / arcSegs) * (2.0f * kPi);
+                const float a1 = startA + (static_cast<float>(i + 1) / arcSegs) * (2.0f * kPi);
+                const float t = static_cast<float>(i) / static_cast<float>(std::max(1, litSegs));
+                const uint32_t col = blendRgb565(ac1_565, ac2_565, static_cast<uint8_t>(t * 255.0f));
+                drawLineAA(fb, canvasH, cx + std::cos(a0) * rad, cy + std::sin(a0) * rad,
+                           cx + std::cos(a1) * rad, cy + std::sin(a1) * rad, 13.0f, col);
+            }
+            if (!isFull) {
+                const float cometA = startA + phase * 2.0f * kPi;
+                for (int k = 0; k < 10; ++k) {
+                    const float a0 = cometA - static_cast<float>(k) * 0.06f;
+                    const uint8_t ca = static_cast<uint8_t>(220 - k * 20);
+                    drawCircleAA(fb, canvasH, cx + std::cos(a0) * rad, cy + std::sin(a0) * rad, 6.0f, true, 1.0f, scaleAlpha(0xFFFFFFFFu, ca));
+                }
+            }
+            bigF.drawText(fb, canvasH, socBuf, 190, 268, 174, 96, 76, 2, 0xFFFFFFFFu);
+            font.drawText(fb, canvasH, "%", 370, 314, 42, 42, 28, 0, ac1);
+
+            const int kx = 516, ky = 196, kw = 416, kh = 256;
+            fillRoundRect(fb, canvasH, kx, ky, kw, kh, 18, 0xFF0A141Au);
+            strokeRoundRect(fb, canvasH, kx, ky, kw, kh, 18, 1.5f, 0xFF204856u);
+            const char *rLbls[4] = {
+                isEn ? "POWER"     : "\xE5\x85\x85\xE7\x94\xB5\xE5\x8A\x9F\xE7\x8E\x87",
+                isEn ? "CURRENT"   : "\xE5\x85\x85\xE7\x94\xB5\xE7\x94\xB5\xE6\xB5\x81",
+                isEn ? "VOLTAGE"   : "\xE7\x94\xB5\xE6\xB1\xA0\xE7\x94\xB5\xE5\x8E\x8B",
+                isEn ? "EST. TIME" : "\xE9\xA2\x84\xE8\xAE\xA1\xE8\x80\x97\xE6\x97\xB6"
+            };
+            const char *rVals[4] = { pwrBuf, currBuf, voltBuf, etaBuf };
+            const uint32_t rCols[4] = { ac2, ac1, 0xFFFFFFFFu, hasEta ? 0xFFFFB020u : 0xFF7B8E98u };
+            for (int r = 0; r < 4; ++r) {
+                const int ry = ky + 22 + r * 56;
+                if (r > 0) fillRect(fb, canvasH, kx + 24, ry - 8, kw - 48, 1, 0xFF1A323Cu);
+                font.drawText(fb, canvasH, rLbls[r], kx + 26, ry, 170, 36, 18, 0, 0xFF8FB4C2u);
+                font.drawText(fb, canvasH, rVals[r], kx + 196, ry, 194, 36, 24, 2, rCols[r]);
+            }
+
+            const int fx = 104, fy = 496, fw = 816, fh = 12;
+            fillRoundRect(fb, canvasH, fx, fy, fw, fh, 6, 0xFF132229u);
+            const int fillW = std::max(12, static_cast<int>(std::lround((soc / 100.0f) * fw)));
+            fillRoundRect(fb, canvasH, fx, fy, fillW, fh, 6, ac1);
+            if (!isFull) {
+                const int gx = fx + static_cast<int>(phase * static_cast<float>(std::max(1, fillW - 96)));
+                fillRoundRect(fb, canvasH, gx, fy, std::min(96, fx + fillW - gx), fh, 6, scaleAlpha(ac2, 220));
+            }
+        }
+        // Keep left WT_TabRail icons AND active non-Home function tab card visible during charging
+        renderChargingTabOverlay(snap, chgTabBit);
+    }
+
+    void computeRibbonMetrics(const WidgetSpec &w, float v, int &dw, int &dh, int &zeroX, int &critX,
+                              int &fillX, int &peakPosX, int &peakNegX, uint32_t &posMainCol, bool &isPos) const {
         const float spanPos = std::max(1.0f, w.maxVal - w.zeroVal);
         const float spanNeg = std::max(1.0f, w.zeroVal - w.minVal);
         const float zFrac = (w.zeroFrac >= 0.05f && w.zeroFrac <= 0.95f)
                           ? w.zeroFrac
                           : (spanNeg / (spanPos + spanNeg));
-        const int dw = w.w > 0 ? w.w : w.img.w;
-        const int dh = w.h > 0 ? w.h : w.img.h;
-        const int zeroX = w.x + static_cast<int>(std::lround(dw * zFrac));
-        const int critX = w.x + static_cast<int>(std::lround(dw * (zFrac + (1.0f - zFrac) * std::min(1.0f, (w.critVal - w.zeroVal) / spanPos))));
-        int fillX = zeroX;
+        dw = w.w > 0 ? w.w : w.maskW;
+        dh = w.h > 0 ? w.h : w.maskH;
+        zeroX = w.x + static_cast<int>(std::lround(dw * zFrac));
+        critX = w.x + static_cast<int>(std::lround(dw * (zFrac + (1.0f - zFrac) * std::min(1.0f, (w.critVal - w.zeroVal) / spanPos))));
         if (v >= w.zeroVal) {
             const float f = std::min(1.0f, (v - w.zeroVal) / spanPos);
             fillX = zeroX + static_cast<int>(std::lround((w.x + dw - zeroX) * f));
+            isPos = true;
         } else {
             const float f = std::min(1.0f, (w.zeroVal - v) / spanNeg);
             fillX = zeroX - static_cast<int>(std::lround((zeroX - w.x) * f));
+            isPos = false;
         }
-        const int peakPosX = (w.peakHold && w.peakHoldPos > 10.0f)
-                           ? (zeroX + static_cast<int>(std::lround((w.x + dw - zeroX) * std::min(1.0f, w.peakHoldPos / spanPos))))
-                           : -1;
-        const int peakNegX = (w.peakHold && w.bidirectional && w.peakHoldNeg > 10.0f)
-                           ? (zeroX - static_cast<int>(std::lround((zeroX - w.x) * std::min(1.0f, w.peakHoldNeg / spanNeg))))
-                           : -1;
+        peakPosX = (w.peakHold && w.peakHoldPos > 10.0f)
+                 ? (zeroX + static_cast<int>(std::lround((w.x + dw - zeroX) * std::min(1.0f, w.peakHoldPos / spanPos))))
+                 : -1;
+        peakNegX = (w.peakHold && w.bidirectional && w.peakHoldNeg > 10.0f)
+                 ? (zeroX - static_cast<int>(std::lround((zeroX - w.x) * std::min(1.0f, w.peakHoldNeg / spanNeg))))
+                 : -1;
+        posMainCol = evalThresholdColor(w, std::min(v, w.critVal - 1.0f), w.color);
+    }
+
+    void drawMaskedRibbon(uint32_t *fb, const WidgetSpec &w, float v) {
+        int dw, dh, zeroX, critX, fillX, peakPosX, peakNegX;
+        uint32_t posMainCol;
+        bool isPos;
+        computeRibbonMetrics(w, v, dw, dh, zeroX, critX, fillX, peakPosX, peakNegX, posMainCol, isPos);
         const uint8_t bgA = static_cast<uint8_t>((w.bgColor >> 24) & 0xFFu);
         const bool transparentEmpty = (bgA == 0u);
         const bool showZeroTick = !transparentEmpty || (w.bidirectional && w.minVal < w.zeroVal);
-        const uint32_t posMainCol = evalThresholdColor(w, std::min(v, w.critVal - 1.0f), w.color);
         const uint32_t posCritCol = w.colorCrit;
         const int x0 = std::max(g_clip.x0, w.x), y0 = std::max(g_clip.y0, w.y);
         const int x1 = std::min(std::min(kCanvasW, g_clip.x1), w.x + dw);
         const int y1 = std::min(std::min(canvasH, g_clip.y1), w.y + dh);
         if (x0 >= x1 || y0 >= y1) return;
+        const bool exact1to1 = (w.maskW == dw && w.maskH == dh);
         for (int py = y0; py < y1; ++py) {
-            const int sy = ((py - w.y) * w.img.h) / dh;
-            const uint32_t *srow = w.img.argb.data() + sy * w.img.w;
+            const int sy = exact1to1 ? (py - w.y) : (((py - w.y) * w.maskH) / dh);
+            const uint8_t *srow = w.ribbonMask.data() + static_cast<size_t>(sy) * w.maskW;
             uint32_t *drow = fb + py * kCanvasW;
             for (int px = x0; px < x1; ++px) {
-                const int sx = ((px - w.x) * w.img.w) / dw;
-                const uint8_t ma = static_cast<uint8_t>((srow[sx] >> 24) & 0xFFu);
+                const int sx = exact1to1 ? (px - w.x) : (((px - w.x) * w.maskW) / dw);
+                const uint8_t ma = srow[sx];
                 if (!ma) continue;
                 bool draw = !transparentEmpty;
                 uint32_t tint = (px >= critX) ? 0xFF3E1820u : w.bgColor;
-                uint8_t effA = (px >= critX) ? ma : static_cast<uint8_t>((static_cast<uint32_t>(ma) * bgA) / 255u);
+                uint8_t effA = (px >= critX) ? ma : div255(static_cast<uint32_t>(ma) * bgA);
                 if (v > w.zeroVal && px >= zeroX && px <= fillX) {
                     tint = (px >= critX) ? posCritCol : posMainCol;
                     effA = ma;
@@ -2201,7 +3618,7 @@ struct ThemeRenderer::Impl {
                 }
                 if (showZeroTick && (px == zeroX || px == zeroX + 1)) {
                     tint = transparentEmpty ? 0xFF688A98u : 0xFF7FA6B5u;
-                    effA = transparentEmpty ? static_cast<uint8_t>((static_cast<uint32_t>(ma) * 140u) / 255u) : ma;
+                    effA = transparentEmpty ? div255(static_cast<uint32_t>(ma) * 140u) : ma;
                     draw = true;
                 } else if (peakPosX >= 0 && px >= peakPosX && px <= peakPosX + 2) {
                     tint = 0xFFFFFFFFu;
@@ -2297,12 +3714,17 @@ struct ThemeRenderer::Impl {
 
         if (w.type == WT_Image) {
             const uint32_t effCol = scaleAlpha(w.color, introAlpha);
-            std::snprintf(sigBuf, sizeof(sigBuf), "IMG:%d:%d:%d:%08x", w.img.w, w.img.h, w.tint ? 1 : 0, effCol);
+            const ImageBuf *ip = w.getImg();
+            const int iw = !w.sparsePx.empty() ? w.sparseW : (ip ? ip->w : 0);
+            const int ih = !w.sparsePx.empty() ? w.sparseH : (ip ? ip->h : 0);
+            std::snprintf(sigBuf, sizeof(sigBuf), "IMG:%d:%d:%d:%08x", iw, ih, w.tint ? 1 : 0, effCol);
             if (!checkSig(sigBuf)) return;
             clearIfNeeded();
-            if (w.img.w > 0) {
-                if (w.tint) blitTintedAlphaScaled(fb, canvasH, w.img, w.x, w.y, w.w, w.h, effCol);
-                else blitImageScaled(fb, canvasH, w.img, w.x, w.y, w.w, w.h, static_cast<uint8_t>((effCol >> 24) & 0xFFu));
+            if (!w.sparsePx.empty()) {
+                blitSparsePx(fb, canvasH, w.sparsePx, w.sparseW, w.sparseH, w.x, w.y, w.w, w.h, effCol, w.tint);
+            } else if (ip && ip->w > 0) {
+                if (w.tint) blitTintedAlphaScaled(fb, canvasH, *ip, w.x, w.y, w.w, w.h, effCol);
+                else blitImageScaled(fb, canvasH, *ip, w.x, w.y, w.w, w.h, static_cast<uint8_t>((effCol >> 24) & 0xFFu));
             } else fillRoundRect(fb, canvasH, w.x, w.y, w.w, w.h, w.radius, effCol);
             changed = true;
             return;
@@ -2312,7 +3734,7 @@ struct ThemeRenderer::Impl {
             std::string full;
             uint32_t col = w.color;
             if (w.bind.empty()) {
-                full = w.label;
+                full = pickText(w.label, w.labelEn, snap.home_lang_en != 0u);
             } else {
                 char valStr[128] = {};
                 const bool ok = hk_telem::Reader::queryString(damped, w.bind.c_str(), w.fmt.c_str(), valStr, sizeof(valStr));
@@ -2361,28 +3783,86 @@ struct ThemeRenderer::Impl {
             if (!checkSig(sigBuf)) return;
             clearIfNeeded();
 
-            if ((w.railBgColor >> 24) > 0) {
-                fillRoundRect(fb, canvasH, w.x, w.y, w.w, w.h, w.radius + 4, scaleAlpha(w.railBgColor, introAlpha));
-            }
+            const bool aeroRail = (w.railStyle == "aero");
             const bool vert = w.vertical || (w.h >= w.w);
             const int totalSpan = vert ? w.h : w.w;
             const int step = (w.slotSize > 0 && w.slotSize * 6 <= totalSpan) ? w.slotSize : (totalSpan / 6);
             const int baseOff = (totalSpan - step * 6) / 2;
 
-            // 60 Hz sliding active capsule behind icons
+            if (aeroRail) {
+                // Cached 2010s Frutiger Aero / Office 2007 glossy frosted sapphire-slate tab housing
+                if (w.aeroHousingBuf.w != w.w || w.aeroHousingBuf.h != w.h) {
+                    w.aeroHousingBuf.w = w.w;
+                    w.aeroHousingBuf.h = w.h;
+                    w.aeroHousingBuf.argb.assign(static_cast<size_t>(w.w) * static_cast<size_t>(w.h), 0u);
+                    // Render housing at local origin by temporarily shifting onto a scratch canvas view
+                    ImageBuf tmp(w.aeroHousingBuf);
+                    std::vector<uint32_t> scratch(static_cast<size_t>(kCanvasW) * static_cast<size_t>(w.h), 0u);
+                    drawAeroGlassPill(scratch.data(), w.h, 0, 0, w.w, w.h, w.radius + 2,
+                                      0xFF425468u, 0xFF222E3Cu, 0xFF121822u, 0xFF0A0E14u,
+                                      0xFFA8C2DCu, 0xFF3A4A5Cu, 255u);
+                    for (int i = 1; i < 6; ++i) {
+                        if (vert) {
+                            const int dy = baseOff + i * step;
+                            fillRect(scratch.data(), w.h, 6, dy, w.w - 12, 1, 0x557EA0BEu);
+                            fillRect(scratch.data(), w.h, 6, dy + 1, w.w - 12, 1, 0x66060A10u);
+                        } else {
+                            const int dx = baseOff + i * step;
+                            fillRect(scratch.data(), w.h, dx, 6, 1, w.h - 12, 0x557EA0BEu);
+                        }
+                    }
+                    for (int py = 0; py < w.h; ++py) {
+                        std::memcpy(w.aeroHousingBuf.argb.data() + static_cast<size_t>(py) * w.w,
+                                    scratch.data() + static_cast<size_t>(py) * kCanvasW,
+                                    static_cast<size_t>(w.w) * 4u);
+                    }
+                    (void)tmp;
+                }
+                blitImageScaled(fb, canvasH, w.aeroHousingBuf, w.x, w.y, w.w, w.h, introAlpha);
+            } else if ((w.railBgColor >> 24) > 0) {
+                fillRoundRect(fb, canvasH, w.x, w.y, w.w, w.h, w.radius + 4, scaleAlpha(w.railBgColor, introAlpha));
+            }
+
+            // Active tab capsule behind icons (instant snap when slide_ms == 0)
             int prx, pry, prw, prh;
             if (vert) {
-                prx = w.x + 2; prw = w.w - 4;
-                pry = w.y + baseOff + static_cast<int>(std::lround(w.curRailPos * step)) + 2;
-                prh = step - 4;
+                prx = w.x + (aeroRail ? 3 : 2); prw = w.w - (aeroRail ? 6 : 4);
+                pry = w.y + baseOff + static_cast<int>(std::lround(w.curRailPos * step)) + (aeroRail ? 3 : 2);
+                prh = step - (aeroRail ? 6 : 4);
             } else {
-                prx = w.x + baseOff + static_cast<int>(std::lround(w.curRailPos * step)) + 2;
-                prw = step - 4;
-                pry = w.y + 2; prh = w.h - 4;
+                prx = w.x + baseOff + static_cast<int>(std::lround(w.curRailPos * step)) + (aeroRail ? 3 : 2);
+                prw = step - (aeroRail ? 6 : 4);
+                pry = w.y + (aeroRail ? 3 : 2); prh = w.h - (aeroRail ? 6 : 4);
             }
-            fillRoundRect(fb, canvasH, prx, pry, prw, prh, w.radius, scaleAlpha(w.bgColor, introAlpha));
-            if ((w.borderColor >> 24) > 0) {
-                strokeRoundRect(fb, canvasH, prx, pry, prw, prh, w.radius, 1.5f, scaleAlpha(w.borderColor, introAlpha));
+            if (aeroRail) {
+                // Cached iconic Office 2007 / Windows Vista glossy jewel glass active tab button
+                const uint32_t core = (w.color & 0x00FFFFFFu) | 0xFF000000u;
+                if (w.aeroActiveBuf.w != prw || w.aeroActiveBuf.h != prh || w.aeroActiveColor != core) {
+                    w.aeroActiveBuf.w = prw;
+                    w.aeroActiveBuf.h = prh;
+                    w.aeroActiveColor = core;
+                    w.aeroActiveBuf.argb.assign(static_cast<size_t>(prw) * static_cast<size_t>(prh), 0u);
+                    const uint32_t aTop = blendPixel(core, 0xFFFFFFFFu, 152u);
+                    const uint32_t aHi  = blendPixel(core, 0xFFFFFFFFu, 72u);
+                    const uint32_t aLo  = scaleRgb(core, 0.72f);
+                    const uint32_t aBot = scaleRgb(core, 0.44f);
+                    const uint32_t rTop = blendPixel(core, 0xFFFFFFFFu, 200u);
+                    const uint32_t rBot = scaleRgb(core, 0.56f);
+                    std::vector<uint32_t> scratch(static_cast<size_t>(kCanvasW) * static_cast<size_t>(prh), 0u);
+                    drawAeroGlassPill(scratch.data(), prh, 0, 0, prw, prh, std::max(4, w.radius - 1),
+                                      aTop, aHi, aLo, aBot, rTop, rBot, 255u);
+                    for (int py = 0; py < prh; ++py) {
+                        std::memcpy(w.aeroActiveBuf.argb.data() + static_cast<size_t>(py) * prw,
+                                    scratch.data() + static_cast<size_t>(py) * kCanvasW,
+                                    static_cast<size_t>(prw) * 4u);
+                    }
+                }
+                blitImageScaled(fb, canvasH, w.aeroActiveBuf, prx, pry, prw, prh, introAlpha);
+            } else {
+                fillRoundRect(fb, canvasH, prx, pry, prw, prh, w.radius, scaleAlpha(w.bgColor, introAlpha));
+                if ((w.borderColor >> 24) > 0) {
+                    strokeRoundRect(fb, canvasH, prx, pry, prw, prh, w.radius, 1.5f, scaleAlpha(w.borderColor, introAlpha));
+                }
             }
 
             for (int i = 0; i < 6; ++i) {
@@ -2395,22 +3875,25 @@ struct ThemeRenderer::Impl {
                     rx = w.x + baseOff + i * step + 2; rw = step - 4;
                     ry = w.y + 2; rh = w.h - 4;
                 }
-                const uint32_t fg = scaleAlpha(active ? w.color : w.colorNeg, introAlpha);
+                const uint32_t fg = scaleAlpha(active ? (aeroRail ? 0xFFFFFFFFu : w.color) : w.colorNeg, introAlpha);
                 const int icx = rx + rw / 2;
                 const int icy = w.showLabels ? (ry + (rh * 37) / 100) : (ry + rh / 2);
                 const int autoSz = w.showLabels ? std::max(18, (std::min(rw, rh) * 44) / 100)
                                                 : std::max(20, (std::min(rw, rh) * 56) / 100);
                 const int isz = (w.iconSize > 0) ? w.iconSize : autoSz;
-                if (active && w.tabIconsActive[i].w > 0) {
-                    blitImageScaled(fb, canvasH, w.tabIconsActive[i], icx - isz / 2, icy - isz / 2, isz, isz, introAlpha);
-                } else if (w.tabIcons[i].w > 0) {
-                    blitTintedAlphaScaled(fb, canvasH, w.tabIcons[i], icx - isz / 2, icy - isz / 2, isz, isz, fg);
+                const ImageBuf *actIp = w.tabIconActivePtrs[i] ? w.tabIconActivePtrs[i] : (w.tabIconsActive[i].w > 0 ? &w.tabIconsActive[i] : nullptr);
+                const ImageBuf *inIp  = w.tabIconPtrs[i] ? w.tabIconPtrs[i] : (w.tabIcons[i].w > 0 ? &w.tabIcons[i] : nullptr);
+                if (active && actIp) {
+                    blitImageScaled(fb, canvasH, *actIp, icx - isz / 2, icy - isz / 2, isz, isz, introAlpha);
+                } else if (inIp) {
+                    blitTintedAlphaScaled(fb, canvasH, *inIp, icx - isz / 2, icy - isz / 2, isz, isz, fg);
                 } else {
                     drawTabVectorIcon(fb, canvasH, i, icx, icy, std::max(8, std::min(rw, rh) / 4), fg);
                 }
                 if (w.showLabels) {
-                    const char *lbl = w.tabLabels[i].empty() ? kTabLabels[i] : w.tabLabels[i].c_str();
-                    font.drawText(fb, canvasH, lbl, rx, ry + (rh * 60) / 100, rw, (rh * 38) / 100,
+                    const std::string zhLbl = w.tabLabels[i].empty() ? kTabLabels[i] : w.tabLabels[i];
+                    const std::string dispLbl = pickText(zhLbl, w.tabLabelsEn[i], snap.home_lang_en != 0u);
+                    font.drawText(fb, canvasH, dispLbl, rx, ry + (rh * 60) / 100, rw, (rh * 38) / 100,
                                   w.labelSize > 0 ? w.labelSize : 11, 1, fg);
                 }
             }
@@ -2474,6 +3957,39 @@ struct ThemeRenderer::Impl {
                     if (w.peakHoldNeg - dn < 5.0f) w.peakHoldNeg = dn;
                 }
             }
+            if (!w.ribbonMask.empty() && w.maskW > 0 && w.maskH > 0) {
+                int dw, dh, zeroX, critX, fillX, peakPosX, peakNegX;
+                uint32_t posMainCol;
+                bool isPos;
+                computeRibbonMetrics(w, v, dw, dh, zeroX, critX, fillX, peakPosX, peakNegX, posMainCol, isPos);
+                std::snprintf(sigBuf, sizeof(sigBuf), "RB:%d:%d:%d:%d:%08x",
+                              fillX, peakPosX, peakNegX, isPos ? 1 : 0, posMainCol);
+                if (!force && w.lastSig == sigBuf) return;
+                if (probeOnly) {
+                    if (w.hasPrevRibbon && !force && w.prevPos == isPos && w.prevRibbonCol == posMainCol &&
+                        w.prevPeakPosX == peakPosX && w.prevPeakNegX == peakNegX &&
+                        peakPosX < 0 && peakNegX < 0) {
+                        const int sx0 = std::max(dirtyBox.x, std::min(w.prevFillX, fillX) - 3);
+                        const int sx1 = std::min(dirtyBox.x + dirtyBox.w, std::max(w.prevFillX, fillX) + 4);
+                        dirtyBox = { sx0, dirtyBox.y, std::max(0, sx1 - sx0), dirtyBox.h };
+                    }
+                    changed = (dirtyBox.w > 0 && dirtyBox.h > 0);
+                    return;
+                }
+                if (commitSig) {
+                    w.lastSig = sigBuf;
+                    w.hasPrevRibbon = true;
+                    w.prevFillX = fillX;
+                    w.prevPeakPosX = peakPosX;
+                    w.prevPeakNegX = peakNegX;
+                    w.prevPos = isPos;
+                    w.prevRibbonCol = posMainCol;
+                }
+                clearIfNeeded();
+                drawMaskedRibbon(fb, w, v);
+                changed = true;
+                return;
+            }
             const int qv  = static_cast<int>(std::lround(v * 10.0f));
             const int qpp = static_cast<int>(std::lround(w.peakHoldPos * 10.0f));
             const int qpn = static_cast<int>(std::lround(w.peakHoldNeg * 10.0f));
@@ -2481,11 +3997,6 @@ struct ThemeRenderer::Impl {
             if (!checkSig(sigBuf)) return;
             clearIfNeeded();
 
-            if (w.img.w > 0 && w.img.h > 0) {
-                drawMaskedRibbon(fb, w, v);
-                changed = true;
-                return;
-            }
             if (w.segments > 0) {
                 drawSegmentedBar(fb, w, v);
                 changed = true;
@@ -2604,7 +4115,8 @@ struct ThemeRenderer::Impl {
                 const int lblH = 22;
                 const int barY = w.y + lblH + 4;
                 const int barH = std::max(8, std::min(14, w.h - lblH - 22));
-                const std::string title = w.label.empty() ? "\xE5\x80\xBE\xE8\xA7\x92" : w.label;
+                const std::string zhTitle = w.label.empty() ? "\xE5\x80\xBE\xE8\xA7\x92" : w.label;
+                const std::string title = pickText(zhTitle, w.labelEn, snap.home_lang_en != 0u);
                 font.drawText(fb, canvasH, title, w.x, w.y, w.w / 2, lblH, 15, 0, 0xFFB0BCC8u);
                 char numBuf[32];
                 if (snap.imu_online) std::snprintf(numBuf, sizeof(numBuf), "%+.0f\xC2\xB0", static_cast<double>(roll));
@@ -2726,7 +4238,8 @@ struct ThemeRenderer::Impl {
                 const int lblH = 22;
                 const int barY = w.y + lblH + 4;
                 const int barH = std::max(8, std::min(14, w.h - lblH - 22));
-                const std::string title = w.label.empty() ? "G \xE5\x80\xBC" : w.label;
+                const std::string zhTitle = w.label.empty() ? "G \xE5\x80\xBC" : w.label;
+                const std::string title = pickText(zhTitle, w.labelEn, snap.home_lang_en != 0u);
                 font.drawText(fb, canvasH, title, w.x, w.y, w.w / 2, lblH, 15, 0, 0xFFB0BCC8u);
                 char gtxt[24];
                 if (snap.imu_online) std::snprintf(gtxt, sizeof(gtxt), "%.2f G", static_cast<double>(cg));
@@ -2848,7 +4361,7 @@ struct ThemeRenderer::Impl {
             uint32_t col = w.color, bgc = w.bgColor;
             for (size_t i = 0; i < w.cases.size(); ++i) {
                 if (w.cases[i].match == cur) {
-                    disp = w.cases[i].text;
+                    disp = pickText(w.cases[i].text, w.cases[i].textEn, snap.home_lang_en != 0u);
                     col = w.cases[i].color;
                     if (w.cases[i].bgColor) bgc = w.cases[i].bgColor;
                     break;
@@ -2864,16 +4377,27 @@ struct ThemeRenderer::Impl {
         }
 
         if (w.type == WT_AdaptiveSlot) {
-            std::string chosenLbl = w.label.empty() ? "--" : w.label;
+            const bool isEn = (snap.home_lang_en != 0u);
+            std::string chosenLbl = w.label.empty() ? "--" : pickText(w.label, w.labelEn, isEn);
             std::string chosenVal = "--";
             uint32_t col = 0xFF888888u;
             for (size_t i = 0; i < w.candidates.size(); ++i) {
                 const AdaptiveCand &c = w.candidates[i];
+                if (c.fmt == "%s") {
+                    char vb[64] = {};
+                    if (hk_telem::Reader::queryString(snap, c.bind.c_str(), "%s", vb, sizeof(vb))) {
+                        chosenLbl = pickText(c.label, c.labelEn, isEn);
+                        chosenVal = std::string(vb) + c.unit;
+                        col = c.color;
+                        break;
+                    }
+                    continue;
+                }
                 float v = 0.0f;
                 if (hk_telem::Reader::queryNumber(snap, c.bind.c_str(), v)) {
                     char vb[48];
                     std::snprintf(vb, sizeof(vb), c.fmt.c_str(), static_cast<double>(v));
-                    chosenLbl = c.label;
+                    chosenLbl = pickText(c.label, c.labelEn, isEn);
                     chosenVal = std::string(vb) + c.unit;
                     col = c.color;
                     break;
@@ -2895,12 +4419,35 @@ ThemeRenderer::ThemeRenderer() : impl_(new Impl()) {}
 ThemeRenderer::~ThemeRenderer() { delete impl_; }
 
 bool ThemeRenderer::loadThemeDir(const std::string &themeDir, std::string &errOut) {
+    return loadThemeDirWithConfig(themeDir, "", errOut);
+}
+
+bool ThemeRenderer::loadThemeDirWithConfig(const std::string &themeDir, const std::string &cfgPath, std::string &errOut) {
     impl_->themeDir = themeDir;
+    impl_->overrideCfgPath = cfgPath;
     impl_->frameCounter = 0;
     impl_->dampInit = false;
     impl_->lastTabBit = 0;
     impl_->lastGroupBit = 0;
-    return impl_->parseLayoutFile(themeDir, errOut, true);
+    impl_->lastLangEn = 2;
+    impl_->wasCharging = false;
+    return impl_->parseLayoutFile(themeDir, errOut, true, false);
+}
+
+bool ThemeRenderer::loadThemeDirFast(const std::string &themeDir, std::string &errOut) {
+    impl_->themeDir = themeDir;
+    impl_->overrideCfgPath.clear();
+    impl_->frameCounter = 0;
+    impl_->dampInit = false;
+    impl_->lastTabBit = 0;
+    impl_->lastGroupBit = 0;
+    impl_->lastLangEn = 2;
+    impl_->wasCharging = false;
+    return impl_->parseLayoutFile(themeDir, errOut, true, true);
+}
+
+void ThemeRenderer::finishDeferredPrewarm() {
+    impl_->finishDeferredPrewarm();
 }
 
 bool ThemeRenderer::isElfMode() const { return impl_->homeMode == "elf"; }
@@ -2910,7 +4457,12 @@ int  ThemeRenderer::schemaVersion() const { return impl_->schemaVer; }
 int  ThemeRenderer::canvasW() const { return kCanvasW; }
 int  ThemeRenderer::canvasH() const { return impl_->canvasH; }
 bool ThemeRenderer::wantsFps60() const { return impl_->fps60; }
-bool ThemeRenderer::isAnimating() const { return (!impl_->introDone && impl_->introEnabled) || impl_->railAnimating || impl_->dampPending; }
+bool ThemeRenderer::wantsChargingView() const { return impl_->chargingEnabled; }
+bool ThemeRenderer::wantsSysStats() const { return impl_->wantsSysStats; }
+bool ThemeRenderer::isChargingActive() const { return impl_->wasCharging; }
+bool ThemeRenderer::isIntroActive() const { return (!impl_->introDone && impl_->introEnabled); }
+bool ThemeRenderer::isCardAnimActive() const { return impl_->cardAnimActive; }
+bool ThemeRenderer::isAnimating() const { return (!impl_->introDone && impl_->introEnabled) || impl_->railAnimating || impl_->dampPending || impl_->wasCharging || impl_->cardAnimActive; }
 bool ThemeRenderer::wantsCustomTabBar() const { return impl_->customTabBar; }
 bool ThemeRenderer::wantsKeepOnTabs() const { return impl_->keepOnTabs; }
 uint32_t ThemeRenderer::statusLayerMask() const { return impl_->statusMask; }
@@ -2969,10 +4521,16 @@ static void mergeDirtyBoxes(std::vector<DirtyBox> &boxes)
                     const int y0 = std::min(boxes[i].y, boxes[j].y);
                     const int x1 = std::max(boxes[i].x + boxes[i].w, boxes[j].x + boxes[j].w);
                     const int y1 = std::max(boxes[i].y + boxes[i].h, boxes[j].y + boxes[j].h);
-                    boxes[i] = { x0, y0, x1 - x0, y1 - y0 };
-                    boxes.erase(boxes.begin() + static_cast<ptrdiff_t>(j));
-                    merged = true;
-                    break;
+                    const size_t uArea = static_cast<size_t>(x1 - x0) * static_cast<size_t>(y1 - y0);
+                    const size_t aArea = static_cast<size_t>(boxes[i].w) * static_cast<size_t>(boxes[i].h);
+                    const size_t bArea = static_cast<size_t>(boxes[j].w) * static_cast<size_t>(boxes[j].h);
+                    // Only merge if it doesn't blow up empty interior (e.g. giant ribbon + small tab card).
+                    if (uArea <= aArea + bArea + 4096u) {
+                        boxes[i] = { x0, y0, x1 - x0, y1 - y0 };
+                        boxes.erase(boxes.begin() + static_cast<ptrdiff_t>(j));
+                        merged = true;
+                        break;
+                    }
                 }
             }
         }
@@ -2987,17 +4545,94 @@ void ThemeRenderer::stepFrame(const hk_telem::Snapshot &snap, uint64_t nowMs, bo
     uint32_t *fb = impl_->targetFb();
     if (!fb) return;
 
+    // Dedicated in-system charging view (renders cleanly when parked & ChargeWidget or charging flag active).
+    // Throttle charging comet/pulse to ~10 FPS (100 ms) so ARMv7 CPU & DirectFB stay cool.
+    const bool wantCharge = impl_->chargingEnabled && (snap.charging || snap.home_charge_widget != 0u);
+    if (wantCharge) {
+        const uint8_t chgTabBit = tabNameToBit(hk_telem::homeTabName(snap.home_toolbar_state ? snap.home_toolbar_state : 12u));
+        const bool isFullNow = (std::max(0.0f, std::min(100.0f, snap.soc_pct)) >= 99.5f);
+        const int chgSocQ = static_cast<int>(std::lround(snap.soc_pct));
+        const int chgPwrQ = static_cast<int>(std::lround(snap.charge_power_w * 0.1f));
+        const bool isVboxChg = (impl_->chargingStyle == "vbox_grid");
+        const bool stateChangedChg = forceFull || !impl_->wasCharging ||
+                                     chgTabBit != impl_->lastChgTabBit ||
+                                     snap.home_lang_en != impl_->lastChgLang ||
+                                     (isFullNow ? 1u : 0u) != impl_->lastChgFull ||
+                                     (isVboxChg && !impl_->chgFullDrawn);
+        const bool needFullChg = !isVboxChg || stateChangedChg;
+        const bool chgMustDraw = stateChangedChg ||
+                                 chgSocQ != impl_->lastChgSoc ||
+                                 chgPwrQ != impl_->lastChgPwr ||
+                                 (nowMs >= impl_->lastChgMs + 95ULL);
+        impl_->wasCharging = true;
+        impl_->introDone = true;
+        impl_->railAnimating = false;
+        impl_->dampPending = false;
+        impl_->cardAnimActive = false;
+        if (!chgMustDraw) return;
+        impl_->lastChgMs = nowMs;
+        impl_->lastChgTabBit = chgTabBit;
+        impl_->lastChgLang = snap.home_lang_en;
+        impl_->lastChgFull = isFullNow ? 1u : 0u;
+        impl_->lastChgSoc = chgSocQ;
+        impl_->lastChgPwr = chgPwrQ;
+        impl_->renderChargingFrame(fb, snap, nowMs, needFullChg, &dirtyOut);
+        if (dirtyOut.empty()) dirtyOut.push_back({ 0, 0, kCanvasW, impl_->canvasH });
+        didRasterize = true;
+        ++impl_->frameCounter;
+        return;
+    }
+    const bool leftCharging = impl_->wasCharging;
+    impl_->wasCharging = false;
+    impl_->chgFullDrawn = false;
+    impl_->lastChgTabBit = 0;
+
     const std::string tabStr = hk_telem::homeTabName(snap.home_toolbar_state ? snap.home_toolbar_state : 12u);
     const uint8_t tabBit = tabNameToBit(tabStr);
     const uint8_t groupBit = static_cast<uint8_t>(1u << (snap.home_info_group % 3u));
+    const bool tabChanged = (impl_->lastTabBit != 0 && tabBit != impl_->lastTabBit);
     const bool ctxSwitched = (impl_->lastTabBit != 0 &&
                               (tabBit != impl_->lastTabBit || groupBit != impl_->lastGroupBit));
-    bool full = forceFull || ctxSwitched || (impl_->lastTabBit == 0);
+    const bool langChanged = (impl_->lastLangEn != 2 && snap.home_lang_en != impl_->lastLangEn);
+    impl_->lastLangEn = snap.home_lang_en;
+    bool full = forceFull || leftCharging || langChanged || (impl_->lastTabBit == 0);
+    if (langChanged) {
+        impl_->bakedTabBit = 0;
+        impl_->bakedGroupBit = 0;
+        impl_->cardAnimActive = false;
+    }
+    if (wantCharge || !impl_->introDone || tabBit == TB_HOME) {
+        impl_->cardAnimActive = false;
+    }
     impl_->lastTabBit = tabBit;
     impl_->lastGroupBit = groupBit;
 
-    // Bake cards, static labels, and widget backdrops into bgBuf565 once per (tab, group).
-    impl_->bakeContextBg(tabBit, groupBit);
+    // Partial-dirty bake on (tab, group) switches: re-bakes ONLY the changed region (0 extra RAM!).
+    bool partialBake = false;
+    DirtyBox bakeBox{ 0, 0, kCanvasW, impl_->canvasH };
+    impl_->bakeContextBg(tabBit, groupBit, snap.home_lang_en != 0u, partialBake, bakeBox);
+    if (ctxSwitched && !full && !partialBake) {
+        full = true;
+    }
+    // Lightweight card fade-in on non-Home tab switches (zero extra FB allocation)
+    if (impl_->tabTransitionMs > 0 && tabChanged && tabBit != TB_HOME && impl_->introDone && !wantCharge) {
+        DirtyBox cbox{ 0, 0, 0, 0 };
+        for (size_t i = 0; i < impl_->widgets.size(); ++i) {
+            const WidgetSpec &w = impl_->widgets[i];
+            if (!isWidgetActive(w, tabBit, groupBit)) continue;
+            if (w.tabMask != TB_ALL && (w.tabMask & TB_HOME) == 0u && w.type != WT_TabRail) {
+                cbox = Impl::unionBox(cbox, widgetBBox(w, impl_->canvasH));
+            }
+        }
+        if (cbox.w > 0 && cbox.h > 0) {
+            impl_->cardAnimActive = true;
+            impl_->cardAnimStartMs = nowMs;
+            impl_->cardAnimTabBit = tabBit;
+            impl_->cardAnimBox = cbox;
+        } else {
+            impl_->cardAnimActive = false;
+        }
+    }
     impl_->railAnimating = false;
     impl_->dampPending = false;
 
@@ -3075,8 +4710,14 @@ void ThemeRenderer::stepFrame(const hk_telem::Snapshot &snap, uint64_t nowMs, bo
                     const uint16_t *b0 = baseP + y * kCanvasW;
                     const uint16_t *c0 = ctxP + y * kCanvasW;
                     for (int x = 0; x < kCanvasW; ++x) {
-                        const uint8_t a = (x < 78 && y >= 100 && y < 530) ? aRail : rowA;
-                        drow[x] = blendRgb565(b0[x], c0[x], a);
+                        const uint16_t p0 = b0[x];
+                        const uint16_t p1 = c0[x];
+                        if (p0 == p1) {
+                            drow[x] = rgb565ToArgb(p0);
+                        } else {
+                            const uint8_t a = (x < 78 && y >= 100 && y < 530) ? aRail : rowA;
+                            drow[x] = blendRgb565(p0, p1, a);
+                        }
                     }
                 }
                 const float sweepF = (t < 0.44f)
@@ -3157,16 +4798,39 @@ void ThemeRenderer::stepFrame(const hk_telem::Snapshot &snap, uint64_t nowMs, bo
     //  - Overlapping dynamic widgets: probe signatures first, merge dirty rects, then
     //    restore bg + composite intersecting widgets strictly clipped to each dirty rect
     //    in exact z-order (zero holes, zero sibling wipeout!).
+    // On partial tab/group switch: restore & re-composite ONLY `bakeBox`, avoiding 2.46 MB full blits.
+    // Widgets that only partially intersect `bakeBox` (e.g. power_ribbon) keep their cached signature
+    // and are re-drawn strictly clipped to `bakeBox` in the loop below without triggering a full redraw.
     std::vector<DirtyBox> overlapDirty;
+    std::vector<DirtyBox> probeBoxes(impl_->widgets.size(), DirtyBox{0, 0, 0, 0});
+    if (ctxSwitched && partialBake && bakeBox.w > 0 && bakeBox.h > 0) {
+        overlapDirty.push_back(bakeBox);
+        for (size_t i = 0; i < impl_->widgets.size(); ++i) {
+            WidgetSpec &w = impl_->widgets[i];
+            if (!isWidgetActive(w, tabBit, groupBit) || w.staticBaked) {
+                w.lastSig.clear();
+                w.hasPrevRibbon = false;
+                continue;
+            }
+            if (rectFullyCovers(bakeBox, widgetBBox(w, impl_->canvasH))) {
+                w.lastSig.clear();
+                w.hasPrevRibbon = false;
+            }
+        }
+    }
     for (size_t i = 0; i < impl_->widgets.size(); ++i) {
         WidgetSpec &w = impl_->widgets[i];
         if (!isWidgetActive(w, tabBit, groupBit) || w.staticBaked) continue;
         bool changed = false;
         DirtyBox box{0, 0, 0, 0};
-        if (i < impl_->ctxHasOverlap.size() && impl_->ctxHasOverlap[i]) {
+        if ((i < impl_->ctxHasOverlap.size() && impl_->ctxHasOverlap[i]) ||
+            (ctxSwitched && partialBake && rectsIntersect(widgetBBox(w, impl_->canvasH), bakeBox))) {
             impl_->renderWidget(w, snap, damped, /*force=*/false, /*eraseBg=*/false,
                                 /*probeOnly=*/true, /*commitSig=*/false, changed, box);
-            if (changed && box.w > 0 && box.h > 0) overlapDirty.push_back(box);
+            if (changed && box.w > 0 && box.h > 0) {
+                probeBoxes[i] = box;
+                overlapDirty.push_back(box);
+            }
         } else {
             impl_->renderWidget(w, snap, damped, /*force=*/false, /*eraseBg=*/true,
                                 /*probeOnly=*/false, /*commitSig=*/true, changed, box);
@@ -3190,11 +4854,68 @@ void ThemeRenderer::stepFrame(const hk_telem::Snapshot &snap, uint64_t nowMs, bo
                 if (!rectsIntersect(wb, d)) continue;
                 bool dummy = false;
                 DirtyBox dbox{0, 0, 0, 0};
-                const bool fullCov = rectFullyCovers(d, wb);
+                const bool fullCov = rectFullyCovers(d, wb) ||
+                                     (probeBoxes[i].w > 0 && rectFullyCovers(d, probeBoxes[i]));
                 impl_->renderWidget(w, snap, damped, /*force=*/true, /*eraseBg=*/false,
                                     /*probeOnly=*/false, /*commitSig=*/fullCov, dummy, dbox);
             }
             dirtyOut.push_back(d);
+            didRasterize = true;
+        }
+    }
+
+    // Lightweight card ease-out fade strictly scoped to cardAnimBox (0 extra FB allocation!)
+    if (impl_->cardAnimActive) {
+        const float dur = static_cast<float>(std::max(1, impl_->tabTransitionMs));
+        const float t = (nowMs >= impl_->cardAnimStartMs)
+                      ? (static_cast<float>(nowMs - impl_->cardAnimStartMs) / dur)
+                      : 0.0f;
+        const DirtyBox &cb = impl_->cardAnimBox;
+        if (t >= 1.0f || impl_->cardAnimTabBit != tabBit || cb.w <= 0 || cb.h <= 0) {
+            impl_->cardAnimActive = false;
+            if (cb.w > 0 && cb.h > 0) {
+                ScopedClip cclip(cb.x, cb.y, cb.x + cb.w, cb.y + cb.h);
+                restoreBgRect(fb, impl_->bgBuf565.data(), impl_->canvasH, cb);
+                for (size_t i = 0; i < impl_->widgets.size(); ++i) {
+                    WidgetSpec &w = impl_->widgets[i];
+                    if (!isWidgetActive(w, tabBit, groupBit) || w.staticBaked) continue;
+                    const DirtyBox wb = widgetBBox(w, impl_->canvasH);
+                    if (!rectsIntersect(wb, cb)) continue;
+                    bool dummy = false;
+                    DirtyBox dbox{0, 0, 0, 0};
+                    impl_->renderWidget(w, snap, damped, /*force=*/true, /*eraseBg=*/false,
+                                        /*probeOnly=*/false, /*commitSig=*/rectFullyCovers(cb, wb), dummy, dbox, 255u);
+                }
+                dirtyOut.push_back(cb);
+                didRasterize = true;
+            }
+        } else {
+            const uint8_t cardA = static_cast<uint8_t>(std::lround((0.35f + 0.65f * easeOutCubic(t)) * 255.0f));
+            ScopedClip cclip(cb.x, cb.y, cb.x + cb.w, cb.y + cb.h);
+            const uint16_t *baseP = impl_->baseBg565.data();
+            const uint16_t *ctxP  = impl_->bgBuf565.data();
+            for (int y = cb.y; y < cb.y + cb.h; ++y) {
+                uint32_t *drow = fb + static_cast<size_t>(y) * kCanvasW;
+                const uint16_t *b0 = baseP + static_cast<size_t>(y) * kCanvasW;
+                const uint16_t *c0 = ctxP + static_cast<size_t>(y) * kCanvasW;
+                for (int x = cb.x; x < cb.x + cb.w; ++x) {
+                    const uint16_t p0 = b0[x];
+                    const uint16_t p1 = c0[x];
+                    drow[x] = (p0 == p1) ? rgb565ToArgb(p0) : blendRgb565(p0, p1, cardA);
+                }
+            }
+            for (size_t i = 0; i < impl_->widgets.size(); ++i) {
+                WidgetSpec &w = impl_->widgets[i];
+                if (!isWidgetActive(w, tabBit, groupBit) || w.staticBaked) continue;
+                const DirtyBox wb = widgetBBox(w, impl_->canvasH);
+                if (!rectsIntersect(wb, cb)) continue;
+                const bool isTabCardWidget = (w.tabMask != TB_ALL && (w.tabMask & TB_HOME) == 0u && w.type != WT_TabRail);
+                bool dummy = false;
+                DirtyBox dbox{0, 0, 0, 0};
+                impl_->renderWidget(w, snap, damped, /*force=*/true, /*eraseBg=*/false,
+                                    /*probeOnly=*/false, /*commitSig=*/false, dummy, dbox, isTabCardWidget ? cardA : 255u);
+            }
+            dirtyOut.push_back(cb);
             didRasterize = true;
         }
     }
@@ -3279,23 +5000,30 @@ static void publishBridgeStock(HkBridgeShm *shm)
 static bool writeAtomicFbInitialDouble(const char *fbPath, int cw, int ch, const uint32_t *pixels, uint32_t frame)
 {
     std::string tmpPath = std::string(fbPath) + ".tmp";
-    const int fd = ::open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    const int fd = ::open(tmpPath.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return false;
-    uint32_t hdr[4] = { kFbMagic, static_cast<uint32_t>(cw), static_cast<uint32_t>(ch), frame };
     const size_t slotBytes = static_cast<size_t>(cw) * static_cast<size_t>(ch) * 4u;
-    bool ok = (::write(fd, hdr, sizeof(hdr)) == static_cast<ssize_t>(sizeof(hdr)));
-    // Write both slot 0 and slot 1 with identical initial pixels so both ping-pong buffers start in sync.
-    for (int slot = 0; ok && slot < 2; ++slot) {
-        size_t off = 0;
-        const uint8_t *src = reinterpret_cast<const uint8_t *>(pixels);
-        while (ok && off < slotBytes) {
-            const ssize_t w = ::write(fd, src + off, slotBytes - off);
-            if (w <= 0) { if (w < 0 && errno == EINTR) continue; ok = false; break; }
-            off += static_cast<size_t>(w);
-        }
+    const size_t totalBytes = 16u + slotBytes * 2u;
+    if (::ftruncate(fd, static_cast<off_t>(totalBytes)) != 0) {
+        ::close(fd);
+        ::unlink(tmpPath.c_str());
+        return false;
     }
+    void *m = ::mmap(nullptr, totalBytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     ::close(fd);
-    if (!ok) { ::unlink(tmpPath.c_str()); return false; }
+    if (m == MAP_FAILED) {
+        ::unlink(tmpPath.c_str());
+        return false;
+    }
+    uint32_t *hdr = static_cast<uint32_t *>(m);
+    hdr[0] = kFbMagic;
+    hdr[1] = static_cast<uint32_t>(cw);
+    hdr[2] = static_cast<uint32_t>(ch);
+    hdr[3] = frame;
+    // Populate slot 0 only before atomic rename (cuts synchronous boot write in half);
+    // slot 1 is mirrored right after publishing HK_TFLAG_READY while active_slot remains 0.
+    std::memcpy(static_cast<uint8_t *>(m) + 16, pixels, slotBytes);
+    ::munmap(m, totalBytes);
     if (::rename(tmpPath.c_str(), fbPath) != 0) { ::unlink(tmpPath.c_str()); return false; }
     return true;
 }
@@ -3389,21 +5117,25 @@ extern "C" int hk_theme_main(int argc, char **argv)
         return 2;
     }
 
-    ::setpriority(PRIO_PROCESS, 0, 2);
+    // Temporarily run at nice 0 until frame 1 & startup intro finish, then relax to nice +2.
+    ::setpriority(PRIO_PROCESS, 0, 0);
+    bool droppedNice = false;
     hk_theme::installNoRestartSig(SIGTERM, hk_theme::themeSigHandler);
     hk_theme::installNoRestartSig(SIGINT,  hk_theme::themeSigHandler);
     hk_theme::installNoRestartSig(SIGHUP,  hk_theme::themeSigHandler);
     hk_theme::installNoRestartSig(SIGUSR1, hk_theme::themeSigHandler);
     std::signal(SIGPIPE, SIG_IGN);
 
+    const uint64_t tBoot0 = hk_monotonic_ms();
     hk_theme::ThemeRenderer renderer;
     std::string err;
-    if (!renderer.loadThemeDir(themeDir, err)) {
+    if (!renderer.loadThemeDirFast(themeDir, err)) {
         char buf[320];
         std::snprintf(buf, sizeof(buf), "[HK-THEME] load failed (%s): %s", themeDir, err.c_str());
         hk_theme::themeLogConsole(buf);
         return 3;
     }
+    const uint64_t tLoad = hk_monotonic_ms();
 
     if (renderer.isElfMode()) {
         const std::string execPath = renderer.elfExecPath();
@@ -3432,6 +5164,7 @@ extern "C" int hk_theme_main(int argc, char **argv)
     bool didRaster = false;
     (void)telem.poll(snap, hk_monotonic_ms());
     renderer.stepFrame(snap, hk_monotonic_ms(), true, didRaster, dirty);
+    const uint64_t tFrame1 = hk_monotonic_ms();
 
     const int cw = renderer.canvasW();
     const int ch = renderer.canvasH();
@@ -3439,6 +5172,7 @@ extern "C" int hk_theme_main(int argc, char **argv)
         hk_theme::themeLogConsole("[HK-THEME] failed to publish initial fb");
         return 4;
     }
+    const uint64_t tFb = hk_monotonic_ms();
 
     const size_t slotBytes = static_cast<size_t>(cw) * static_cast<size_t>(ch) * 4u;
     const size_t fbBytes = 16u + slotBytes * 2u;
@@ -3484,24 +5218,107 @@ extern "C" int hk_theme_main(int argc, char **argv)
                                (renderer.wantsFps60() ? HK_TFLAG_FPS60 : 0u) |
                                (renderer.wantsCustomTabBar() ? HK_TFLAG_CUSTOM_TAB_BAR : 0u) |
                                ((ch == hk_theme::kMaxCanvasH) ? HK_TFLAG_FULLSCREEN_600 : 0u) |
-                               (renderer.wantsKeepOnTabs() ? HK_TFLAG_KEEP_ON_TABS : 0u);
-    const uint32_t activeMs  = renderer.wantsFps60() ? 16u : 33u;
+                               (renderer.wantsKeepOnTabs() ? HK_TFLAG_KEEP_ON_TABS : 0u) |
+                               (renderer.wantsChargingView() ? HK_TFLAG_HAS_CHARGING : 0u);
+    const uint32_t activeMs  = renderer.wantsFps60() ? 33u : 50u;
     hk_theme::publishBridgeTheme(bridge, renderer, baseFlags, activeMs);
     {
-        char msg[320];
+        char msg[384];
         std::snprintf(msg, sizeof(msg),
-            "[HK-THEME] ready id=%s pid=%d ft=%s font=%s png=%s canvas=%dx%d mask=0x%x keep_tabs=%d dblbuf=1 fps60=%d",
+            "[HK-THEME] ready id=%s pid=%d ft=%s font=%s png=%s canvas=%dx%d mask=0x%x keep_tabs=%d dblbuf=1 boot_ms=(load=%llu f1=%llu fb=%llu total=%llu)",
             renderer.themeId().c_str(), static_cast<int>(::getpid()),
             renderer.freetypeLoaded() ? "ok" : "fallback",
             renderer.loadedFontPath().empty() ? "builtin" : renderer.loadedFontPath().c_str(),
             renderer.pngLoaded() ? "ok" : "none",
             cw, ch, renderer.statusLayerMask(), renderer.wantsKeepOnTabs() ? 1 : 0,
-            renderer.wantsFps60() ? 1 : 0);
+            static_cast<unsigned long long>(tLoad - tBoot0),
+            static_cast<unsigned long long>(tFrame1 - tLoad),
+            static_cast<unsigned long long>(tFb - tFrame1),
+            static_cast<unsigned long long>(tFb - tBoot0));
         hk_theme::themeLogConsole(msg);
+    }
+
+    // Mirror slot 1 and finish deferred non-Home PNG + CJK/charging glyph prewarm AFTER frame 1 is live.
+    if (slots[0] && slots[1]) {
+        std::memcpy(slots[1], slots[0], slotBytes);
+    }
+    const uint64_t tPre0 = hk_monotonic_ms();
+    renderer.finishDeferredPrewarm();
+#ifdef __GLIBC__
+    ::malloc_trim(0);
+#endif
+    {
+        char pmsg[128];
+        std::snprintf(pmsg, sizeof(pmsg), "[HK-THEME] deferred_prewarm=%llums",
+                      static_cast<unsigned long long>(hk_monotonic_ms() - tPre0));
+        hk_theme::themeLogConsole(pmsg);
+    }
+    if (!renderer.isIntroActive() && !droppedNice) {
+        ::setpriority(PRIO_PROCESS, 0, 2);
+        droppedNice = true;
     }
 
     int idleTicks = 0;
     uint64_t nextTickMs = hk_monotonic_ms();
+    // Ultra-lightweight 0.5 Hz /proc system monitor (only active when theme binds "sys.*")
+    const bool useSysStats = renderer.wantsSysStats();
+    uint64_t lastSysMs = 0;
+#ifdef __linux__
+    uint64_t prevCpuTot = 0, prevCpuIdle = 0;
+#endif
+    uint8_t sysValid = 0u;
+    float sysCpu = 0.0f, sysMem = 0.0f, sysRss = 0.0f;
+    auto sampleSysStats = [&](uint64_t now) {
+        if (!useSysStats) return;
+        if (lastSysMs != 0 && now < lastSysMs + 2000ULL) return;
+        lastSysMs = now;
+#ifdef __linux__
+        FILE *fs = std::fopen("/proc/stat", "r");
+        if (fs) {
+            unsigned long long u=0, n=0, sy=0, id=0, io=0, ir=0, so=0;
+            if (std::fscanf(fs, "cpu %llu %llu %llu %llu %llu %llu %llu", &u, &n, &sy, &id, &io, &ir, &so) >= 4) {
+                const uint64_t idle = static_cast<uint64_t>(id + io);
+                const uint64_t tot  = static_cast<uint64_t>(u + n + sy + id + io + ir + so);
+                if (prevCpuTot > 0 && tot > prevCpuTot) {
+                    const double dt = static_cast<double>(tot - prevCpuTot);
+                    const double di = static_cast<double>(idle >= prevCpuIdle ? idle - prevCpuIdle : 0);
+                    sysCpu = static_cast<float>(std::max(0.0, std::min(100.0, (dt - di) * 100.0 / dt)));
+                    sysValid = 1u;
+                }
+                prevCpuTot = tot;
+                prevCpuIdle = idle;
+            }
+            std::fclose(fs);
+        }
+        FILE *fm = std::fopen("/proc/meminfo", "r");
+        if (fm) {
+            char line[128];
+            unsigned long long mTot = 0, mAvail = 0, mFree = 0, mBuf = 0, mCache = 0;
+            while (std::fgets(line, sizeof(line), fm)) {
+                if (std::sscanf(line, "MemTotal: %llu kB", &mTot) == 1) continue;
+                if (std::sscanf(line, "MemAvailable: %llu kB", &mAvail) == 1) continue;
+                if (std::sscanf(line, "MemFree: %llu kB", &mFree) == 1) continue;
+                if (std::sscanf(line, "Buffers: %llu kB", &mBuf) == 1) continue;
+                if (std::sscanf(line, "Cached: %llu kB", &mCache) == 1) continue;
+            }
+            std::fclose(fm);
+            if (mTot > 0) {
+                const unsigned long long avail = (mAvail > 0) ? mAvail : std::min(mTot, mFree + mBuf + mCache);
+                sysMem = static_cast<float>(std::max(0.0, std::min(100.0, static_cast<double>(mTot - avail) * 100.0 / static_cast<double>(mTot))));
+                sysValid = 1u;
+            }
+        }
+        FILE *fp = std::fopen("/proc/self/statm", "r");
+        if (fp) {
+            unsigned long vsize = 0, rssPages = 0;
+            if (std::fscanf(fp, "%lu %lu", &vsize, &rssPages) == 2) {
+                const long pg = ::sysconf(_SC_PAGESIZE);
+                if (pg > 0) sysRss = static_cast<float>(static_cast<double>(rssPages) * static_cast<double>(pg) / (1024.0 * 1024.0));
+            }
+            std::fclose(fp);
+        }
+#endif
+    };
     while (!hk_theme::g_themeStop) {
         if (hk_theme::g_themeSuspend) {
             hk_theme::publishBridgeTheme(bridge, renderer, baseFlags | HK_TFLAG_SUSPENDED, 100u);
@@ -3518,6 +5335,11 @@ extern "C" int hk_theme_main(int argc, char **argv)
         const uint64_t nowMs = hk_monotonic_ms();
         if (bridge) bridge->theme_heartbeat_ms = nowMs;
         (void)telem.poll(snap, nowMs);
+        sampleSysStats(nowMs);
+        snap.sys_valid = sysValid;
+        snap.sys_cpu_pct = sysCpu;
+        snap.sys_mem_pct = sysMem;
+        snap.sys_rss_mb = sysRss;
         const bool forceFull = (hk_theme::g_themeWake != 0);
         hk_theme::g_themeWake = 0;
 
@@ -3575,9 +5397,18 @@ extern "C" int hk_theme_main(int argc, char **argv)
             ++idleTicks;
         }
 
-        // True monotonic deadline pacing (16.67ms / 60 Hz during active/intro motion, 100ms idle)
-        const bool animating = renderer.isAnimating();
-        const uint32_t targetMs = animating ? 16u : ((idleTicks >= 10) ? 100u : activeMs);
+        // True monotonic deadline pacing tuned for ARMv7 Cortex-A7 software rendering:
+        //  - 100ms (10 FPS) for charging animations & stationary idle
+        //  - 33ms  (30 FPS) for intro, card fade, rail slides & active riding damping
+        const bool introAnim = renderer.isIntroActive();
+        const bool chgAnim   = renderer.isChargingActive();
+        const bool cardAnim  = renderer.isCardAnimActive();
+        const bool fastAnim  = renderer.isAnimating() && !introAnim && !chgAnim && !cardAnim;
+        if (!introAnim && !droppedNice) {
+            ::setpriority(PRIO_PROCESS, 0, 2);
+            droppedNice = true;
+        }
+        const uint32_t targetMs = chgAnim ? 100u : ((fastAnim || introAnim || cardAnim) ? 33u : ((idleTicks >= 6) ? 100u : activeMs));
         hk_theme::publishBridgeTheme(bridge, renderer, baseFlags, targetMs);
         const uint64_t afterMs = hk_monotonic_ms();
         nextTickMs += targetMs;

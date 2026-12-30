@@ -116,6 +116,7 @@ struct HkVehicleShm {
     int32_t imu_raw[6];
     uint16_t pos_angle_raw;
     uint16_t charge_guard_hits;
+    int32_t  raw_trip2[6];     /* +0xf8, 24B (MCUCOMModule::mcucom_get_TripInfo_2: [0]=dist 0.1km, [2]=avg 0.1Wh/km, [4]=hr, [5]=min) */
 };
 
 static inline bool hk_vehicle_read_snapshot(const HkVehicleShm *shm, HkVehicleShm *out)

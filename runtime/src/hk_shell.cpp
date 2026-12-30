@@ -56,7 +56,7 @@
 
 namespace {
 
-const char *kRuntimeVersion = "0.11.7";
+const char *kRuntimeVersion = "0.11.13";
 constexpr int kExitZeeLinkNoFrame = -1000;
 
 static const char *kAppAudioPlayer = "/usr/local/bin/audioplayer";
@@ -112,7 +112,8 @@ enum {
 enum FocusZone {
     ZoneCategory = 0,
     ZoneList = 1,
-    ZoneManage = 2
+    ZoneManage = 2,
+    ZoneThemeConfig = 3
 };
 
 enum ManageActionKind {
@@ -126,13 +127,28 @@ enum ManageActionKind {
     ActApplyThemeAll = 7,
     ActApplyThemeHome = 8,
     ActUninstallTheme = 9,
-    ActRestoreStock = 10
+    ActRestoreStock = 10,
+    ActCustomizeTheme = 11
+};
+
+struct ThemeCfgOption {
+    QString value;
+    QString label;
+};
+
+struct ThemeCfgItem {
+    QString key;
+    QString label;
+    QString type; // "enum" | "bool"
+    QString curValue;
+    QString defaultValue;
+    QList<ThemeCfgOption> options;
 };
 
 struct ThemeItem {
     QString id, name, version, description, dir;
-    bool hasHome, hasWall, hasBoot, hasShut;
-    ThemeItem() : hasHome(false), hasWall(false), hasBoot(false), hasShut(false) {}
+    bool hasHome, hasWall, hasBoot, hasShut, hasSettings;
+    ThemeItem() : hasHome(false), hasWall(false), hasBoot(false), hasShut(false), hasSettings(false) {}
 };
 
 struct ManageOption {
@@ -1023,6 +1039,10 @@ private:
                 return true;
             }
         }
+        if (zone_ == ZoneThemeConfig) {
+            handleThemeConfigKey(ch);
+            return true;
+        }
         if (ch == 'B' || ch == '<') {
             if (zone_ == ZoneManage) {
                 zone_ = ZoneList;
@@ -1528,6 +1548,8 @@ private:
             glass_.paintSurfaceCard(p, QRect(624, 0, 388, 456), 24.0);
             if (zone_ == ZoneManage) {
                 paintManageCard(p, titleFont, midFont, bodyFont, hintFont, sakura);
+            } else if (zone_ == ZoneThemeConfig) {
+                paintThemeConfigCard(p, titleFont, midFont, bodyFont, hintFont, sakura);
             } else if (isThemes) {
                 paintThemeDetailCard(p, titleFont, bodyFont, hintFont, sakura);
             } else {
@@ -1798,6 +1820,7 @@ private:
             if (th.hasWall) mods << QString::fromUtf8("壁纸");
             if (th.hasBoot) mods << QString::fromUtf8("开机动画");
             if (th.hasShut) mods << QString::fromUtf8("关机动画");
+            if (th.hasSettings) mods << QString::fromUtf8("自定义");
             p.setFont(hintFont);
             p.setPen(QColor(138, 218, 192));
             p.drawText(QRect(kCardX + 20, 310, kCardW - 40, 24), Qt::AlignHCenter | Qt::AlignVCenter,
@@ -2073,6 +2096,8 @@ private:
             t.hasWall = o.value(QLatin1String("has_wallpaper")).toBool();
             t.hasBoot = o.value(QLatin1String("has_boot_anim")).toBool();
             t.hasShut = o.value(QLatin1String("has_shutdown_anim")).toBool();
+            t.hasSettings = o.value(QLatin1String("has_settings")).toBool() ||
+                            QFile::exists(t.dir + QLatin1String("/home/settings.json"));
             if (!t.id.isEmpty() && !t.dir.isEmpty()) themes_.append(t);
         }
     }
@@ -2365,8 +2390,12 @@ private:
                 manageActions_.append(ManageOption(ActRestoreStock, QString::fromUtf8("恢复原厂默认主题")));
                 manageActions_.append(ManageOption(ActCancel, QString::fromUtf8("取消返回")));
             } else if (row_ - 1 >= 0 && row_ - 1 < themes_.size()) {
+                const ThemeItem &th = themes_.at(row_ - 1);
                 manageActions_.append(ManageOption(ActApplyThemeAll, QString::fromUtf8("应用全部主题模块")));
                 manageActions_.append(ManageOption(ActApplyThemeHome, QString::fromUtf8("仅应用主页与壁纸")));
+                if (th.hasSettings) {
+                    manageActions_.append(ManageOption(ActCustomizeTheme, QString::fromUtf8("自定义主题设置")));
+                }
                 manageActions_.append(ManageOption(ActUninstallTheme, QString::fromUtf8("卸载此主题包"), true));
                 manageActions_.append(ManageOption(ActCancel, QString::fromUtf8("取消返回")));
             }
@@ -2436,7 +2465,11 @@ private:
         if (act == ActRestoreStock) applyThemeSelection(0, true);
         else if (act == ActApplyThemeAll) applyThemeSelection(row_, true);
         else if (act == ActApplyThemeHome) applyThemeSelection(row_, false);
-        else if (act == ActUninstallTheme) {
+        else if (act == ActCustomizeTheme) {
+            if (row_ - 1 >= 0 && row_ - 1 < themes_.size()) {
+                openThemeConfig(themes_.at(row_ - 1));
+            }
+        } else if (act == ActUninstallTheme) {
             if (row_ - 1 >= 0 && row_ - 1 < themes_.size()) {
                 startInstallerAsync(QString::fromLatin1("--uninstall-theme"),
                                     themes_[row_ - 1].id, themes_[row_ - 1].name);
@@ -2724,8 +2757,240 @@ private:
     FocusZone zone_ = ZoneCategory;
     QStringList catIds_, catNames_;
     QList<AppItem> apps_;
+    QString themeCfgPathFor(const QString &themeId) const
+    {
+        return QString::fromLatin1(kHaruKazeRoot) + QLatin1String("/theme_cfg/") + themeId + QLatin1String(".json");
+    }
+
+    void openThemeConfig(const ThemeItem &th)
+    {
+        themeCfgItems_.clear();
+        themeCfgThemeId_ = th.id;
+        themeCfgThemeName_ = th.name;
+        themeCfgTitle_ = QString::fromUtf8("自定义 · %1").arg(th.name);
+        themeCfgIdx_ = 0;
+        themeCfgDirty_ = false;
+
+        QFile sf(th.dir + QLatin1String("/home/settings.json"));
+        if (!sf.open(QIODevice::ReadOnly)) {
+            noticeOk_ = false;
+            notice_ = QString::fromUtf8("此主题暂无自定义配置项");
+            return;
+        }
+        QJsonParseError err;
+        const QJsonDocument sdoc = QJsonDocument::fromJson(sf.readAll(), &err);
+        if (err.error != QJsonParseError::NoError || !sdoc.isObject()) {
+            noticeOk_ = false;
+            notice_ = QString::fromUtf8("主题自定义配置解析失败");
+            return;
+        }
+        const QJsonObject root = sdoc.object();
+        const QString customTitle = root.value(QLatin1String("title")).toString().trimmed();
+        if (!customTitle.isEmpty()) themeCfgTitle_ = customTitle + QString::fromUtf8(" · ") + th.name;
+
+        QJsonObject userObj;
+        QFile uf(themeCfgPathFor(th.id));
+        if (uf.open(QIODevice::ReadOnly)) {
+            const QJsonDocument udoc = QJsonDocument::fromJson(uf.readAll());
+            if (udoc.isObject()) userObj = udoc.object();
+        }
+
+        const QJsonArray arr = root.value(QLatin1String("items")).toArray();
+        for (int i = 0; i < arr.size(); ++i) {
+            const QJsonObject o = arr.at(i).toObject();
+            ThemeCfgItem it;
+            it.key = o.value(QLatin1String("key")).toString().trimmed();
+            it.label = o.value(QLatin1String("label")).toString().trimmed();
+            it.type = o.value(QLatin1String("type")).toString(QLatin1String("enum"));
+            if (it.key.isEmpty() || it.label.isEmpty()) continue;
+            if (it.type == QLatin1String("bool")) {
+                const bool def = o.value(QLatin1String("default")).toBool(true);
+                it.defaultValue = def ? QLatin1String("true") : QLatin1String("false");
+                const bool cur = userObj.contains(it.key) ? userObj.value(it.key).toBool(def) : def;
+                it.curValue = cur ? QLatin1String("true") : QLatin1String("false");
+            } else {
+                it.defaultValue = o.value(QLatin1String("default")).toString();
+                it.curValue = userObj.contains(it.key) ? userObj.value(it.key).toString(it.defaultValue) : it.defaultValue;
+                const QJsonArray opts = o.value(QLatin1String("options")).toArray();
+                for (int j = 0; j < opts.size(); ++j) {
+                    const QJsonObject oo = opts.at(j).toObject();
+                    ThemeCfgOption opt;
+                    opt.value = oo.value(QLatin1String("value")).toString();
+                    opt.label = oo.value(QLatin1String("label")).toString(opt.value);
+                    if (!opt.value.isEmpty()) it.options.append(opt);
+                }
+                if (it.options.isEmpty()) continue;
+                if (it.defaultValue.isEmpty()) it.defaultValue = it.options.first().value;
+                bool matched = false;
+                for (int j = 0; j < it.options.size(); ++j) {
+                    if (it.options.at(j).value == it.curValue) { matched = true; break; }
+                }
+                if (!matched) it.curValue = it.defaultValue;
+            }
+            themeCfgItems_.append(it);
+        }
+        if (themeCfgItems_.isEmpty()) {
+            noticeOk_ = false;
+            notice_ = QString::fromUtf8("此主题暂无可用自定义选项");
+            return;
+        }
+        zone_ = ZoneThemeConfig;
+    }
+
+    void saveThemeConfigAndReload()
+    {
+        if (themeCfgThemeId_.isEmpty()) return;
+        const QString root = QString::fromLatin1(kHaruKazeRoot);
+        const QString cfgDir = root + QLatin1String("/theme_cfg");
+        QDir().mkpath(cfgDir);
+        QJsonObject obj;
+        for (int i = 0; i < themeCfgItems_.size(); ++i) {
+            const ThemeCfgItem &it = themeCfgItems_.at(i);
+            if (it.type == QLatin1String("bool")) {
+                obj.insert(it.key, it.curValue == QLatin1String("true"));
+            } else {
+                obj.insert(it.key, it.curValue);
+            }
+        }
+        const QString tmp = root + QLatin1String("/.tc.tmp");
+        const QString dst = themeCfgPathFor(themeCfgThemeId_);
+        QFile f(tmp);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+            f.write("\n", 1);
+            f.close();
+            ::rename(tmp.toUtf8().constData(), dst.toUtf8().constData());
+        }
+        if (activeThemeId_ == themeCfgThemeId_) {
+            const int cfd = ::open(HK_CTL_FIFO_PATH, O_WRONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+            if (cfd >= 0) { const char cmd = 'C'; if (::write(cfd, &cmd, 1) < 0) {} ::close(cfd); }
+        }
+        noticeOk_ = true;
+        noticeIsWarn_ = false;
+        notice_ = (activeThemeId_ == themeCfgThemeId_)
+            ? QString::fromUtf8("已保存并即时应用：%1").arg(themeCfgThemeName_)
+            : QString::fromUtf8("已保存主题设置：%1").arg(themeCfgThemeName_);
+    }
+
+    void handleThemeConfigKey(char ch)
+    {
+        const int totalRows = themeCfgItems_.size() + 1; // +1 = 恢复本主题默认
+        if (totalRows <= 1) { zone_ = ZoneList; return; }
+        if (ch == 'U') {
+            themeCfgIdx_ = (themeCfgIdx_ + totalRows - 1) % totalRows;
+            return;
+        }
+        if (ch == 'D') {
+            themeCfgIdx_ = (themeCfgIdx_ + 1) % totalRows;
+            return;
+        }
+        if (ch == 'B') {
+            if (themeCfgDirty_) saveThemeConfigAndReload();
+            zone_ = ZoneList;
+            return;
+        }
+        const int dir = (ch == '<') ? -1 : ((ch == '>' || ch == 'S' || ch == 'L') ? +1 : 0);
+        if (dir == 0) return;
+
+        if (themeCfgIdx_ == themeCfgItems_.size()) {
+            if (ch == 'S' || ch == 'L' || ch == '>') {
+                for (int i = 0; i < themeCfgItems_.size(); ++i) {
+                    themeCfgItems_[i].curValue = themeCfgItems_[i].defaultValue;
+                }
+                themeCfgDirty_ = true;
+                noticeOk_ = true;
+                notice_ = QString::fromUtf8("已重置为默认，按 BACK 保存");
+            }
+            return;
+        }
+        ThemeCfgItem &it = themeCfgItems_[themeCfgIdx_];
+        if (it.type == QLatin1String("bool")) {
+            it.curValue = (it.curValue == QLatin1String("true")) ? QLatin1String("false") : QLatin1String("true");
+            themeCfgDirty_ = true;
+        } else if (!it.options.isEmpty()) {
+            int cur = 0;
+            for (int j = 0; j < it.options.size(); ++j) {
+                if (it.options.at(j).value == it.curValue) { cur = j; break; }
+            }
+            cur = (cur + it.options.size() + dir) % it.options.size();
+            it.curValue = it.options.at(cur).value;
+            themeCfgDirty_ = true;
+        }
+    }
+
+    QString themeCfgDisplayValue(const ThemeCfgItem &it) const
+    {
+        if (it.type == QLatin1String("bool")) {
+            return (it.curValue == QLatin1String("true")) ? QString::fromUtf8("开启") : QString::fromUtf8("关闭");
+        }
+        for (int j = 0; j < it.options.size(); ++j) {
+            if (it.options.at(j).value == it.curValue) return it.options.at(j).label;
+        }
+        return it.curValue;
+    }
+
+    void paintThemeConfigCard(QPainter &p, const QFont &titleFont, const QFont &midFont,
+                              const QFont &bodyFont, const QFont &hintFont, const QColor &sakura)
+    {
+        Q_UNUSED(titleFont);
+        p.setFont(midFont);
+        p.setPen(QColor(244, 247, 252));
+        const QFontMetrics fmMid(midFont);
+        p.drawText(QRect(kCardX + 18, 16, kCardW - 36, 30), Qt::AlignLeft | Qt::AlignVCenter,
+                   fmMid.elidedText(themeCfgTitle_, Qt::ElideRight, kCardW - 36));
+        p.fillRect(QRect(kCardX + 18, 52, kCardW - 36, 1), QColor(64, 72, 88));
+
+        const int totalRows = themeCfgItems_.size() + 1;
+        const int maxVis = 7;
+        int first = 0;
+        if (totalRows > maxVis) {
+            first = themeCfgIdx_ - maxVis / 2;
+            if (first < 0) first = 0;
+            if (first > totalRows - maxVis) first = totalRows - maxVis;
+        }
+        const int end = qMin(totalRows, first + maxVis);
+        const int rowH = 48;
+        int y = 66;
+        for (int i = first; i < end; ++i, y += rowH) {
+            const bool sel = (i == themeCfgIdx_);
+            const QRect rr(kCardX + 14, y, kCardW - 28, rowH - 6);
+            QPainterPath rp;
+            rp.addRoundedRect(QRectF(rr), 10.0, 10.0);
+            if (sel) {
+                p.fillPath(rp, QColor(24, 62, 76, 220));
+                p.setPen(QPen(sakura, 1.5));
+                p.drawPath(rp);
+            } else {
+                p.fillPath(rp, QColor(24, 28, 36, 160));
+            }
+            p.setFont(bodyFont);
+            if (i == themeCfgItems_.size()) {
+                p.setPen(sel ? QColor(255, 200, 100) : QColor(186, 196, 212));
+                p.drawText(rr, Qt::AlignCenter, QString::fromUtf8("恢复本主题默认"));
+            } else {
+                const ThemeCfgItem &it = themeCfgItems_.at(i);
+                p.setPen(QColor(232, 238, 246));
+                p.drawText(QRect(rr.left() + 12, rr.top(), 150, rr.height()),
+                           Qt::AlignLeft | Qt::AlignVCenter, it.label);
+                QString vStr = themeCfgDisplayValue(it);
+                if (sel) vStr = QString::fromUtf8("‹ ") + vStr + QString::fromUtf8(" ›");
+                p.setPen(sel ? QColor(0, 228, 255) : QColor(148, 212, 200));
+                p.drawText(QRect(rr.left() + 148, rr.top(), rr.width() - 160, rr.height()),
+                           Qt::AlignRight | Qt::AlignVCenter, vStr);
+            }
+        }
+        p.setFont(hintFont);
+        p.setPen(QColor(156, 168, 186));
+        p.drawText(QRect(kCardX + 18, 412, kCardW - 36, 24), Qt::AlignCenter,
+                   QString::fromUtf8("更改保存在 theme_cfg，升级主题不丢失"));
+    }
+
     QList<ThemeItem> themes_;
     QString activeThemeId_ = QString::fromLatin1("stock");
+    QList<ThemeCfgItem> themeCfgItems_;
+    QString themeCfgThemeId_, themeCfgThemeName_, themeCfgTitle_;
+    int themeCfgIdx_ = 0;
+    bool themeCfgDirty_ = false;
     QList<InboxPkg> inbox_;
     QList<ManageOption> manageActions_;
     QImage brandImg_, sleddingImg_;

@@ -39,6 +39,9 @@ public:
     ~ThemeRenderer();
 
     bool loadThemeDir(const std::string &themeDir, std::string &errOut);
+    bool loadThemeDirWithConfig(const std::string &themeDir, const std::string &cfgPath, std::string &errOut);
+    bool loadThemeDirFast(const std::string &themeDir, std::string &errOut);
+    void finishDeferredPrewarm();
     bool isElfMode() const;
     const std::string &elfExecPath() const;
     const std::string &themeId() const;
@@ -46,6 +49,11 @@ public:
     int  canvasW() const;
     int  canvasH() const;
     bool wantsFps60() const;
+    bool wantsChargingView() const;
+    bool wantsSysStats() const;
+    bool isChargingActive() const;
+    bool isIntroActive() const;
+    bool isCardAnimActive() const;
     bool isAnimating() const;
     bool wantsCustomTabBar() const;
     bool wantsKeepOnTabs() const;
