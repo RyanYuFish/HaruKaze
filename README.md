@@ -39,13 +39,13 @@ HaruKaze/
 2. 构建运行时产物：
 
    ```sh
-   bash runtime/tools/build.sh
+   bash runtime/tools/build/build.sh
    ```
 
 3. 更新已登记的仿真测试盘（需明确授权，不新建盘）：
 
    ```sh
-   python3 runtime/tools/build-e2e-disk.py \
+   python3 runtime/tools/vm/build-e2e-disk.py \
      --out HaruKaze/dist/vm/ae5i-1.01.15-harukaze.spvd --allow-spvd-write
    ```
 
@@ -53,9 +53,9 @@ HaruKaze/
 
    ```sh
    DISK=HaruKaze/dist/vm/ae5i-1.01.15-harukaze.spvd
-   python3 runtime/tools/test-f24-headless.py --disk "$DISK" --rounds 2 \
+   python3 runtime/tools/vm/test-f24-headless.py --disk "$DISK" --rounds 2 \
      --allow-spvd-copy --allow-guest-writes
-   python3 runtime/tools/test-koharu-headless.py --disk "$DISK" --rounds 2 \
+   python3 apps/koharu/tools/test-koharu-headless.py --disk "$DISK" --rounds 2 \
      --allow-spvd-copy --allow-guest-writes
    ```
 
@@ -64,7 +64,7 @@ HaruKaze/
 5. 生成可推送的框架热更新包（产物在 `dist/`，不入库）：
 
    ```sh
-   python3 runtime/tools/make-runtime-hkp.py
+   python3 runtime/tools/packaging/make-runtime-hkp.py
    ```
 
 ## 固件植入摘要

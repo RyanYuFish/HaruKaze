@@ -15,7 +15,7 @@ import os
 import re
 import tarfile
 
-ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 SHELL_SRC = os.path.join(ROOT, "runtime", "src", "hk_shell.cpp")
 DEFAULT_ARTIFACTS = os.path.join(ROOT, "dist", "koharu-e2e")
 DEFAULT_OUT = os.path.join(ROOT, "dist", "runtime-update")

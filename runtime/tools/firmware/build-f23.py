@@ -23,7 +23,7 @@ from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
 from elftools.elf.elffile import ELFFile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
+ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..', '..'))
 SRC = sys.argv[1] if len(sys.argv) > 1 else ROOT + '/dist/harukaze-e2e/libdashclustoractivity-f22.so'
 DST = sys.argv[2] if len(sys.argv) > 2 else ROOT + '/dist/harukaze-e2e/libdashclustoractivity-f23.so'
 QTCORE = ROOT + '/virtual/spsdk-root/qt/lib/libQt5Core.so.5.3.2'

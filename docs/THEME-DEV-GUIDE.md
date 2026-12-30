@@ -120,7 +120,7 @@ Layer 1（z = 0.0f / 独立 themeScene_，HkThemeSceneItem，schema 2 为全屏 
 ### 3.2 一键打包命令
 
 ```bash
-python3 HaruKaze/runtime/tools/make-theme-hkp.py HaruKaze/themes/cf6hva
+python3 HaruKaze/runtime/tools/theme/make-theme-hkp.py HaruKaze/themes/cf6hva
 # 产物输出至 HaruKaze/dist/themes/<id>-<version>.hkp
 ```
 
@@ -264,7 +264,7 @@ python3 HaruKaze/runtime/tools/make-theme-hkp.py HaruKaze/themes/cf6hva
 ### 7.3 一键生成伪一镜到底素材
 
 ```bash
-python3 HaruKaze/runtime/tools/gen-seamless-anims.py
+python3 HaruKaze/runtime/tools/theme/gen-seamless-anims.py
 # 直接读取 themes/cf6hva 与 themes/vbox 的 wallpaper/home_bg.png，
 # 生成末帧像素对齐的 boot.mkv 与反向收束的 IPPP shutdown.h264。
 ```
@@ -283,7 +283,7 @@ python3 HaruKaze/runtime/tools/gen-seamless-anims.py
    ```
 2. **打包主题 `.hkp`**：
    ```bash
-   python3 HaruKaze/runtime/tools/make-theme-hkp.py <your-theme-dir>
+   python3 HaruKaze/runtime/tools/theme/make-theme-hkp.py <your-theme-dir>
    ```
 3. **模拟器手工视觉与按键验收**：
    - 使用统一桌面前端 `Gemini-Dummy/app/build/macos/Build/Products/Release/gemini_dummy.app` 加载登记盘 `HaruKaze/dist/vm/ae5i-1.01.15-harukaze.spvd` 或 `ae7-v2.0-candidate-063.spvd`；

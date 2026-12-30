@@ -186,7 +186,7 @@ file build/demo
 
 ## 5. 打包为 `.hkp`
 
-完整的包结构规范请参考 `docs/HKP-SPEC.md`。推荐使用 `runtime/tools/make-hkp.py` 生成标准 `.hkp` 包：
+完整的包结构规范请参考 `docs/HKP-SPEC.md`。推荐使用 `runtime/tools/packaging/make-hkp.py` 生成标准 `.hkp` 包：
 
 1. 准备好符合 `ARMv7 EABI5` 的主可执行文件与所需只读资源。
 
@@ -198,7 +198,7 @@ file build/demo
 ## 6. 推包与仿真验证
 
 1. 通过 `hkd` 推送至仿真器
-   使用 `runtime/tools/guest_push.py` 通过 `TCP 10088` 将 `.hkp` 推送至车机收件箱，或在仿真盘构建阶段预置至收件箱目录。
+   使用 `runtime/tools/vm/guest_push.py` 通过 `TCP 10088` 将 `.hkp` 推送至车机收件箱，或在仿真盘构建阶段预置至收件箱目录。
 
 2. 界面安装与运行
 

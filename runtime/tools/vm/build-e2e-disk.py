@@ -18,12 +18,12 @@ required because this tool writes an SPVD; it never creates a new test disk.
 import argparse, hashlib, os, shutil, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
+ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..', '..'))
 REPACK = os.path.join(ROOT, 'Gemini-Dummy', 'tools', 'repack_spapp.py')
 PREPARE_INIT = os.path.join(ROOT, 'Gemini-Dummy', 'tools', 'prepare_guest_init.py')
 GOLDEN = os.path.join(ROOT, 'Gemini-Dummy', 'images', 'ae5i-1.01.15.spvd')
 FACTORY_RC = os.path.join(ROOT, 'dist', 'hk-re', '10115', 'spapp', 'appinfo.rc')
-BOOTSTRAP = os.path.join(HERE, 'bootstrap.sh')
+BOOTSTRAP = os.path.join(HERE, '..', 'firmware', 'bootstrap.sh')
 ART_DIR = os.path.join(ROOT, 'HaruKaze', 'art')
 
 

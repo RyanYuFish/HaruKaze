@@ -21,8 +21,8 @@
 git clone <公开仓库地址>
 cd HaruKaze
 git checkout v1.0-clean
-bash runtime/tools/build.sh
-python3 runtime/tools/make-runtime-hkp.py
+bash runtime/tools/build/build.sh
+python3 runtime/tools/packaging/make-runtime-hkp.py
 ```
 
 产物（均在 `dist/`，不入库）：
@@ -52,9 +52,9 @@ dist/runtime-update/harukaze-runtime-<version>.hkp
 
 ### 3.1 Launcher / spapp
 
-1. 对固件副本中的 `libdashclustoractivity.so` 使用与基线匹配的构建器（如 `runtime/tools/build-f24.py`、`runtime/tools/build-f25.py`）；脚本自带基线 SHA 校验。
+1. 对固件副本中的 `libdashclustoractivity.so` 使用与基线匹配的构建器（如 `runtime/tools/firmware/build-f24.py`、`runtime/tools/firmware/build-f25.py`）；脚本自带基线 SHA 校验。
 2. 放入第 6 Tab 图标：`art/tabbar_harukaze_nor.png`、`art/tabbar_harukaze_sel.png` → `res/AE4i/`。
-3. 把 `runtime/tools/bootstrap.sh` 配置为 `appinfo.rc` 的 `LATERC` 启动项；首次启动时由它创建 userdata 目录并展开 payload。
+3. 把 `runtime/tools/firmware/bootstrap.sh` 配置为 `appinfo.rc` 的 `LATERC` 启动项；首次启动时由它创建 userdata 目录并展开 payload。
 4. 在 `spapp.` 的 `/application/harukaze/` 放入 `payload.tar.xz`（或直放 `libharukaze.so` 与 `bin/*`）。`bootstrap.sh` 展开到：
 
 ```text

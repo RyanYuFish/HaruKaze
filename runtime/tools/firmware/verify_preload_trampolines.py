@@ -25,7 +25,7 @@ from unicorn.arm_const import (
     UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC,
 )
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / 'tools/fw'))
 v257 = import_module('verify-v257-package')
 UNSQUASHFS = ROOT / 'tools/fw/unsquashfs'

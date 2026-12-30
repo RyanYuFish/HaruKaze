@@ -14,7 +14,7 @@ third SPVD, never touches a NAND journal. Per disk:
 import argparse, hashlib, importlib.util, shutil, struct, subprocess, sys, tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[4]
 HK = ROOT / "HaruKaze"
 SPVD_EDIT = ROOT / "Gemini-Dummy/tools/spvd_edit.py"
 AE5I = HK / "dist/vm/ae5i-1.01.15-harukaze.spvd"

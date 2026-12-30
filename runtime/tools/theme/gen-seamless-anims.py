@@ -23,7 +23,7 @@ BOOT_FRAMES = 112
 SHUT_FRAMES = 37
 MAX_BOOT_BYTES = 54000  # comfortable margin under hardware 56,272 B cap
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 
 def ease_out_cubic(u: float) -> float:

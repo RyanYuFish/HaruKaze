@@ -6,8 +6,8 @@
 ## 1. 产物与生成
 
 ```sh
-bash HaruKaze/runtime/tools/build.sh
-python3 HaruKaze/runtime/tools/make-runtime-hkp.py
+bash HaruKaze/runtime/tools/build/build.sh
+python3 HaruKaze/runtime/tools/packaging/make-runtime-hkp.py
 ```
 
 生成物：
@@ -106,6 +106,6 @@ ARM 仿真对照中，0.6.25 在运行时 0.6.15、0.7.7、0.7.8 均发布 HKFB 
 - 构建：`build.sh` 7/7 产物，目标 `arm-linux-gnueabihf.2.30`（符号版本 ≤ `GLIBC_2.16`），ARM EABI5。产物指纹以本地构建输出为准，不在公开文档固化。
 - 包：`harukaze-runtime-0.6.13.hkp` 由当前源码确定性生成（固定 gzip mtime）；`manifest.json` 与 payload 的 size/SHA-256 由脚本逐项计算核验。本次构建 SHA-256 `7e3c967a264da9d9e933d419a66ee8eda513de1c482575e37697e84664f2e48a`，仅作本次记录。
 - 热更新语义：`hk-install` 读取 `runtime.version` 做 SemVer 比较，拒绝降级；写入版本与重启标记后提示重启。
-- headless（0.6.13 临时替换插件）：`test-f24-headless.py --rounds 1` PASS（`v0.6.13`、`segv=0 menu_destory=0 ota_popup=0`）；`test-koharu-headless.py --rounds 1` PASS（`v0.6.13`、`segv=0 menu_destory=0`）；登记盘和其 journal 哈希前后一致。
+- headless（0.6.13 临时替换插件）：`runtime/tools/vm/test-f24-headless.py --rounds 1` PASS（`v0.6.13`、`segv=0 menu_destory=0 ota_popup=0`）；`apps/koharu/tools/test-koharu-headless.py --rounds 1` PASS（`v0.6.13`、`segv=0 menu_destory=0`）；登记盘和其 journal 哈希前后一致。
 - 性能（Dino 1.2.1，0.6.13 临时替换插件）：`16ms fps60=1`，连续 PLAY `62.47 fps`，间隔 p50 `16.0 ms` / p95 `23.5 ms`，HKFB 增量复制 `147` 次 / 全帧 `3` 次；`segv=0`、`Menu Destory=0`、内核 panic 0。
 - 未覆盖：真车旧安装器带外引导、重启后真实加载新插件、实车 Wi-Fi Direct 10088 推送。

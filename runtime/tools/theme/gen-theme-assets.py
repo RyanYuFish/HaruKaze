@@ -29,7 +29,7 @@ import struct
 from pathlib import Path
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 VBOX_DIR = ROOT / "themes" / "vbox"
 CF6_DIR = ROOT / "themes" / "cf6hva"
 MDI_FONT_PATH = Path("/opt/homebrew/share/flutter/bin/cache/artifacts/material_fonts/MaterialIcons-Regular.otf")

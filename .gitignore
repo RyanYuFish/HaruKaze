@@ -11,6 +11,7 @@ docs/research/
 # 构建产物、镜像与安装包
 dist/
 build/
+!runtime/tools/build/
 out/
 
 # 虚拟盘 / 仿真运行资产：一律本地保留，禁止提交
@@ -18,6 +19,7 @@ out/
 dist/vm/
 vm/
 **/vm/
+!runtime/tools/vm/
 *.spvd
 *.img
 *.qcow

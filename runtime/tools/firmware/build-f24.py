@@ -20,7 +20,7 @@ import hashlib, os, struct, sys
 from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
+ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..', '..'))
 SRC = sys.argv[1] if len(sys.argv) > 1 else ROOT + '/dist/harukaze-e2e/libdashclustoractivity-f23.so'
 DST = sys.argv[2] if len(sys.argv) > 2 else ROOT + '/dist/harukaze-e2e/libdashclustoractivity-f24.so'
 

@@ -18,7 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / 'Gemini-Dummy' / 'tools'))
 from nand_journal import read as read_nand_journal
 from spvd_edit import Spvd

@@ -9,7 +9,7 @@ assembled archive. Conservative for the lossy 921600 UART used by the emulator.
 """
 import base64, gzip, io, os, re, socket, subprocess, sys, tarfile, threading, time
 
-LAB = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', 'Gemini-Dummy'))
+LAB = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..', '..', 'Gemini-Dummy'))
 BIN = f'{LAB}/qemu-src/build/qemu-system-arm'
 PORT = int(os.environ.get('SP_SH_PORT', '4501'))
 MTDPARTS = ("mtdparts=sp_spinand.0:0x40000(nand_header),0x40000(xboot1),"

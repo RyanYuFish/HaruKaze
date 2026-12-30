@@ -11,7 +11,7 @@ Validates over 2 cold-boot rounds:
 import os, re, socket, struct, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..'))
+ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..', '..'))
 DEFAULT_DISK = os.path.join(ROOT, 'HaruKaze', 'dist', 'koharu-e2e', 'ae5i-1.01.15.spvd')
 # Usage: test-f24-headless.py [disk.spvd|rounds] [rounds]
 # A bare number as the first argument means rounds, with the single retained disk.

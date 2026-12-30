@@ -3,7 +3,7 @@
 # Persists under HaruKaze/runtime/build/qt5-sysroot so /tmp reboots do not wipe it.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-BUILD_DIR="$HERE/../build"
+BUILD_DIR="$HERE/../../build"
 SRC_DIR="$BUILD_DIR/qtbase-5.3.2"
 INC_DIR="${1:-$BUILD_DIR/qt5-sysroot/include}"
 

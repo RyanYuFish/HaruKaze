@@ -3,7 +3,7 @@
 import glob, hashlib, io, json, os, sys, tarfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.abspath(os.path.join(HERE, '..', '..', 'dist', 'koharu-e2e'))
+OUT = sys.argv[1] if len(sys.argv) > 1 else os.path.abspath(os.path.join(HERE, '..', '..', '..', 'dist', 'koharu-e2e'))
 VERSION = '0.2.0'
 BIN = os.path.join(OUT, 'hk-probe')
 PKG = os.path.join(OUT, f'hk-probe-{VERSION}.hkp')

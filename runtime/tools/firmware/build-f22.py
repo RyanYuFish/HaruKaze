@@ -18,7 +18,7 @@ from capstone import Cs, CS_ARCH_ARM, CS_MODE_THUMB
 from elftools.elf.elffile import ELFFile
 
 HERE = __import__('os').path.dirname(__import__('os').path.abspath(__file__))
-ROOT = __import__('os').path.abspath(__import__('os').path.join(HERE, '..', '..', '..'))
+ROOT = __import__('os').path.abspath(__import__('os').path.join(HERE, '..', '..', '..', '..'))
 SRC = sys.argv[1] if len(sys.argv) > 1 else ROOT + '/dist/harukaze-test/patch/libdashclustoractivity-f20.so'
 DST = sys.argv[2] if len(sys.argv) > 2 else ROOT + '/dist/harukaze-e2e/libdashclustoractivity-f22.so'
 QTCORE = ROOT + '/virtual/spsdk-root/qt/lib/libQt5Core.so.5.3.2'   # byte-identical to 1.01.15 spsdk (md5 e4190290…)
